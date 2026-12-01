@@ -16,6 +16,7 @@ use lepic_node::NodeApi;
 use lepic_primitives::amount::Height;
 use lepic_primitives::params::Network;
 use lepic_slate::codec::WireSlate;
+use lepic_slate::model::Slate;
 use lepic_slate::registry::CodecRegistry;
 use lepic_store::{OpenReceipt, Repositories, StoreError, TxDirection, TxId, WalletStore};
 use lepic_transport::method::Method;
@@ -27,8 +28,9 @@ use crate::chain::{DEFAULT_TTL_BLOCKS, position};
 use crate::codecs;
 use crate::error::WalletError;
 use crate::event::{Event, ReceiptCap, RefusedPayment, SlateId};
+use crate::payment_check::{Asked, Note, Verdict, Via};
 use crate::ports::{SecretVault, StoreOpener};
-use crate::receive::{ReceiveError, ReceiveRequest, Received, check_proposal};
+use crate::receive::{ProofKey, ReceiveError, ReceiveRequest, Received, check_proposal};
 use crate::wallet::Wallet;
 use lepic_primitives::error_chain::ErrorChain;
 
@@ -44,6 +46,8 @@ pub(crate) enum NoRoom {
     /// The wallet refuses payments nobody asked for
     /// ([`WalletPolicy::refuse_unsolicited_payments`]) and this slate id is new.
     Refused,
+    /// The payment check refused the new slate id, with its note for the payer.
+    Declined(Option<Note>),
 }
 
 impl From<WalletError> for NoRoom {
@@ -210,14 +214,31 @@ where
             .map_err(ReceiveError::Decode)?;
         check_proposal(&slate)?;
         let refuse = unasked && self.config().policy.refuse_unsolicited_payments;
+        let via = match (pool, &request.proof_key) {
+            (Pool::Epic1(_), _) | (_, ProofKey::Epic1 { .. }) => Via::Epic1,
+            (Pool::Transport(transport), _) if transport.as_str() == "tor" => Via::Tor,
+            (Pool::Transport(_), _) => Via::Http,
+        };
+        let asked = Asked {
+            account: request.account.clone(),
+            via,
+            from: None,
+        };
         // Taken after the checks, so slates that are not payments never wait for it.
         let _turn = self.unsolicited_turn().await;
-        let slate_id = Uuid::from_bytes(*slate.id().as_bytes());
-        match self.make_room(pool, slate_id, None, refuse).await {
+        match self
+            .make_room(pool, &slate, None, refuse, Some(asked))
+            .await
+        {
             Ok(()) => {}
             Err(NoRoom::Wallet(error)) => return Err(ReceiveError::Wallet(error)),
             Err(NoRoom::FromSender | NoRoom::Full) => return Err(ReceiveError::OpenReceipts(None)),
             Err(NoRoom::Refused) => return Err(ReceiveError::Refused),
+            Err(NoRoom::Declined(note)) => {
+                return Err(ReceiveError::Declined {
+                    note: note.map(Box::new),
+                });
+            }
         }
         self.receive(method, wire, request).await
     }
@@ -227,14 +248,18 @@ where
     /// stored S2 is sent again. At a cap the wallet refreshes first, at most once a minute, so
     /// receipts already mined leave the count; then the S1 is refused. Nothing is cancelled to
     /// make room. With `refuse`, a new S1 is refused before any count, as
-    /// [`WalletPolicy::refuse_unsolicited_payments`] says.
+    /// [`WalletPolicy::refuse_unsolicited_payments`] says. Within the caps, a new S1 that came
+    /// as `asked` says goes to the payment check last; one not `asked`, such as a listing S1,
+    /// does not.
     pub(crate) async fn make_room(
         &self,
         pool: Pool,
-        slate_id: Uuid,
+        slate: &Slate,
         sender: Option<Sender<'_>>,
         refuse: bool,
+        asked: Option<Asked>,
     ) -> Result<(), NoRoom> {
+        let slate_id = Uuid::from_bytes(*slate.id().as_bytes());
         let Some(mut open) = self
             .open_receipts_unless_known(pool, Some(slate_id))
             .await?
@@ -270,7 +295,21 @@ where
         } else if open.len() >= policy.max_open_receipts {
             (NoRoom::Full, ReceiptCap::Total)
         } else {
-            return Ok(());
+            let Some(asked) = asked else {
+                return Ok(());
+            };
+            let verdict = self.check_payment(slate, asked).await?;
+            return match verdict {
+                Verdict::Take => Ok(()),
+                Verdict::Refuse { .. } => {
+                    self.emit_check_refusal(
+                        slate.id(),
+                        pool.transport(),
+                        sender.map(|sender| sender.key.to_owned()),
+                    );
+                    Err(NoRoom::Declined(verdict.note()))
+                }
+            };
         };
         // An epic1 payment reports the method it was taken by: `file` for one opened by hand
         // or taken at its delivery mailbox.

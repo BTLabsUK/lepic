@@ -4,7 +4,7 @@
 //! the one codec of them all.
 //!
 //! A notice is the JSON object `{"lepic":1,"type":<kind>}`, with `slate_id` for a notice about
-//! a slate, the kernel `excess` for `posted`, an optional `reason` for `declined` and the SAS
+//! a slate, the kernel `excess` for `posted`, an optional `reason` and `note` for `declined` and the SAS
 //! hash `sas` for `pair-match` and `pair-mismatch`, at most [`MAX_NOTICE_LEN`] bytes. A notice
 //! to a pairing is padded with a `pad` key, which readers ignore as they ignore every unknown
 //! key, to one of the lengths its caller gives, so that its size tells neither one kind from
@@ -19,6 +19,7 @@ use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_slate::model::SlateId;
 use lepic_slate::validate::check_size;
 use lepic_store::VERDICT_LEN;
+use lepic_transport::note::Note;
 use serde::{Deserialize, Serialize};
 
 /// The notice format version this wallet writes and reads.
@@ -95,10 +96,13 @@ pub enum Notice {
     },
     /// The sender cancelled the payment `slate_id` its receiver had answered.
     Cancelled { slate_id: SlateId },
-    /// The payer declined the invoice `slate_id`, or the payee refused the payment `slate_id`.
+    /// The payer declined the invoice `slate_id`, or the payee refused the payment `slate_id`,
+    /// with the payee's `note` for the payer when it gave one (ADR 0072). A reader that does
+    /// not know the note ignores it.
     Declined {
         slate_id: SlateId,
         reason: Option<Reason>,
+        note: Option<Note>,
     },
     /// The issuer cancelled the invoice `slate_id` or let it expire.
     Withdrawn { slate_id: SlateId },
@@ -149,12 +153,14 @@ struct Fields {
     #[serde(default)]
     reason: Option<serde_json::Value>,
     #[serde(default)]
+    note: Option<serde_json::Value>,
+    #[serde(default)]
     sas: Option<serde_json::Value>,
 }
 
 /// A notice as written, its keys in this order.
 #[derive(Serialize)]
-struct Written {
+struct Written<'a> {
     lepic: u64,
     #[serde(rename = "type")]
     kind: &'static str,
@@ -164,6 +170,8 @@ struct Written {
     excess: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sas: Option<String>,
 }
@@ -226,6 +234,7 @@ fn read(fields: &Fields) -> Payload {
                 Some(REASON_DECLINED) => Some(Reason::Declined),
                 _ => None,
             },
+            note: text_of(fields.note.as_ref()).and_then(Note::new),
         }),
         WITHDRAWN | CANCELLED => {
             slate_id().and_then(|slate_id| Notice::about_slate(&fields.kind, slate_id))
@@ -243,6 +252,7 @@ impl Notice {
             DECLINED => Some(Self::Declined {
                 slate_id,
                 reason: None,
+                note: None,
             }),
             WITHDRAWN => Some(Self::Withdrawn { slate_id }),
             CANCELLED => Some(Self::Cancelled { slate_id }),
@@ -320,6 +330,12 @@ impl Notice {
                 } => Some(REASON_DECLINED),
                 _ => None,
             },
+            note: match self {
+                Self::Declined {
+                    note: Some(note), ..
+                } => Some(note.as_str()),
+                _ => None,
+            },
             sas,
         };
         // A struct of strings and a number always serializes.
@@ -373,6 +389,7 @@ mod tests {
             Notice::Declined {
                 slate_id,
                 reason: None,
+                note: None,
             },
             Notice::Withdrawn { slate_id },
             Notice::Posted {
@@ -383,6 +400,7 @@ mod tests {
             Notice::Declined {
                 slate_id,
                 reason: Some(Reason::Declined),
+                note: None,
             },
             Notice::PairFinished,
             Notice::PairMatch { sas: [0xab; 32] },
@@ -521,6 +539,7 @@ mod tests {
                 Notice::Declined {
                     slate_id: slate_id(),
                     reason: None,
+                    note: None,
                 },
             ),
             (
@@ -534,6 +553,42 @@ mod tests {
                 "{payload}"
             );
         }
+    }
+
+    #[test]
+    fn a_declined_note_reads_back_and_an_old_one_has_none() {
+        let notice = Notice::Declined {
+            slate_id: slate_id(),
+            reason: Some(Reason::Declined),
+            note: Note::new("wrong amount"),
+        };
+        assert_eq!(
+            unpadded(&notice),
+            format!(
+                r#"{{"lepic":1,"type":"declined","slate_id":"{SLATE_ID}","reason":"declined","note":"wrong amount"}}"#
+            )
+        );
+        assert_eq!(classify(&encode(&notice)), Payload::Notice(notice));
+        let old = format!(r#"{{"lepic":1,"type":"declined","slate_id":"{SLATE_ID}"}}"#);
+        assert_eq!(
+            classify_text(&old),
+            Payload::Notice(Notice::Declined {
+                slate_id: slate_id(),
+                reason: None,
+                note: None,
+            })
+        );
+        let long = format!(
+            r#"{{"lepic":1,"type":"declined","slate_id":"{SLATE_ID}","note":"{}é\n"}}"#,
+            "a".repeat(119)
+        );
+        let Payload::Notice(Notice::Declined {
+            note: Some(note), ..
+        }) = classify_text(&long)
+        else {
+            panic!("a long note reads as a note");
+        };
+        assert_eq!(note.as_str(), "a".repeat(119));
     }
 
     #[test]
@@ -594,10 +649,12 @@ mod tests {
                 0 => Notice::Declined {
                     slate_id,
                     reason: None,
+                    note: None,
                 },
                 1 => Notice::Declined {
                     slate_id,
                     reason: Some(Reason::Declined),
+                    note: None,
                 },
                 2 => Notice::Withdrawn { slate_id },
                 3 => Notice::Posted {

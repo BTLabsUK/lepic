@@ -23,6 +23,7 @@ use lepic_legacy_rpc::rpc::{self, VersionInfo};
 use lepic_slate::codec::WireSlate;
 use lepic_transport::error::TransportError;
 use lepic_transport::method::Method;
+use lepic_transport::note::Note;
 use lepic_transport::policy::FormatPolicy;
 use lepic_transport::transport::{
     BoxFuture, Destination, Inbound, Outbound, Transport, TransportId,
@@ -89,7 +90,17 @@ impl TorSendError {
         matches!(self, Self::Socks(error) if error.is_transient())
     }
 
-    /// What the failure means for the person sending.
+    /// The note the other wallet gave when it refused the slate (ADR 0072 §2), for the person
+    /// sending; `None` for any other failure and for a refusal without one.
+    pub fn declined_note(&self) -> Option<Note> {
+        match self {
+            Self::Rpc(error) => error.note(),
+            _ => None,
+        }
+    }
+
+    /// What the failure means for the person sending. A [`SendFailure::Refused`] may come with
+    /// the other wallet's note: see [`TorSendError::declined_note`].
     pub const fn class(&self) -> SendFailure {
         match self {
             Self::NotRunning => SendFailure::TorOff,
@@ -102,7 +113,9 @@ impl TorSendError {
             | Self::Rpc(RpcError::Malformed | RpcError::NotJson | RpcError::TooLarge) => {
                 SendFailure::NotEpic
             }
-            Self::Rpc(RpcError::Refused) => SendFailure::Refused,
+            Self::Rpc(RpcError::Refused | RpcError::Declined(_)) => SendFailure::Refused,
+            // The other wallet asked for a later try: the same class as a dropped connection.
+            Self::Rpc(RpcError::NotReady) => SendFailure::Broken,
             Self::Rpc(_) | Self::NoCommonVersion => SendFailure::TooOld,
         }
     }
@@ -510,6 +523,15 @@ mod tests {
             TorSendError::Rpc(RpcError::Refused).class(),
             SendFailure::Refused
         );
+        let note = Note::new("wrong amount").unwrap();
+        let declined = TorSendError::Rpc(RpcError::Declined(Box::new(note)));
+        assert_eq!(declined.class(), SendFailure::Refused);
+        assert_eq!(
+            TorSendError::Rpc(RpcError::NotReady).class(),
+            SendFailure::Broken
+        );
+        assert_eq!(declined.declined_note(), Some(note));
+        assert_eq!(TorSendError::Rpc(RpcError::Refused).declined_note(), None);
         assert_eq!(
             TorSendError::Rpc(RpcError::Incompatible).class(),
             SendFailure::TooOld

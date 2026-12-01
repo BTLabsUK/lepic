@@ -20,6 +20,7 @@
 //! their `build_coinbase` spends no budget: a node that is refused retries for as long as it
 //! takes and gets no new job meanwhile, so nothing other callers do may hold it back.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -36,6 +37,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lepic_slate::codec::WireSlate;
+use lepic_transport::note::Note;
 use lepic_transport::transport::BoxFuture;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -188,14 +190,19 @@ pub enum Refusal {
     /// from this sender or in all; nothing was signed or stored. The sender may retry once
     /// those are finalized.
     OpenReceipts,
+    /// The wallet's payment check refused the payment (ADR 0072 §2), with the note it gave the
+    /// payer, if any; nothing was signed or stored. The sender reads `slate refused: <note>`.
+    Declined(Option<Note>),
 }
 
 impl Refusal {
-    const fn reason(self) -> &'static str {
+    /// The text the sender reads.
+    fn reason(self) -> Cow<'static, str> {
         match self {
-            Self::Rejected => "slate refused",
-            Self::Unavailable => "wallet not ready",
-            Self::OpenReceipts => "too many open receipts, retry later",
+            Self::Rejected | Self::Declined(None) => Cow::Borrowed("slate refused"),
+            Self::Declined(Some(note)) => Cow::Owned(format!("slate refused: {note}")),
+            Self::Unavailable => Cow::Borrowed(rpc::NOT_READY),
+            Self::OpenReceipts => Cow::Borrowed("too many open receipts, retry later"),
         }
     }
 }
@@ -819,7 +826,7 @@ async fn serve(
                     state.handler.refused(Refusal::Unavailable);
                     return json(rpc::encode_refusal_response(
                         &request.id,
-                        Refusal::Unavailable.reason(),
+                        &Refusal::Unavailable.reason(),
                     ));
                 }
                 slot
@@ -830,7 +837,7 @@ async fn serve(
             // A slate refused as invalid mostly cost a check, not a payment's work: junk does
             // not use up the room of real payments. Some refusals come only after the wallet's
             // costlier checks, so only so many a minute are given back.
-            if let (Err(Refusal::Rejected), Some(slot)) = (&received, slot) {
+            if let (Err(Refusal::Rejected | Refusal::Declined(_)), Some(slot)) = (&received, slot) {
                 Served::give_back(&state.receives, slot, state.settings.receives_per_minute);
             }
             match received {
@@ -842,8 +849,8 @@ async fn serve(
                     }
                 },
                 Err(refusal) => {
-                    debug!(reason = refusal.reason(), "slate not received");
-                    json(rpc::encode_refusal_response(&request.id, refusal.reason()))
+                    debug!(reason = %refusal.reason(), "slate not received");
+                    json(refusal_body(&request.id, refusal))
                 }
             }
         }
@@ -859,10 +866,19 @@ async fn serve(
                 json(rpc::encode_coinbase_response(&request.id, &answer))
             }
             Err(refusal) => {
-                debug!(reason = refusal.reason(), "coinbase not built");
-                json(rpc::encode_refusal_response(&request.id, refusal.reason()))
+                debug!(reason = %refusal.reason(), "coinbase not built");
+                json(refusal_body(&request.id, refusal))
             }
         },
+    }
+}
+
+/// The answer to a refusal: a payment check's as a top-level JSON-RPC error, so a stock payer
+/// shows its note; every other as `result.Err`.
+fn refusal_body(id: &str, refusal: Refusal) -> Vec<u8> {
+    match refusal {
+        Refusal::Declined(note) => rpc::encode_declined_response(id, note.as_ref()),
+        other => rpc::encode_refusal_response(id, &other.reason()),
     }
 }
 

@@ -182,11 +182,17 @@ pub(crate) struct TheirNotices {
     pub(crate) cancelled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) declined_at: Option<String>,
+    /// The note the receiver gave when it declined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) declined_note: Option<String>,
 }
 
 impl TheirNotices {
     pub(crate) fn is_empty(&self) -> bool {
-        self.posted_at.is_none() && self.cancelled_at.is_none() && self.declined_at.is_none()
+        self.posted_at.is_none()
+            && self.cancelled_at.is_none()
+            && self.declined_at.is_none()
+            && self.declined_note.is_none()
     }
 }
 

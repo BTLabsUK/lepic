@@ -56,6 +56,7 @@ use crate::codecs;
 use crate::error::WalletError;
 use crate::event::{AnsweredSlate, Event, ReceivedTransaction};
 use crate::lifecycle::Session;
+use crate::payment_check::Note;
 use crate::ports::{Ports, SecretVault, StoreOpener};
 use crate::wallet::Wallet;
 
@@ -172,6 +173,10 @@ pub enum ReceiveError {
     /// stored (ADR 0045).
     #[error("this wallet refuses payments nobody asked for")]
     Refused,
+    /// The payment check refused the payment (ADR 0072), with its note for the payer when it
+    /// gave one; nothing was signed or stored. The note is boxed to keep the error small.
+    #[error("the payment check refused the payment")]
+    Declined { note: Option<Box<Note>> },
 }
 
 impl From<StoreError> for ReceiveError {

@@ -17,6 +17,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use crate::error::RpcError;
+use lepic_transport::note::Note;
 
 /// The foreign API version this crate speaks, the lowest `epic-wallet` sends slates to.
 pub const FOREIGN_API_VERSION: u16 = 2;
@@ -88,6 +89,13 @@ pub(crate) const PARSE_ERROR: i32 = -32700;
 pub(crate) const INVALID_REQUEST: i32 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i32 = -32601;
 pub(crate) const INVALID_PARAMS: i32 = -32602;
+/// The code of the top-level error that answers a payment the wallet's check refused
+/// (ADR 0072 §2): a server code, in the -32000..-32099 range JSON-RPC keeps for them.
+pub const SLATE_REFUSED: i32 = -32001;
+/// What the sender reads in `result.Err` or `error.message` before the payee's note.
+const REFUSED_PREFIX: &str = "slate refused: ";
+/// The `result.Err` reason of a wallet that cannot take a payment now.
+pub(crate) const NOT_READY: &str = "wallet not ready";
 
 #[derive(Deserialize)]
 struct RawRequest<'a> {
@@ -409,10 +417,26 @@ pub fn encode_slate_response(id: &str, reply: &WireSlate) -> Result<Vec<u8>, Rpc
 }
 
 /// A refusal of `receive_tx` in the shape `epic-wallet` reports wallet errors: `result.Err`.
-/// `reason` is one of this crate's fixed words, never peer text.
-pub fn encode_refusal_response(id: &str, reason: &'static str) -> Vec<u8> {
-    format!(r#"{{"id":{id},"jsonrpc":"2.0","result":{{"Err":{{"GenericError":"{reason}"}}}}}}"#)
+/// `reason` is one of this crate's fixed words, or `slate refused: ` and the payee's own note.
+pub fn encode_refusal_response(id: &str, reason: &str) -> Vec<u8> {
+    // The reason may carry a payee's note: written as a JSON string, escaped.
+    let reason = serde_json::Value::String(reason.to_owned());
+    format!(r#"{{"id":{id},"jsonrpc":"2.0","result":{{"Err":{{"GenericError":{reason}}}}}}}"#)
         .into_bytes()
+}
+
+/// The answer to a payment the wallet's check refused (ADR 0072 §2): a top-level JSON-RPC
+/// `error`, because that is the only form a stock `epic-wallet` payer prints (it reads
+/// `error.message` and shows `Error: {code}, Message: {message}`; a `result.Err` it reports as
+/// "Can't Deserialize slate"). The message is `slate refused`, or `slate refused: ` and the
+/// payee's note; written with serde_json so the note is escaped.
+pub fn encode_declined_response(id: &str, note: Option<&Note>) -> Vec<u8> {
+    let message = match note {
+        Some(note) => format!("{REFUSED_PREFIX}{note}"),
+        None => "slate refused".to_owned(),
+    };
+    let error = serde_json::json!({ "code": SLATE_REFUSED, "message": message });
+    format!(r#"{{"id":{id},"jsonrpc":"2.0","error":{error}}}"#).into_bytes()
 }
 
 /// A JSON-RPC error answer.
@@ -470,14 +494,52 @@ fn response_ok(body: &[u8]) -> Result<&RawValue, RpcError> {
     }
     let response: RawResponse<'_> =
         serde_json::from_slice(body).map_err(|_| RpcError::Malformed)?;
-    if response.error.is_some_and(|error| error.get() != "null") {
-        return Err(RpcError::Refused);
+    if let Some(error) = response.error.filter(|error| error.get() != "null") {
+        // An older payer maps every top-level error to `Refused`; this one also reads the note
+        // of a refused payment check out of the message.
+        return Err(
+            error_note(error).map_or(RpcError::Refused, |note| RpcError::Declined(Box::new(note)))
+        );
     }
     let result = response.result.ok_or(RpcError::Malformed)?;
-    if result.err.is_some_and(|error| error.get() != "null") {
-        return Err(RpcError::Refused);
+    if let Some(error) = result.err.filter(|error| error.get() != "null") {
+        if wallet_error(error).as_deref() == Some(NOT_READY) {
+            return Err(RpcError::NotReady);
+        }
+        return Err(declined_note(error)
+            .map_or(RpcError::Refused, |note| RpcError::Declined(Box::new(note))));
     }
     result.ok.ok_or(RpcError::Malformed)
+}
+
+#[derive(Deserialize)]
+struct RawWalletError<'a> {
+    #[serde(rename = "GenericError", borrow)]
+    generic: std::borrow::Cow<'a, str>,
+}
+
+/// The payee's note in a `result.Err` of `{"GenericError":"slate refused: <note>"}`, kept to the
+/// note rule; `None` for any other refusal.
+fn declined_note(error: &RawValue) -> Option<Note> {
+    Note::new(wallet_error(error)?.strip_prefix(REFUSED_PREFIX)?)
+}
+
+/// The text of a `result.Err` of `{"GenericError":"<text>"}`.
+fn wallet_error(error: &RawValue) -> Option<String> {
+    let error: RawWalletError<'_> = serde_json::from_str(error.get()).ok()?;
+    Some(error.generic.into_owned())
+}
+
+#[derive(Deserialize)]
+struct RawErrorObject<'a> {
+    #[serde(borrow)]
+    message: std::borrow::Cow<'a, str>,
+}
+
+/// The payee's note in a top-level `error` of `{"message":"slate refused: <note>"}`.
+fn error_note(error: &RawValue) -> Option<Note> {
+    let error: RawErrorObject<'_> = serde_json::from_str(error.get()).ok()?;
+    Note::new(error.message.strip_prefix(REFUSED_PREFIX)?)
 }
 
 #[derive(Deserialize)]
@@ -690,6 +752,66 @@ mod tests {
     fn refusal_is_read_as_refused() {
         let body = encode_refusal_response("1", "refused");
         assert_eq!(decode_slate_response(&body), Err(RpcError::Refused));
+    }
+
+    #[test]
+    fn refusal_reason_is_written_as_a_json_string() {
+        let body = encode_refusal_response("1", r#"slate refused: "wrong" \ amount"#);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["result"]["Err"]["GenericError"],
+            r#"slate refused: "wrong" \ amount"#
+        );
+        assert_eq!(
+            decode_slate_response(&body),
+            Err(RpcError::Declined(Box::new(
+                Note::new(r#""wrong" \ amount"#).unwrap()
+            )))
+        );
+        let bare = encode_refusal_response("1", "slate refused");
+        assert_eq!(decode_slate_response(&bare), Err(RpcError::Refused));
+    }
+
+    #[test]
+    fn a_declined_payment_is_a_top_level_error_a_stock_wallet_prints() {
+        let note = Note::new(r#""wrong" \ amount"#).unwrap();
+        let body = encode_declined_response("1", Some(&note));
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], SLATE_REFUSED);
+        assert_eq!(
+            value["error"]["message"],
+            r#"slate refused: "wrong" \ amount"#
+        );
+        assert!(value.get("result").is_none());
+        assert_eq!(
+            decode_slate_response(&body),
+            Err(RpcError::Declined(Box::new(note)))
+        );
+        // Without a note: the plain refusal.
+        let bare = encode_declined_response("1", None);
+        let value: serde_json::Value = serde_json::from_slice(&bare).unwrap();
+        assert_eq!(value["error"]["message"], "slate refused");
+        assert_eq!(decode_slate_response(&bare), Err(RpcError::Refused));
+    }
+
+    #[test]
+    fn an_older_payer_reads_a_declined_payment_as_refused() {
+        // At 8b5fed4d8 `response_ok` took any top-level `error` that is not null as `Refused`.
+        let body = encode_declined_response("1", Note::new("wrong amount").as_ref());
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let old = match response.get("error") {
+            Some(error) if !error.is_null() => RpcError::Refused,
+            _ => RpcError::Malformed,
+        };
+        assert_eq!(old, RpcError::Refused);
+    }
+
+    #[test]
+    fn wallet_not_ready_is_read_as_not_ready() {
+        let body = encode_refusal_response("1", NOT_READY);
+        assert_eq!(decode_slate_response(&body), Err(RpcError::NotReady));
+        let other = encode_refusal_response("1", "too many open receipts, retry later");
+        assert_eq!(decode_slate_response(&other), Err(RpcError::Refused));
     }
 
     #[test]

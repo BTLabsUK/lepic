@@ -259,6 +259,9 @@ pub fn receive_errors() -> Vec<ReceiveError> {
         ReceiveError::Encode(FormatError::CodecNotRegistered { codec: CODEC }),
         ReceiveError::OpenReceipts(None),
         ReceiveError::Refused,
+        ReceiveError::Declined {
+            note: lepic_wallet::Note::new("wrong amount").map(Box::new),
+        },
     ]
 }
 

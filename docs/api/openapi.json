@@ -2973,7 +2973,8 @@
             "format": "date-time"
           },
           "error": {
-            "type": "string"
+            "type": "string",
+            "description": "Why the last delivery failed. For a payment over HTTP or Tor whose payee refused it with a note (ADR 0072), it ends with `the other wallet says: <note>`."
           },
           "undelivered": {
             "type": "boolean",
@@ -3222,6 +3223,10 @@
               "declined_at": {
                 "type": "string",
                 "format": "date-time"
+              },
+              "declined_note": {
+                "type": "string",
+                "description": "The note the receiver gave when it declined."
               }
             },
             "description": "What the other side reported."
@@ -4573,7 +4578,7 @@
               },
               "reason": {
                 "type": "string",
-                "description": "Why: for `*.state_changed` the end-state reason; for `slate.unmatched` `unknown_slate`; for `slate.refused` `receipts_full` (a payment refused at an open receipt cap: not signed, not stored, nothing cancelled); for `events.skipped` `lagged` or `pruned`; for `relay.updated` `home_unreachable` or the transport's reason."
+                "description": "Why: for `*.state_changed` the end-state reason; for `slate.unmatched` `unknown_slate`; for `slate.refused` `receipts_full` (a payment refused at an open receipt cap: not signed, not stored, nothing cancelled) or `payment_check` (the payment check refused the payment; `cap` is `payment_check`); for `events.skipped` `lagged` or `pruned`; for `relay.updated` `home_unreachable` or the transport's reason."
               },
               "error": {
                 "type": "string",
@@ -4609,6 +4614,13 @@
                 "type": "string",
                 "format": "date-time",
                 "description": "`payment.declined`: when the receiver declined the send."
+              },
+              "declined_note": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "`payment.declined`: the note the receiver gave with its refusal; `null` when it gave none."
               },
               "contact_id": {
                 "type": "string",
@@ -4735,6 +4747,10 @@
             "type": "string",
             "format": "date-time",
             "description": "`payment_declined`: when the receiver declined the send."
+          },
+          "declined_note": {
+            "type": "string",
+            "description": "`payment_declined`: the note the receiver gave with its refusal, when it gave one."
           },
           "contact_id": {
             "type": "string"
@@ -5802,6 +5818,133 @@
           "finalize",
           "answers_refused"
         ]
+      },
+      "PaymentCheckRequest": {
+        "type": "object",
+        "description": "What serve posts to `payment_check_url` before the wallet signs a new payment nobody asked for (ADR 0072). The headers are the webhook's: `webhook-id` (`chk_`, the slate id, `_` and a number drawn for each request), `webhook-timestamp` and `webhook-signature`, made with the secrets of `webhook_secret_file`.",
+        "required": [
+          "type",
+          "data"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "payment.check"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "id",
+              "account",
+              "amount",
+              "their_message",
+              "via",
+              "counterparty"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The slate id; the payment's id once it is taken."
+              },
+              "account": {
+                "type": "string",
+                "description": "The label of the account that would receive."
+              },
+              "amount": {
+                "$ref": "#/components/schemas/Decimal",
+                "description": "What the wallet would receive."
+              },
+              "their_message": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The payer's signed slate message."
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "epicbox",
+                  "http",
+                  "tor",
+                  "epic1",
+                  "contact"
+                ],
+                "description": "The lane the payment came in on."
+              },
+              "counterparty": {
+                "type": "object",
+                "description": "The payer, as far as the lane names one.",
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "description": "The payer's Epicbox address. Absent for a contact payment and when the lane names none."
+                  },
+                  "contact_id": {
+                    "type": "string",
+                    "description": "The hex id of the paired contact, for a payment with `via` `contact`."
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "PaymentCheckAnswer": {
+        "type": "object",
+        "description": "The consumer's answer to a payment check, with status 200 within 10 s (5 s to connect). `take`: the wallet signs and answers. `refuse`: the payer is told no, with the note where the lane can carry one (an epic1 or contact payer, an HTTP or Tor payer; nothing goes back over the legacy Epicbox address). Any other status, a timeout, a body that is neither answer or a consumer that is down is a take: the wallet takes the payment as it does with no check set.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "take",
+              "refuse"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "With `refuse`: at most 120 bytes of UTF-8 without control characters; a longer note is cut at a character boundary."
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "payment.check": {
+      "post": {
+        "operationId": "paymentCheck",
+        "summary": "Ask the consumer before a new payment is taken.",
+        "tags": [
+          "Webhooks"
+        ],
+        "description": "Not a route of serve: serve calls it. Set by the settings `payment_check_url` (`https://` only), `payment_check_allow_private` (allows `http://` and private addresses) and `webhook_secret_file`, which signs both this and the webhook. Unset, serve takes every payment. The wallet asks once per new slate id, after `refuse_unsolicited_payments` and the open receipt caps and before it signs or stores anything, for a payment that came over the legacy Epicbox address, the HTTP or Tor foreign API, an epic1 address or a paired contact's slot. Its own sends and invoices and payments the owner takes by hand are not asked.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentCheckRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A decision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentCheckAnswer"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

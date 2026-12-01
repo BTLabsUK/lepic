@@ -1398,6 +1398,10 @@ struct ErrorBody<'a> {
     /// When the payee declined, with `code` `payment_declined`.
     #[serde(skip_serializing_if = "Option::is_none")]
     declined_at: Option<&'a str>,
+    /// What the payee said with its refusal, with `code` `payment_declined`, when it said
+    /// anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declined_note: Option<&'a str>,
     exit_code: u8,
     message: &'a str,
     causes: &'a [String],
@@ -1565,6 +1569,7 @@ pub fn render_error(error: &CliError, format: OutputFormat, hint: Option<&str>) 
                     kind: kind.name(),
                     code: error.code(),
                     declined_at: error.declined_at(),
+                    declined_note: error.declined_note(),
                     exit_code: kind.exit_code(),
                     message,
                     causes,
@@ -2915,6 +2920,29 @@ mod tests {
         );
         let plain = render(&Report::Show(tx(None)), OutputFormat::Json);
         assert!(!plain.contains("payer_declined_at"), "{}", plain.as_str());
+    }
+
+    #[test]
+    fn a_declined_payment_error_gives_the_note_of_the_other_wallet() {
+        let declined = |note: Option<&str>| CliError::PaymentDeclined {
+            slate_id: text("s"),
+            declined_at: text("2026-11-18T00:00:00Z"),
+            note: note.map(str::to_owned),
+        };
+        let json: Value = serde_json::from_str(&render_error(
+            &declined(Some("wrong amount")),
+            OutputFormat::Json,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(json["error"]["declined_note"], "wrong amount");
+        let human = render_error(&declined(Some("wrong amount")), OutputFormat::Human, None);
+        assert!(
+            human.contains("the other wallet says: wrong amount"),
+            "{human}"
+        );
+        let bare = render_error(&declined(None), OutputFormat::Json, None);
+        assert!(!bare.contains("declined_note"), "{bare}");
     }
 
     fn tx(stages: Option<Vec<String>>) -> TxReport {

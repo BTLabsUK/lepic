@@ -14,6 +14,7 @@ use lepic_legacy_rpc::{
     webpki_tls_config,
 };
 use lepic_slate::codec::{MediaType, WireSlate};
+use lepic_transport::note::Note;
 use lepic_transport::transport::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -208,6 +209,63 @@ async fn a_payment_refused_at_the_open_receipt_cap_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_the_check_refused_carries_the_note() {
+    for (refusal, reason) in [
+        (
+            Refusal::Declined(Note::new("wrong amount")),
+            "slate refused: wrong amount",
+        ),
+        (Refusal::Declined(None), "slate refused"),
+    ] {
+        let listener = listen(
+            ListenSettings::new(
+                Exposure::LocalOnly,
+                0,
+                lepic_legacy_rpc::testing::listen_limits(),
+            ),
+            handler(Some(refusal)),
+        )
+        .await
+        .unwrap();
+        let port = listener.local_addr().port();
+        let answer = answer_body(&raw_exchange(port, receive_tx_request(S1).as_bytes()).await);
+        assert_eq!(
+            answer["error"]["code"],
+            lepic_legacy_rpc::rpc::SLATE_REFUSED
+        );
+        assert_eq!(answer["error"]["message"], reason);
+        assert!(answer.get("result").is_none(), "{answer}");
+        listener.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_payer_reads_the_note_of_a_refused_payment() {
+    let listener = listen(
+        ListenSettings::new(
+            Exposure::LocalOnly,
+            0,
+            lepic_legacy_rpc::testing::listen_limits(),
+        ),
+        handler(Some(Refusal::Declined(Note::new("wrong amount")))),
+    )
+    .await
+    .unwrap();
+    let error = client()
+        .receive_tx(&url(listener.local_addr().port()), &s1())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ClientError::Rpc(RpcError::Declined(note)) if note.as_str() == "wrong amount"
+        ),
+        "{error:?}"
+    );
+    listener.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takes_only_so_many_payments_a_minute() {
     let wallet = handler(None);
     let mut settings = ListenSettings::new(
@@ -222,7 +280,7 @@ async fn takes_only_so_many_payments_a_minute() {
         client().receive_tx(&url(port), &s1()).await.unwrap();
     }
     let error = client().receive_tx(&url(port), &s1()).await.unwrap_err();
-    assert!(matches!(error, ClientError::Rpc(RpcError::Refused)));
+    assert!(matches!(error, ClientError::Rpc(RpcError::NotReady)));
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 2);
     assert_eq!(wallet.refused.load(Ordering::SeqCst), 1);
 }
@@ -245,7 +303,7 @@ async fn a_slate_that_is_not_an_s1_does_not_spend_the_payment_budget() {
     let reply = client().receive_tx(&url(port), &s1()).await.unwrap();
     assert_eq!(reply.as_text(), Some(S2));
     let error = client().receive_tx(&url(port), &s1()).await.unwrap_err();
-    assert!(matches!(error, ClientError::Rpc(RpcError::Refused)));
+    assert!(matches!(error, ClientError::Rpc(RpcError::NotReady)));
     assert_eq!(wallet.refused.load(Ordering::SeqCst), 1);
 }
 
@@ -358,7 +416,7 @@ async fn a_payment_refused_as_invalid_gives_its_budget_back() {
     let reply = client().receive_tx(&url(port), &s1()).await.unwrap();
     assert_eq!(reply.as_text(), Some(S2));
     let error = client().receive_tx(&url(port), &s1()).await.unwrap_err();
-    assert!(matches!(error, ClientError::Rpc(RpcError::Refused)));
+    assert!(matches!(error, ClientError::Rpc(RpcError::NotReady)));
     assert_eq!(wallet.refused.load(Ordering::SeqCst), 1);
 }
 
@@ -386,7 +444,7 @@ async fn only_so_many_refused_payments_give_their_budget_back() {
     assert_eq!(refused, 4);
     assert_eq!(wallet.calls.load(Ordering::SeqCst), 4);
     let error = client().receive_tx(&url(port), &s1()).await.unwrap_err();
-    assert!(matches!(error, ClientError::Rpc(RpcError::Refused)));
+    assert!(matches!(error, ClientError::Rpc(RpcError::NotReady)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

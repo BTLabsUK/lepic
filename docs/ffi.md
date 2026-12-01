@@ -106,7 +106,7 @@ Calls that report over time take a `StreamSink`, which Dart sees as a `Stream`.
 
 | Call | Stream of | Ends |
 |---|---|---|
-| `EpicWallet::events` | `WalletEvent`: session, balance, transaction, sync, transport, delivery, invoice, pairing and contact changes, and payments refused at an open receipt cap (`PaymentRefused`) | When the wallet is dropped |
+| `EpicWallet::events` | `WalletEvent`: session, balance, transaction, sync, transport, delivery, invoice, pairing and contact changes, payments refused at an open receipt cap (`PaymentRefused`), and the note of a declined payment (`PaymentDeclined`, field `declined_note`) | When the wallet is dropped |
 | `start_listener`, `start_listener_via` | `ListenerEvent` of the Epicbox listener | With `Stopped` after `stop_listener` |
 | `watch_epicbox_sessions` | `EpicboxSessionEvent`: a session's state, a note when mail was queued, `NoneReachable` when no mailbox of the list can be reached and `MailboxBack` when one attaches again | When the wallet is dropped, or with `Unsupported` when no relay is configured |
 | `refresh`, `scan` | `RefreshProgress`, `ScanProgress` | When the call completes |

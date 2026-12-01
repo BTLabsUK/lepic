@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Errors of the foreign API client, the listener and the messages they exchange.
 
+use lepic_transport::note::Note;
 use thiserror::Error;
 
 /// A foreign API message that could not be built or read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum RpcError {
     #[error("the body is larger than a foreign api message can be")]
@@ -15,8 +16,28 @@ pub enum RpcError {
     NotJson,
     #[error("the other wallet refused the request")]
     Refused,
+    /// The other wallet refused the slate with its note for the payer (ADR 0072 §2), boxed to
+    /// keep the error small. The note is the peer's text, so it stays out of the message
+    /// (docs/logging.md): read it with [`RpcError::note`].
+    #[error("the other wallet refused the slate")]
+    Declined(Box<Note>),
+    /// The other wallet cannot take the payment now (it is locked or its node is not ready):
+    /// the sender may try again later.
+    #[error("the other wallet cannot take the payment now; try again later")]
+    NotReady,
     #[error("the other wallet speaks a foreign api older than version 2")]
     Incompatible,
+}
+
+impl RpcError {
+    /// The note the other wallet gave with its refusal, for the payer to see; `None` for any
+    /// other error.
+    pub fn note(&self) -> Option<Note> {
+        match self {
+            Self::Declined(note) => Some(**note),
+            _ => None,
+        }
+    }
 }
 
 /// A destination that is not a wallet's foreign API address.

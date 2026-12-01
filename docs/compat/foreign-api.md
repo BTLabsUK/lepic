@@ -62,7 +62,10 @@ request after `send_request_timeout_s` (see [Limits](#limits)). A status other t
 
   On a listener that serves it, loopback connections have their own slots and a `build_coinbase`
   from one spends no budget.
-- A refusal is `result.Err` with `{"GenericError":"slate refused"}`,
+- A payment the payment check refused (ADR 0072) is a top-level JSON-RPC `error`,
+  `{"code":-32001,"message":"slate refused"}` or `"slate refused: <note>"` with the receiver's
+  note, which a stock wallet prints. Every other refusal is `result.Err` with
+  `{"GenericError":"slate refused"}`,
   `{"GenericError":"wallet not ready"}` or `{"GenericError":"too many open receipts, retry later"}`.
   "Slate refused" is given when the same slate would fail again. "Wallet not ready" is given for
   anything about the wallet, its node or the process that may pass, so the sender may retry. It

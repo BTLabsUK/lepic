@@ -2321,3 +2321,88 @@ fn a_restored_wallet_takes_a_payment_and_makes_a_link() {
     world.pay_link(&issued.link).unwrap();
     assert_eq!(world.taken(&twin), 1);
 }
+
+/// ADR 0072 §2: a link payment the payee's payment check refuses is declined with the check's
+/// note through the reply mailbox; the payee signs and stores nothing and the payer keeps the
+/// note.
+#[test]
+fn a_link_payment_the_check_refuses_reaches_the_payer_with_its_note() {
+    let world = World::new();
+    let check = crate::payment_check::Scripted::refusing("wrong amount");
+    world.issuer.wallet.set_payment_check(check.as_check());
+    let issued = world.issue_link(&world.issuer);
+    let paid = world.pay_link(&issued.link).unwrap();
+    let mut events = world.payer.wallet.subscribe();
+
+    assert_eq!(world.taken(&world.issuer), 0);
+    assert_eq!(world.relay.pending(&mailbox_of(&issued.link)), 0);
+    assert_eq!(world.relay.pending(&world.reply_mailbox(paid.slate_id)), 1);
+    assert!(
+        world
+            .block_on(world.issuer.wallet.transactions(ACCOUNT))
+            .unwrap()
+            .is_empty()
+    );
+    let asked = check.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].via, lepic_wallet::Via::Epic1);
+    assert_eq!(asked[0].slate_id, paid.slate_id);
+
+    world.collect(&world.payer);
+    assert_payment_erased(&world, paid.tx_id);
+    let declined: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::PaymentDeclined(declined) => Some(declined),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(declined.len(), 1);
+    assert_eq!(declined[0].note.as_deref(), Some("wrong amount"));
+    assert_eq!(
+        world
+            .block_on(world.payer.wallet.send_declined_note(paid.slate_id))
+            .unwrap()
+            .as_deref(),
+        Some("wrong amount")
+    );
+    assert!(world.node.pushed_transactions().is_empty());
+}
+
+/// A link with a `t=` key, as ADR 0072 once drafted, is read as the plain link: the key is
+/// ignored like any unknown key and the payment is checked and taken as usual.
+#[test]
+fn a_link_with_a_t_key_is_paid_as_the_plain_link() {
+    let world = World::new();
+    let check = crate::payment_check::Scripted::new(lepic_wallet::Verdict::Take);
+    world.issuer.wallet.set_payment_check(check.as_check());
+    let issued = world.issue_link(&world.issuer);
+
+    world
+        .pay_link(&format!("{}&t=order-17", issued.link))
+        .unwrap();
+
+    assert_eq!(world.taken(&world.issuer), 1);
+    assert_eq!(check.asked().len(), 1);
+}
+
+/// An old `declined` without a note still erases the send, and the payer keeps no note.
+#[test]
+fn an_old_declined_without_a_note_keeps_no_note() {
+    let world = World::with_issuer_policy(WalletPolicy {
+        refuse_unsolicited_payments: true,
+        ..WalletPolicy::default()
+    });
+    let issued = world.issue_link(&world.issuer);
+    let paid = world.pay_link(&issued.link).unwrap();
+
+    assert_eq!(world.taken(&world.issuer), 0);
+    world.collect(&world.payer);
+
+    assert_payment_erased(&world, paid.tx_id);
+    assert_eq!(
+        world
+            .block_on(world.payer.wallet.send_declined_note(paid.slate_id))
+            .unwrap(),
+        None
+    );
+}

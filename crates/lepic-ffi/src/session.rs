@@ -2172,6 +2172,7 @@ fn sent_tx(sent: &SentSlate) -> SentTx {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One field-by-field copy of the engine record.
 fn transaction_details(
     details: &EngineTransactionDetails,
     delivery: Option<DeliveryView>,
@@ -2249,6 +2250,7 @@ fn transaction_details(
             .sender_reported_cancelled_at
             .map(Timestamp::as_millisecond),
         receiver_declined_at_ms: details.receiver_declined_at.map(Timestamp::as_millisecond),
+        receiver_declined_note: details.receiver_declined_note.clone(),
         unanswered_at_ms: details.unanswered_at.map(Timestamp::as_millisecond),
         unverified: details.unverified,
         coinbase: details.coinbase,
@@ -2320,6 +2322,8 @@ fn receipt_cap(cap: lepic_wallet::event::ReceiptCap) -> Option<ReceiptCap> {
     match cap {
         C::PerSender => Some(ReceiptCap::PerSender),
         C::Total => Some(ReceiptCap::Total),
+        // The payment check is no cap the app lists; it shows no cap for a check's refusal.
+        C::PaymentCheck => None,
         _ => None,
     }
 }
@@ -2561,6 +2565,7 @@ fn invoice_event(event: &Event) -> Option<WalletEvent> {
         Event::PaymentDeclined(declined) => WalletEvent {
             tx_id: Some(declined.tx_id.0),
             slate_id: Some(declined.slate_id.to_string()),
+            declined_note: declined.note.clone(),
             ..WalletEvent::of(WalletEventKind::PaymentDeclined)
         },
         Event::NotPosted(not_posted) => WalletEvent {
@@ -3274,6 +3279,7 @@ mod tests {
             sender_reported_posted_at: Some(confirmed),
             sender_reported_cancelled_at: Some(created),
             receiver_declined_at: Some(confirmed),
+            receiver_declined_note: Some("closed".to_owned()),
             unanswered_at: Some(created),
             epic1_index: None,
             payer_declined_at: None,
@@ -3338,6 +3344,7 @@ mod tests {
                 sender_reported_posted_at_ms: Some(1_790_000_600_456),
                 sender_reported_cancelled_at_ms: Some(1_790_000_000_123),
                 receiver_declined_at_ms: Some(1_790_000_600_456),
+                receiver_declined_note: Some("closed".to_owned()),
                 unanswered_at_ms: Some(1_790_000_000_123),
                 unverified: true,
                 coinbase: true,
@@ -3661,11 +3668,20 @@ mod tests {
         let event = wallet_event(&Event::PaymentDeclined(DeclinedPayment {
             tx_id: TxId(12),
             slate_id,
+            note: Some("wrong amount".to_owned()),
         }))
         .unwrap();
         assert_eq!(event.kind, WalletEventKind::PaymentDeclined);
         assert_eq!(event.tx_id, Some(12));
         assert_eq!(event.slate_id, Some(slate_id.to_string()));
+        assert_eq!(event.declined_note.as_deref(), Some("wrong amount"));
+        let bare = wallet_event(&Event::PaymentDeclined(DeclinedPayment {
+            tx_id: TxId(12),
+            slate_id,
+            note: None,
+        }))
+        .unwrap();
+        assert_eq!(bare.declined_note, None);
     }
 
     #[test]

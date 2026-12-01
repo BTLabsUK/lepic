@@ -904,6 +904,9 @@ impl Book {
             .receiver_declined_at
             .or(details.payer_declined_at)
             .map(|at| at.to_string());
+        notices
+            .declined_note
+            .clone_from(&details.receiver_declined_note);
         payment.drop_empty_notices();
         payment
     }
@@ -1550,6 +1553,7 @@ mod tests {
             sender_reported_posted_at: None,
             sender_reported_cancelled_at: None,
             receiver_declined_at: None,
+            receiver_declined_note: None,
             unanswered_at,
             payer_declined_at: None,
             relay_cancellable: false,
@@ -1561,6 +1565,24 @@ mod tests {
             recoverable: false,
             chain_replaced: None,
         }
+    }
+
+    #[test]
+    fn a_payment_shows_the_note_its_payee_declined_with() {
+        let mut details = epicbox_send(None);
+        details.receiver_declined_at = Some(Timestamp::from_second(1_790_000_100).unwrap());
+        details.receiver_declined_note = Some("shop closed".to_owned());
+        let book = Book {
+            labels: vec![(AccountIndex(0), "default".to_owned())],
+            tip: None,
+            final_confirmations: 10,
+            transactions: vec![details.clone()],
+        };
+        let payment = serde_json::to_value(book.base(&details)).unwrap();
+        assert_eq!(payment["their_notices"]["declined_note"], "shop closed");
+
+        let plain = serde_json::to_value(book.base(&epicbox_send(None))).unwrap();
+        assert!(plain["their_notices"].is_null());
     }
 
     #[test]

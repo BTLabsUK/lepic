@@ -7,6 +7,47 @@ Conventional Commit messages at release time.
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-01
+
+`lepic serve` can ask a payment check before it takes a payment nobody asked for, and a payer
+sees the note of a refused payment. curve25519-dalek moves to 5.1.0 (RUSTSEC-2026-0620, in a
+backend LEPIC does not enable). The FFI adds the declined note; the wallet store keeps schema 22.
+
+### Added
+
+- Payment check (ADR 0072). `lepic serve` asks a check before it takes a payment nobody asked
+  for. The check answers take, or refuse with a note for the payer. No usable answer within
+  10 s (an error, a timeout, a body serve cannot read, a check that is down) means take. A
+  refusal is a `slate.refused` event with reason `payment_check` and cap `payment_check`. The
+  payer sees the note as `declined_note` on the transaction.
+- Serve settings and API fields for the check (`docs/api/openapi.json`, `docs/cli.md`), and the
+  FFI fields for the note (`docs/ffi.md`).
+
+- A payer reads the note of a refused payment on every lane that erases the send. The
+  `payment.declined` event and webhook carry `declined_note`, and so does the 404
+  `payment_declined` problem of `GET /payments/{id}`. The CLI's `payment_declined` error shows
+  "the other wallet says: <note>" and has `declined_note` in JSON. The FFI `WalletEvent` has
+  `declined_note` for `PaymentDeclined`, and `lepic_wallet::event::DeclinedPayment` has `note`.
+  Over HTTP and Tor the send is kept, as for any refusal there: the CLI error ends with "the
+  other wallet says: <note>", and so does the `delivery.error` of the payment serve made.
+
+### Changed
+
+- Over HTTP and Tor a payment the check refused is answered with a top-level JSON-RPC `error`
+  (code -32001, message `slate refused: <note>`), so a stock `epic-wallet` payer prints the
+  note instead of "Can't Deserialize slate". An older LEPIC payer reads it as a plain refusal.
+  Every other refusal is answered as before.
+- A payer that gets `wallet not ready` (the receiver is locked or its node is not ready) fails
+  with `RpcError::NotReady`, shown as "the other wallet cannot take the payment
+  now; try again later", not as a refusal. Over Tor it classes as `SendFailure::Broken`.
+
+### Changed (breaking)
+
+- `RpcError` is no longer `Copy`. Its `Declined` variant no longer prints the note in its
+  message; read it with `RpcError::note()`, or `TorSendError::declined_note()`. It has a new
+  variant, `NotReady`.
+- `lepic_wallet::event::DeclinedPayment` is no longer `Copy` and has a `note` field.
+
 ## [0.6.5] - 2026-11-26
 
 A block reward is no longer missed when the node asks for the next height's coinbase with the

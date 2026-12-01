@@ -382,3 +382,61 @@ fn the_webhook_needs_a_url_a_secret_file_and_https_unless_private_is_allowed() {
         );
     }
 }
+
+#[test]
+fn the_payment_check_needs_a_url_and_the_webhook_secret_file() {
+    let home = tempfile::tempdir().unwrap();
+    let resolve =
+        |vars: &[(&str, &str)]| Settings::resolve(&GlobalArgs::default(), &env(home.path(), vars));
+    let invalid = |vars: &[(&str, &str)], key: &str| {
+        assert!(
+            matches!(resolve(vars), Err(SettingsError::InvalidValue { key: found, .. }) if found == key),
+            "{vars:?}"
+        );
+    };
+    assert!(resolve(&[]).unwrap().payment_check.is_none());
+    let url = ("LEPIC_PAYMENT_CHECK_URL", "https://shop.example/check");
+    let secret = ("LEPIC_WEBHOOK_SECRET_FILE", "/run/secrets/hook");
+    let check = resolve(&[url, secret]).unwrap().payment_check.unwrap();
+    assert_eq!(check.url, "https://shop.example/check");
+    assert_eq!(check.secret_file, PathBuf::from("/run/secrets/hook"));
+    assert!(!check.allow_private);
+    // The secret file serves the check alone: no webhook is set.
+    assert!(resolve(&[url, secret]).unwrap().webhook.is_none());
+    // Both set: both use the one file.
+    let both = resolve(&[
+        url,
+        secret,
+        ("LEPIC_WEBHOOK_URL", "https://hooks.example/in"),
+    ])
+    .unwrap();
+    assert!(both.webhook.is_some() && both.payment_check.is_some());
+    // The check needs the secret file; the file alone, and the allow switch alone, mean nothing.
+    invalid(&[url], "payment_check_url");
+    invalid(&[secret], "webhook_secret_file");
+    invalid(
+        &[("LEPIC_PAYMENT_CHECK_ALLOW_PRIVATE", "true")],
+        "payment_check_allow_private",
+    );
+    // Only https, unless private targets are allowed.
+    let http = ("LEPIC_PAYMENT_CHECK_URL", "http://127.0.0.1:9/check");
+    invalid(&[http, secret], "payment_check_url");
+    let allowed = resolve(&[http, secret, ("LEPIC_PAYMENT_CHECK_ALLOW_PRIVATE", "true")]).unwrap();
+    assert!(allowed.payment_check.unwrap().allow_private);
+    // The webhook's switch does not allow the check's address.
+    invalid(
+        &[http, secret, ("LEPIC_WEBHOOK_ALLOW_PRIVATE", "true")],
+        "webhook_allow_private",
+    );
+    for bad in [
+        "ftp://shop.example/",
+        "https://",
+        "shop.example/check",
+        "https://user:pw@shop.example/",
+    ] {
+        invalid(
+            &[("LEPIC_PAYMENT_CHECK_URL", bad), secret],
+            "payment_check_url",
+        );
+    }
+}

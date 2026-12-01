@@ -190,7 +190,8 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "webhook_secret_file",
         "LEPIC_WEBHOOK_SECRET_FILE",
-        "file only its owner can read, one whsec_ secret per line, that signs each webhook",
+        "file only its owner can read, one whsec_ secret per line, that signs each webhook and \
+         each payment check",
     ),
     (
         "webhook_types",
@@ -201,6 +202,17 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
         "webhook_allow_private",
         "LEPIC_WEBHOOK_ALLOW_PRIVATE",
         "true lets the webhook url be http:// and name a loopback, private or link-local host",
+    ),
+    (
+        "payment_check_url",
+        "LEPIC_PAYMENT_CHECK_URL",
+        "https:// endpoint serve asks before it takes a new payment nobody asked for; http:// only \
+         with payment_check_allow_private; needs webhook_secret_file",
+    ),
+    (
+        "payment_check_allow_private",
+        "LEPIC_PAYMENT_CHECK_ALLOW_PRIVATE",
+        "true lets the payment check url be http:// and name a loopback, private or link-local host",
     ),
     (
         "settings_file",
@@ -387,7 +399,14 @@ fn refusal(key: &str) -> Option<&'static str> {
             "it must be an https:// address with a host and no user name or password; http:// \
              only with webhook_allow_private"
         }
-        "webhook_secret_file" => "webhook_url and webhook_secret_file are set together",
+        "webhook_secret_file" => {
+            "it is set with webhook_url or payment_check_url, and one of them needs it"
+        }
+        "payment_check_url" => {
+            "it must be an https:// address with a host and no user name or password; http:// \
+             only with payment_check_allow_private; it needs webhook_secret_file"
+        }
+        "payment_check_allow_private" => "it is set with payment_check_url",
         "webhook_types" => "it is set with webhook_url, as event types GET /events takes",
         "webhook_allow_private" => "it is set with webhook_url",
         _ => return None,
@@ -540,6 +559,9 @@ pub struct Settings {
     pub shell_idle_lock_minutes: u64,
     /// Where `lepic serve` posts the API events; none unless `webhook_url` says so.
     pub webhook: Option<Webhook>,
+    /// Where `lepic serve` asks about a new payment before it takes it (ADR 0072); none unless
+    /// `payment_check_url` says so.
+    pub payment_check: Option<PaymentCheckEndpoint>,
     /// Which connections the command may make; all unless `connection_mode` says so.
     pub connection_mode: ConnectionMode,
     /// HTTP payees, `http` entries of links and the webhook are reached directly while a tor
@@ -576,6 +598,16 @@ pub struct Webhook {
     pub secret_file: PathBuf,
     /// Event type patterns; all events when empty.
     pub types: Vec<String>,
+    /// Allows `http://` and a loopback, private or link-local address.
+    pub allow_private: bool,
+}
+
+/// The payment check of `lepic serve` (ADR 0072 §2). It is signed with the webhook's secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentCheckEndpoint {
+    /// `https://`, or `http://` with `allow_private`.
+    pub url: String,
+    pub secret_file: PathBuf,
     /// Allows `http://` and a loopback, private or link-local address.
     pub allow_private: bool,
 }
@@ -758,6 +790,7 @@ impl Settings {
             domain: domain(args, &lookup)?,
             shell_idle_lock_minutes: shell_idle_lock_minutes(&lookup)?,
             webhook: webhook(&lookup)?,
+            payment_check: payment_check(&lookup)?,
             connection_mode,
             http_direct,
         })
@@ -805,33 +838,12 @@ fn final_confirmations(lookup: &Lookup<'_>) -> Result<u64, SettingsError> {
     })
 }
 
-/// The webhook the `webhook_*` keys describe. Without `webhook_url` the other three must be unset.
-fn webhook(lookup: &Lookup<'_>) -> Result<Option<Webhook>, SettingsError> {
-    let invalid = |key| {
-        let origin = lookup
-            .raw(key)
-            .map_or(Origin::Default, |(_, origin)| origin);
-        SettingsError::InvalidValue { key, origin }
+/// Whether `url` is an address a receiver can be posted to: `https://`, or `http://` with
+/// `allow_private`, with a host and no user name or password.
+fn receiver_url_ok(url: &str, allow_private: bool) -> bool {
+    let Ok(uri) = url.parse::<hyper::Uri>() else {
+        return false;
     };
-    let allow_private = lookup.switch("webhook_allow_private")?;
-    let types = lookup
-        .parse("webhook_types", parse_event_types)?
-        .unwrap_or_default();
-    let secret_file = lookup.path("webhook_secret_file")?;
-    let Some((url, _)) = lookup.raw("webhook_url") else {
-        for key in ["webhook_secret_file", "webhook_types"] {
-            if lookup.raw(key).is_some() {
-                return Err(invalid(key));
-            }
-        }
-        if allow_private {
-            return Err(invalid("webhook_allow_private"));
-        }
-        return Ok(None);
-    };
-    let uri = url
-        .parse::<hyper::Uri>()
-        .map_err(|_| invalid("webhook_url"))?;
     let scheme_ok = match uri.scheme_str() {
         Some("https") => true,
         Some("http") => allow_private,
@@ -841,14 +853,67 @@ fn webhook(lookup: &Lookup<'_>) -> Result<Option<Webhook>, SettingsError> {
         && uri
             .authority()
             .is_some_and(|authority| !authority.as_str().contains('@'));
-    if !scheme_ok || !host_ok {
-        return Err(invalid("webhook_url"));
+    scheme_ok && host_ok
+}
+
+fn invalid_key(lookup: &Lookup<'_>, key: &'static str) -> SettingsError {
+    let origin = lookup
+        .raw(key)
+        .map_or(Origin::Default, |(_, origin)| origin);
+    SettingsError::InvalidValue { key, origin }
+}
+
+/// The webhook the `webhook_*` keys describe. Without `webhook_url` `webhook_types` and
+/// `webhook_allow_private` must be unset, and `webhook_secret_file` only goes with
+/// `payment_check_url`, which signs with it too.
+fn webhook(lookup: &Lookup<'_>) -> Result<Option<Webhook>, SettingsError> {
+    let allow_private = lookup.switch("webhook_allow_private")?;
+    let types = lookup
+        .parse("webhook_types", parse_event_types)?
+        .unwrap_or_default();
+    let secret_file = lookup.path("webhook_secret_file")?;
+    let Some((url, _)) = lookup.raw("webhook_url") else {
+        if lookup.raw("webhook_types").is_some() {
+            return Err(invalid_key(lookup, "webhook_types"));
+        }
+        if secret_file.is_some() && lookup.raw("payment_check_url").is_none() {
+            return Err(invalid_key(lookup, "webhook_secret_file"));
+        }
+        if allow_private {
+            return Err(invalid_key(lookup, "webhook_allow_private"));
+        }
+        return Ok(None);
+    };
+    if !receiver_url_ok(&url, allow_private) {
+        return Err(invalid_key(lookup, "webhook_url"));
     }
-    let secret_file = secret_file.ok_or_else(|| invalid("webhook_secret_file"))?;
+    let secret_file = secret_file.ok_or_else(|| invalid_key(lookup, "webhook_secret_file"))?;
     Ok(Some(Webhook {
         url,
         secret_file,
         types,
+        allow_private,
+    }))
+}
+
+/// The payment check the `payment_check_*` keys describe. It needs `webhook_secret_file`.
+fn payment_check(lookup: &Lookup<'_>) -> Result<Option<PaymentCheckEndpoint>, SettingsError> {
+    let allow_private = lookup.switch("payment_check_allow_private")?;
+    let Some((url, _)) = lookup.raw("payment_check_url") else {
+        if allow_private {
+            return Err(invalid_key(lookup, "payment_check_allow_private"));
+        }
+        return Ok(None);
+    };
+    if !receiver_url_ok(&url, allow_private) {
+        return Err(invalid_key(lookup, "payment_check_url"));
+    }
+    let secret_file = lookup
+        .path("webhook_secret_file")?
+        .ok_or_else(|| invalid_key(lookup, "payment_check_url"))?;
+    Ok(Some(PaymentCheckEndpoint {
+        url,
+        secret_file,
         allow_private,
     }))
 }

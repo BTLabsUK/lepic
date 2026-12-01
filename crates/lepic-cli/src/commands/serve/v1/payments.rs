@@ -98,7 +98,8 @@ fn unknown(id: &str) -> Problem {
     }
 }
 
-/// The payment `id` and where it waits, or 404: `payment_declined` with `declined_at` when the
+/// The payment `id` and where it waits, or 404: `payment_declined` with `declined_at` (and
+/// `declined_note`, when the receiver gave one) when the
 /// receiver of a send this wallet made declined it unanswered (the wallet erased that send, so
 /// nothing else of it is left), `not_found` otherwise.
 async fn found<H: Host>(
@@ -109,21 +110,25 @@ async fn found<H: Host>(
         return Ok(found);
     }
     Err(match declined_at(service, id).await? {
-        Some(at) => Problem::payment_declined(id, at),
+        Some((at, note)) => Problem::payment_declined(id, at, note),
         None => unknown(id),
     })
 }
 
-/// When the receiver declined the send under the payment id `id`, if it did.
+/// When the receiver declined the send under the payment id `id`, if it did, with the note it
+/// gave.
 async fn declined_at<H: Host>(
     service: &Service<'_, H>,
     id: &str,
-) -> Result<Option<String>, CliError> {
+) -> Result<Option<(String, Option<String>)>, CliError> {
     let Ok(slate) = lepic_wallet::event::SlateId::parse(id) else {
         return Ok(None);
     };
-    let at = service.held.wallet.send_declined_at(slate).await?;
-    Ok(at.map(|at| at.to_string()))
+    let Some(at) = service.held.wallet.send_declined_at(slate).await? else {
+        return Ok(None);
+    };
+    let note = service.held.wallet.send_declined_note(slate).await?;
+    Ok(Some((at.to_string(), note)))
 }
 
 /// 409 `action_not_available` unless `payment` lists `action`.

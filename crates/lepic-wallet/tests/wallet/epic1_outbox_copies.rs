@@ -180,3 +180,40 @@ fn a_cancel_goes_to_the_mailboxes_that_took_a_copy_and_is_sent_again_after_a_fai
     due_over(&world, &world.payer, &relays);
     assert_eq!(world.relay.received("CancelTx"), 2);
 }
+
+/// ADR 0072 §2: a payment the payment check refused on one mailbox is refused from the stored
+/// refusal when its copy is read on another: the check is not asked again and the copy is
+/// taken off its mailbox.
+#[test]
+fn a_copy_of_a_payment_the_check_refused_is_not_asked_about_again() {
+    let world = World::new();
+    world.confirm_tips();
+    world.relay.set_relays_apart(true);
+    let check = crate::payment_check::Scripted::refusing("wrong amount");
+    world.issuer.wallet.set_payment_check(check.as_check());
+    let issued = world.issue_link(&world.issuer);
+    let relays = three(&world, &world.payer);
+    pay_over(&world, &relays, &issued.link);
+    let shop = delivery_mailbox(&issued.link, "shop.test").unwrap();
+    assert_eq!(world.relay.pending(&shop), 1);
+    let collect_on = |relays: &ContactRelays| {
+        world
+            .block_on(
+                world
+                    .issuer
+                    .wallet
+                    .contact_book()
+                    .contacts_collect(relays, CollectTrigger::Open),
+            )
+            .unwrap()
+            .epic1
+    };
+
+    assert_eq!(collect_on(&quick(&world, &world.issuer)), 0);
+    assert_eq!(check.asked().len(), 1);
+    assert_eq!(world.relay.pending(&shop), 1);
+
+    assert_eq!(collect_on(&alone_on(&world, &world.issuer, "shop.test")), 0);
+    assert_eq!(check.asked().len(), 1);
+    assert_eq!(world.relay.pending(&shop), 0);
+}

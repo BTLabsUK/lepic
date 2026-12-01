@@ -18,6 +18,7 @@ use crate::error::WalletError;
 use crate::event::{Event, SlateId, UndeliveredReply, UnknownSlate};
 use crate::finalize::{Answerer, FinalizeError};
 use crate::namespace::{self, Listing};
+use crate::payment_check::{Asked, Via};
 use crate::ports::{SecretVault, StoreOpener};
 use crate::receipt_cap::{NoRoom, Pool, Sender};
 use crate::receive::{ReceiveError, ReceiveRequest};
@@ -61,7 +62,8 @@ fn receive_is_permanent(error: &ReceiveError) -> bool {
         | ReceiveError::Excess(_)
         | ReceiveError::Slate(_)
         | ReceiveError::Encode(_)
-        | ReceiveError::Refused => true,
+        | ReceiveError::Refused
+        | ReceiveError::Declined { .. } => true,
     }
 }
 
@@ -511,7 +513,6 @@ where
         reply_to: &Destination,
         listing: Option<Listing>,
     ) -> Result<(), Settlement> {
-        let slate_id = Uuid::from_bytes(*proposal.id().as_bytes());
         let network = self.config().network;
         // The key part of an address alone identifies a sender; text that is no address of
         // the method is compared whole.
@@ -526,8 +527,20 @@ where
             key_of: &key_of,
         };
         let refuse = listing.is_none() && self.config().policy.refuse_unsolicited_payments;
+        // A listing S1 answers this wallet's own listing: someone asked for it.
+        let asked = listing.is_none().then(|| Asked {
+            account: None,
+            via: Via::Epicbox,
+            from: Some(reply_to.as_str().to_owned()),
+        });
         match self
-            .make_room(Pool::Transport(method.id()), slate_id, Some(sender), refuse)
+            .make_room(
+                Pool::Transport(method.id()),
+                proposal,
+                Some(sender),
+                refuse,
+                asked,
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -538,6 +551,8 @@ where
             Err(NoRoom::FromSender) => Err(Refusal::OpenReceiptsFromSender.into()),
             Err(NoRoom::Full) => Err(Refusal::OpenReceipts.into()),
             Err(NoRoom::Wallet(error)) => Err(Hold::Wallet(error).into()),
+            // Stock payers read no notices: a refusal sends nothing back (ADR 0072 §3).
+            Err(NoRoom::Declined(_)) => Err(Refusal::Declined.into()),
         }
     }
 }

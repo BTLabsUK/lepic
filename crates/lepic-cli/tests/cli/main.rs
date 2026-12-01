@@ -21,6 +21,7 @@ mod api_contract;
 mod api_metrics;
 mod api_network;
 mod api_open;
+mod api_payment_check;
 mod api_payments;
 mod api_service;
 mod api_tls;

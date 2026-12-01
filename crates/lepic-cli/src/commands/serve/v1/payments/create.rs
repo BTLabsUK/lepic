@@ -543,8 +543,8 @@ pub(in crate::commands::serve) async fn with_id<H: Host>(
         }
         // The receiver declined the send and the wallet erased it: a repeat must not make it
         // again (its slate id is spent, so a send under it is refused).
-        if let Some(at) = super::declined_at(service, id).await? {
-            return Err(Problem::payment_declined(id, at));
+        if let Some((at, note)) = super::declined_at(service, id).await? {
+            return Err(Problem::payment_declined(id, at, note));
         }
     }
     match service
@@ -948,7 +948,8 @@ fn send_command(
 }
 
 /// The answer to a send that failed: when the payment was made but its delivery failed, 201
-/// with the delivery `uncertain`; otherwise the failure.
+/// with the delivery `uncertain` and the error, with the payee's note when it refused with
+/// one; otherwise the failure.
 pub(in crate::commands::serve) async fn failed<H: Host>(
     service: &Service<'_, H>,
     id: Option<&str>,
@@ -961,7 +962,12 @@ pub(in crate::commands::serve) async fn failed<H: Host>(
     let Some(mut payment) = super::object(service, id).await? else {
         return Err(error.into());
     };
-    let detail = error.to_string();
+    // A payee that refused the payment with a note (ADR 0072 §2) is read here over HTTP and
+    // Tor, the one place this payer hears it.
+    let detail = match error.peer_said() {
+        Some(said) => format!("{error}: {said}"),
+        None => error.to_string(),
+    };
     let delivery = payment
         .delivery
         .get_or_insert_with(|| crate::api::model::Delivery {

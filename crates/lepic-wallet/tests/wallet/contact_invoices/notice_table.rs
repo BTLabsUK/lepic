@@ -23,6 +23,7 @@ fn every_kind(slate_id: SlateId) -> Vec<Notice> {
         Notice::Declined {
             slate_id,
             reason: None,
+            note: None,
         },
         Notice::Withdrawn { slate_id },
         Notice::PairFinished,

@@ -3,7 +3,7 @@
 Interactive version: [docs.btlabs.uk/developers/lepic/api/v1](https://docs.btlabs.uk/developers/lepic/api/v1/).
 
 `lepic serve` holds one wallet open and answers an HTTP API under `/api/v1` on a Unix socket, and
-on an owner TLS listener when that is on. This guide covers lepic 0.6.5. `lepic serve` runs on Unix only; on Windows the rest of the CLI runs but the API does not. The contract is
+on an owner TLS listener when that is on. This guide covers lepic 0.6.6. `lepic serve` runs on Unix only; on Windows the rest of the CLI runs but the API does not. The contract is
 [openapi.json](openapi.json), document version 2.0.0 (the path stays `/api/v1`); `GET /api/v1/openapi.json` returns the same
 document from a running serve. The
 [explorer](https://docs.btlabs.uk/developers/lepic/api/v1/explorer/) has every endpoint with its
@@ -24,7 +24,7 @@ curl --unix-socket ./w.sock http://lepic/api/v1/status
 ```
 
 ```json
-{"version":"0.6.5","uptime_s":5,"listeners":{"epicbox":{"state":"connected","relays":[{"host":"relay.example:443","group":"wallet","state":"attached","push":true,"connected_since":"2026-11-11T02:55:09.512041201Z"}]}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
+{"version":"0.6.6","uptime_s":5,"listeners":{"epicbox":{"state":"connected","relays":[{"host":"relay.example:443","group":"wallet","state":"attached","push":true,"connected_since":"2026-11-11T02:55:09.512041201Z"}]}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
 ```
 
 Read the accounts and their balances.
@@ -79,7 +79,7 @@ stateDiagram-v2
 | `posted` | The node took the transaction. | `post` until its expiry height, `recover` for a send |
 | `confirmed` | The transaction is on the chain. Within 1,440 blocks of its confirmation, a reorg that takes it off the chain reopens it: serve moves it back to `posted` (`received` for a payment you received, `sent` for a send not yet posted) and raises `payment.state_changed`. | none |
 | `cancelled` | Ended without a transaction. `state_reason` is `by_us`, `by_them`, or `recovered` once a recovery is done. | `recover` for a send whose inputs are still held for it |
-| `declined` | One side refused the invoice. `state_reason` says which. A send this wallet made that its receiver declines is erased instead: no payment is left, `GET /payments/{id}` answers 404 `payment_declined`, and `payment.declined` is raised. | none |
+| `declined` | One side refused the invoice. `state_reason` says which. A send this wallet made that its receiver declines is erased instead: no payment is left, `GET /payments/{id}` answers 404 `payment_declined` with `declined_at` and, when the receiver gave one, `declined_note`, and `payment.declined` is raised with the same two fields. | none |
 | `expired` | Ended at its expiry height. `state_reason` is `expired_no_answer` when the answer to a payment or invoice you started never came, `expired_not_mined` when it was answered but not mined, `expired_rejected_by_node` for a send whose every push the node's pool refused, `expired_orphaned` for a block reward whose block a reorganisation replaced (see [Coinbase outputs](#coinbase-outputs)), and `expired_inputs_reorged` for a send whose inputs a reorganisation took and that were still gone 60 blocks later (ADR 0071). | `recover` for a send whose inputs are still held for it |
 
 While serve is online, its refresh pushes a `finalized` payment to the node again until it is
@@ -496,8 +496,8 @@ curl --unix-socket ./w.sock -H 'content-type: application/json' \
   http://lepic/api/v1/payments
 ```
 
-A repeat of a send its receiver declined answers 404 `payment_declined` with `declined_at`, and
-stores nothing.
+A repeat of a send its receiver declined answers 404 `payment_declined` with `declined_at` and
+`declined_note` (when the receiver gave a note), and stores nothing.
 
 The answer is 201 with the payment in `awaiting_answer`. When the other wallet answers, serve
 finishes and posts it by itself.
@@ -702,7 +702,7 @@ in `config.toml`, or by their `LEPIC_*` variables (see
 | Key | Meaning |
 |---|---|
 | `webhook_url` | The endpoint. `https://` only |
-| `webhook_secret_file` | A file only its owner can read, one `whsec_` secret per line |
+| `webhook_secret_file` | A file only its owner can read, one `whsec_` secret per line. It also signs the payment check, so it is valid with either URL |
 | `webhook_types` | The event types to send, as `GET /events` takes them. All when unset. `events.skipped` is always sent as well, so a filter holds at most 31 patterns unless it names it |
 | `webhook_allow_private` | `true` allows `http://` and a loopback, private or link-local address |
 
@@ -735,6 +735,45 @@ curl --unix-socket ./w.sock -H 'content-type: application/json' \
 
 The [explorer](https://docs.btlabs.uk/developers/lepic/api/v1/explorer/) has the retry schedule,
 the address ranges serve refuses, and the fields of `data.object` in a webhook.
+
+## Payment check
+
+Serve can ask the service before the wallet signs a new payment nobody asked for (ADR 0072). It
+is off unless `payment_check_url` is set; then every such payment waits for the answer, for 10 s
+at most.
+
+| Key | Meaning |
+|---|---|
+| `payment_check_url` | The endpoint. `https://` only |
+| `payment_check_allow_private` | `true` allows `http://` and a loopback, private or link-local address |
+| `webhook_secret_file` | Required with `payment_check_url`; the webhook's secret file signs the request |
+
+The wallet asks once per new slate id, on the legacy Epicbox address, the HTTP and Tor foreign
+API, an epic1 address and a paired contact's slot, after `refuse_unsolicited_payments` and the open
+receipt caps. Its own sends and invoices, and payments the owner takes by hand, are not asked. The
+request is a POST with the webhook's headers and signature (`webhook-id` is `chk_`, the slate id,
+`_` and a number new for each request):
+
+```json
+{"type": "payment.check",
+ "data": {"id": "<slate id>", "account": "default", "amount": "12.50000000",
+          "their_message": "order 1042", "via": "epicbox",
+          "counterparty": {"address": "es…@epicbox.example"}}}
+```
+
+`via` is `epicbox`, `http`, `tor`, `epic1` or `contact`. `counterparty` is `{"address": …}`, or for
+`contact` `{"contact_id": "<hex id>"}`, or `{}` when the lane names no sender. Checks run one at a
+time, each with a 10 s limit, so a slow service delays the payers behind it. Answer within 10 s (5 s to connect) with
+status 200 and `{"decision": "take"}`, or `{"decision": "refuse", "note": "Order 1042 is 12.5
+EPIC"}`. The note is at most 120 bytes without control characters; a longer one is cut. Anything
+else (another status, a timeout, a body serve cannot read, a service that is down) means take:
+serve logs a warning without the body and the wallet takes the payment as it does with no check
+set. Over the legacy Epicbox address a refusal sends nothing back; over
+HTTP and Tor the payer's request fails at once with the note; an epic1 or contact payer gets a
+`declined` notice with it. With `connection_mode` or a Tor that expects Tor, a check elsewhere
+than this computer cannot be asked and every payment would be taken unchecked, so serve does not
+start unless `http_direct` is set; the same goes for an offline wallet. The request and answer are in the
+[OpenAPI document](openapi.json) under `webhooks`.
 
 ## Errors
 

@@ -32,13 +32,15 @@ use lepic_primitives::tx::TransactionBody;
 use lepic_slate::codec::{MediaType, WireSlate};
 use std::time::Duration;
 
+use crate::payment_check::Scripted;
+
 use lepic_store::{
     AccountIndex, InboxEntry, InboxStatus, OutputRecord, SlateStage, TxDirection, TxId, TxState,
     WalletStore,
 };
 use lepic_wallet::event::{ReceiptCap, RefusedPayment};
 use lepic_wallet::inbox::{InboxSummary, ListenHandle};
-use lepic_wallet::{Event, ReceiveRequest, WalletPolicy};
+use lepic_wallet::{Event, ReceiveRequest, Verdict, WalletPolicy};
 use world::World;
 
 const MAX_OPEN_RECEIPTS: usize = WalletPolicy::DEFAULT.max_open_receipts;
@@ -279,6 +281,24 @@ fn open_receipts_over_all_senders_are_capped_and_none_is_cancelled() {
     assert_eq!(incoming(&world, TxState::Received), MAX_OPEN_RECEIPTS);
     assert_eq!(incoming(&world, TxState::Cancelled), 0);
     assert_eq!(world.receiver.transactions(), MAX_OPEN_RECEIPTS);
+}
+
+#[test]
+fn at_the_per_sender_cap_the_payment_check_is_not_asked() {
+    let world = World::new();
+    let check = Scripted::new(Verdict::Take);
+    world.receiver_wallet.set_payment_check(check.as_check());
+    let sent = u32::try_from(MAX_OPEN_RECEIPTS_PER_SENDER).unwrap() + 1;
+    for n in 0..sent {
+        post_from(&world, 1, &s1_numbered(n));
+    }
+
+    let summary = world
+        .block_on(world.receiver_epicbox.drain(&world.receiver_wallet))
+        .unwrap();
+
+    assert_eq!(summary.rejected, 1);
+    assert_eq!(check.asked().len(), MAX_OPEN_RECEIPTS_PER_SENDER);
 }
 
 /// How many scheduler yields the second receive waits, swept from 0 to this.

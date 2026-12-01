@@ -7,7 +7,7 @@
 //! with a new `epoch`: a send that ends under another epoch drops its result, so a resume is
 //! never overwritten by an answer to the request it replaced.
 
-mod send;
+pub(super) mod send;
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -353,14 +353,7 @@ impl<N: NodeApi + 'static> Driver<'_, N> {
         let id = format!("evt_{source:016x}_{}", event.id);
         let body = payload(event).map_err(|_| "the event could not be encoded".to_owned())?;
         let timestamp = self.opened.wallet.ports().clock.now().as_second();
-        let headers = [
-            ("webhook-id", id.clone()),
-            ("webhook-timestamp", timestamp.to_string()),
-            (
-                "webhook-signature",
-                send::signature(secrets, &id, timestamp, &body),
-            ),
-        ];
+        let headers = send::signed_headers(secrets, &id, timestamp, &body);
         send::post(
             &self.config.url,
             self.config.allow_private,
@@ -784,6 +777,22 @@ mod tests {
     }
 
     const OBJECT: &[u8] = br#"{"object":{"id":"p1","kind":"invoice","state":"paid","address":"epic1xyz","handoff":{"a":1},"amount":"1.0","metadata":{"order":"7"}},"from_state":"awaiting_answer","to_state":"paid"}"#;
+
+    #[test]
+    fn a_payment_event_keeps_the_notices_out() {
+        let event = model::Event {
+            id: 1,
+            kind: "payment.received".to_owned(),
+            created_at: "2026-11-20T00:00:00Z".to_owned(),
+            data: serde_json::json!({ "object": {
+                "id": "p1", "kind": "payment", "state": "confirmed",
+                "their_notices": {"declined_note": "closed"}
+            }}),
+        };
+        let body: Value = serde_json::from_slice(&payload(event).unwrap()).unwrap();
+        assert_eq!(body["data"]["object"]["id"], "p1");
+        assert!(body["data"]["object"].get("their_notices").is_none());
+    }
 
     #[test]
     fn an_object_that_is_not_a_payment_is_sent_whole_but_for_a_contacts_secrets() {

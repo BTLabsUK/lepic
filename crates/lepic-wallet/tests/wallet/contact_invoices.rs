@@ -845,6 +845,7 @@ fn an_answer_to_a_send_its_receiver_declined_is_not_finalized() {
             lepic_wallet::notice::Notice::Declined {
                 slate_id,
                 reason: None,
+                note: None,
             },
             lepic_wallet::NoticeFrom::Pairing(ben_side),
         ))
@@ -870,6 +871,7 @@ fn take_decline_from(
             lepic_wallet::notice::Notice::Declined {
                 slate_id,
                 reason: None,
+                note: None,
             },
             lepic_wallet::NoticeFrom::Pairing(ben_side),
         ))
@@ -2523,4 +2525,49 @@ fn a_contact_view_shows_the_peer_cards_caps_and_no_pays_invoices_is_refused() {
         None,
     ));
     assert!(matches!(refused, Err(ContactError::DoesNotPayInvoices)));
+}
+
+/// ADR 0072 §2: a payment the issuer's payment check refuses is declined with the check's note,
+/// which the payer keeps; nothing is signed or stored on the issuer's side.
+#[test]
+fn a_payment_the_check_refuses_is_declined_with_its_note() {
+    let world = World::new();
+    let check = crate::payment_check::Scripted::refusing("wrong amount");
+    world.issuer.wallet.set_payment_check(check.as_check());
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let tx_id = send_through_mailbox(&world, &relays(&world.payer), ben_side);
+    let slate_id = world
+        .payer
+        .read(|repos| repos.transaction(tx_id))
+        .unwrap()
+        .slate_id
+        .unwrap();
+    let slate_id = lepic_slate::model::SlateId::from_bytes(slate_id.into_bytes());
+
+    world.collect(&world.issuer);
+    world.collect(&world.payer);
+
+    assert!(
+        world
+            .issuer
+            .read(|repos| repos.transaction_by_slate(
+                uuid::Uuid::from_bytes(*slate_id.as_bytes()),
+                lepic_store::TxDirection::Incoming
+            ))
+            .is_none()
+    );
+    assert_send_erased(&world.payer, tx_id);
+    assert_eq!(
+        world
+            .block_on(world.payer.wallet.send_declined_note(slate_id))
+            .unwrap()
+            .as_deref(),
+        Some("wrong amount")
+    );
+    let asked = check.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].via, lepic_wallet::Via::Contact);
+    assert_eq!(asked[0].slate_id, slate_id);
+    assert_eq!(asked[0].from, Some(shop_side.to_string()));
+    assert!(world.node.pushed_transactions().is_empty());
 }

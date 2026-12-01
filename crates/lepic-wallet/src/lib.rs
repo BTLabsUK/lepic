@@ -47,6 +47,7 @@ mod notices;
 mod onion_key;
 mod origin;
 mod other_wallet;
+pub mod payment_check;
 pub mod ports;
 mod post_retry;
 mod process;
@@ -79,6 +80,10 @@ pub use in_person_keys::{Epic1AccountKeys, IN_PERSON_REPLY_PREFIX};
 pub use lifecycle::{Password, RecoveryPhrase, WordCount, store_key, store_key_from_vault};
 pub use notices::{NoticeFrom, Taken, accepts, epic1_cancelled_notice};
 pub use onion_key::OnionKey;
+pub use payment_check::{
+    Asked, CHECK_TIMEOUT, IncomingPayment, Note, PaymentCheck, Screened, UnsolicitedTurn, Verdict,
+    Via,
+};
 pub use ports::{Clock, Ports, SecretVault, SecretVaultError, SharedRng, StoreOpener};
 #[cfg(feature = "sqlite")]
 pub use ports::{

@@ -8,7 +8,7 @@ slate files, pairs with contacts, and runs as a service with a local REST API. S
 flags, `LEPIC_*` variables and two optional files. Reports go to stdout as text or JSON, with a
 documented exit code.
 
-This page describes `lepic 0.6.5`. Every option is also in `lepic COMMAND --help`. Settings files
+This page describes `lepic 0.6.6`. Every option is also in `lepic COMMAND --help`. Settings files
 are in [Configuration](configuration.md), task-by-task examples with the matching API calls in
 [Recipes](recipes.md).
 
@@ -18,7 +18,7 @@ are in [Configuration](configuration.md), task-by-task examples with the matchin
    later.
 
    ```bash
-   cargo build --release -p lepic-cli      # prints lepic 0.6.5 from ./target/release/lepic --version
+   cargo build --release -p lepic-cli      # prints lepic 0.6.6 from ./target/release/lepic --version
    ```
 
 2. **Set the password source.** Commands that open the wallet read the password from a file, a
@@ -525,7 +525,7 @@ sealed.
 reports the first send with `repeated: true` and exit code 0, or fails with code 7 when the
 account, amount, destination or transport differ. `lepic tx show --slate-id UUID` finds it.
 
-A send its payee declined is erased. `tx show --slate-id ID`, and a `tx send --slate-id ID` that reuses the id, then fail with exit code 6, kind `not_found`, `code: "payment_declined"` and `declined_at` in the JSON error. Nothing was paid. A new send needs a new slate id.
+A send its payee declined is erased. `tx show --slate-id ID`, and a `tx send --slate-id ID` that reuses the id, then fail with exit code 6, kind `not_found`, `code: "payment_declined"` and `declined_at` in the JSON error, with `declined_note` and a line "the other wallet says: …" when the payee gave a note. Nothing was paid. A new send needs a new slate id.
 
 Exit codes: 8 not enough spendable funds, 7 refused, 10 transport failed, 11 stored but not
 delivered or posted.
@@ -988,7 +988,8 @@ is refused with "tor is expected and ... would connect directly", and nothing co
 - the `http` entry of an epic1 link, which the payer leaves out (a link with only `http`
   entries is refused);
 - the `lepic serve` webhook, which is held: its state shows `config_error` with the reason, and
-  no attempt counts.
+  no attempt counts;
+- the `lepic serve` payment check: a check that cannot be asked at all (offline, or Tor expected and the URL elsewhere) stops serve from starting, since every payment would be taken unchecked.
 
 A payee or webhook on this computer (`localhost` or a loopback address) is still reached
 directly. `http_direct = true` (`LEPIC_HTTP_DIRECT`) reaches the others directly too.
@@ -1209,7 +1210,7 @@ lepic serve --http --port 3415                                             # als
 ```
 
 ```json
-{"version":"0.6.5","uptime_s":5,"listeners":{"epicbox":{"state":"connected"}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
+{"version":"0.6.6","uptime_s":5,"listeners":{"epicbox":{"state":"connected"}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
 ```
 
 `refresh` has `"failures":0` and a `last_success_at` when serve reaches the node. If it cannot,
@@ -1468,7 +1469,7 @@ object per command on stdout:
 
 `lepic --output json wallet address` prints `{"address":"..."}` and `lepic --output json tx list` prints `{"account":"default","transactions":[]}`.
 
-A failure prints an `error` object, with `kind` named as in the exit code table. Two optional keys name a case a client may act on: `code` (only `payment_declined` today) and `declined_at` (when the payee declined):
+A failure prints an `error` object, with `kind` named as in the exit code table. Optional keys name a case a client may act on: `code` (only `payment_declined` today), `declined_at` (when the payee declined) and `declined_note` (the payee's note, when it gave one):
 
 ```json
 {"error":{"kind":"wrong_password","exit_code":4,"message":"wallet operation failed","causes":["password did not unlock the wallet"]}}

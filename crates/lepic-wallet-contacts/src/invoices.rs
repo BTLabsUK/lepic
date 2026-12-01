@@ -35,7 +35,7 @@ use lepic_wallet::invoice::{InvoiceError, InvoiceRequest, IssuedInvoice, PaidInv
 use lepic_wallet::notice::{Notice, Payload, classify_text};
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 use lepic_wallet::receive::{ReceiveError, ReceiveRequest, legacy_codecs};
-use lepic_wallet::{NoticeFrom, SlateFormat, Taken};
+use lepic_wallet::{Asked, Note, NoticeFrom, Screened, SlateFormat, Taken, Via};
 
 /// Requests for the same amount from one contact within this window are grouped, so the user
 /// is asked before a second payment (RFC 0002 12.6).
@@ -658,7 +658,7 @@ where
                     || !record.allow_invoices
                     || self.wallet.config().policy.refuse_unsolicited_invoices
                 {
-                    return self.refuse_contact_slate(contact_id, &slate).await;
+                    return self.refuse_contact_slate(contact_id, &slate, None).await;
                 }
                 self.park_contact_invoice(
                     record,
@@ -703,7 +703,9 @@ where
 
     /// Receives a contact's S1 and answers it through the outbox, when its slate id is free and
     /// the open receipt caps leave room. At a cap it is refused as one nobody asked for is:
-    /// nothing is received, the contact is sent a `declined`, and no receipt is cancelled.
+    /// nothing is received, the contact is sent a `declined`, and no receipt is cancelled. A new
+    /// one is then screened by the wallet ([`lepic_wallet::Wallet::screen_payment`]): refused,
+    /// the contact is sent a `declined` with the payment check's note.
     async fn take_contact_payment(
         &self,
         contact_id: ContactId,
@@ -721,31 +723,53 @@ where
             warn!("payment from a contact under a slate id in use dropped");
             return Ok(Handled::Stored);
         }
-        if !self
-            .contact_receipt_room(contact_id, uuid(slate.id()))
-            .await?
-        {
-            debug!("payment from a contact over the open receipt caps refused");
-            return self.refuse_contact_slate(contact_id, slate).await;
-        }
-        if self.wallet.config().policy.refuse_unsolicited_payments
-            && !self.received_before(uuid(slate.id())).await?
-        {
-            return self.refuse_contact_slate(contact_id, slate).await;
-        }
-        let received = match self
-            .wallet
-            .receive(&file_method(), wire, ReceiveRequest::default())
-            .await
-        {
-            Ok(received) => received,
-            Err(ReceiveError::Node(_) | ReceiveError::Wallet(_)) => {
-                return Ok(Handled::Later);
+        // The contact's caps, the policy and the payment check are applied and the S1
+        // received under the wallet's turn at payments nobody asked for, as on every lane, so
+        // two passes at the last free place cannot both take one.
+        let received = {
+            let turn = self.wallet.take_unsolicited_turn().await;
+            if !self
+                .contact_receipt_room(contact_id, uuid(slate.id()))
+                .await?
+            {
+                drop(turn);
+                debug!("payment from a contact over the open receipt caps refused");
+                return self.refuse_contact_slate(contact_id, slate, None).await;
             }
-            Err(error) => {
-                debug!(error = %ErrorChain(&error), "slate from a contact refused");
-                told.dropped = Some(QuarantineReason::ReceiveRefused);
-                return Ok(Handled::Stored);
+            let asked = Asked {
+                account: None,
+                via: Via::Contact,
+                from: Some(contact_id.to_string()),
+            };
+            let screened = self
+                .wallet
+                .screen_payment(&turn, slate, asked, lepic_transport::file::FILE)
+                .await;
+            match screened {
+                Ok(Screened::Take) => {}
+                Ok(Screened::Refuse(note)) => {
+                    drop(turn);
+                    return self.refuse_contact_slate(contact_id, slate, note).await;
+                }
+                Err(error) => {
+                    debug!(error = %ErrorChain(&error), "payment check of a contact's payment failed");
+                    return Ok(Handled::Later);
+                }
+            }
+            match self
+                .wallet
+                .receive(&file_method(), wire, ReceiveRequest::default())
+                .await
+            {
+                Ok(received) => received,
+                Err(ReceiveError::Node(_) | ReceiveError::Wallet(_)) => {
+                    return Ok(Handled::Later);
+                }
+                Err(error) => {
+                    debug!(error = %ErrorChain(&error), "slate from a contact refused");
+                    told.dropped = Some(QuarantineReason::ReceiveRefused);
+                    return Ok(Handled::Stored);
+                }
             }
         };
         self.link_exchange(contact_id, received.tx_id, uuid(slate.id()))
@@ -914,22 +938,6 @@ where
         .await
     }
 
-    /// Whether this wallet received the S1 `slate_id` before, so its stored S2 goes back again
-    /// whatever the policy says now.
-    async fn received_before(&self, slate_id: Uuid) -> Result<bool, ContactError> {
-        let session = self.wallet.session()?;
-        self.contact_work(move |_, _| {
-            Ok(session.store.read(|repos| {
-                Ok::<_, StoreError>(
-                    repos
-                        .transaction_by_slate(slate_id, TxDirection::Incoming)?
-                        .is_some(),
-                )
-            })?)
-        })
-        .await
-    }
-
     /// Refuses a contact's S1 or I1 nobody asked for, under the wallet policy's
     /// `refuse_unsolicited_payments` or `refuse_unsolicited_invoices` (ADR 0045), an S1 over
     /// the open receipt caps, and an I1 from a contact not verified or not allowed to send
@@ -941,6 +949,7 @@ where
         &self,
         contact_id: ContactId,
         slate: &lepic_slate::model::Slate,
+        note: Option<Note>,
     ) -> Result<lepic_epicbox::Handled, ContactError> {
         let slate_uuid = uuid(slate.id());
         let session = self.wallet.session()?;
@@ -962,6 +971,7 @@ where
         let notice = Notice::Declined {
             slate_id: slate.id(),
             reason: None,
+            note,
         };
         self.send_contact_notice(contact_id, notice).await?;
         info!(slate_id = %slate.id(), "slate from a contact refused");
@@ -1177,6 +1187,7 @@ where
             Notice::Declined {
                 slate_id,
                 reason: None,
+                note: None,
             },
         )
         .await
@@ -1202,6 +1213,7 @@ where
                 Notice::Declined {
                     slate_id: SlateId::from_bytes(slate_id.into_bytes()),
                     reason: None,
+                    note: None,
                 },
             )
             .await?;

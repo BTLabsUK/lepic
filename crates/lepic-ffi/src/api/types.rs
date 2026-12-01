@@ -520,6 +520,9 @@ pub struct TransactionDetails {
     /// wallet itself, or one an open recovery holds. Show the send as declined by the receiver.
     /// `None` for every other transaction.
     pub receiver_declined_at_ms: Option<i64>,
+    /// The note the receiver gave when it declined (`receiver_declined_at_ms`), when it gave
+    /// one. `None` otherwise.
+    pub receiver_declined_note: Option<String>,
     /// For a send over stock Epicbox still waiting for its answer: when a refresh marked it
     /// unanswered, a day after it was made. Such a receiver may be offline or at its open
     /// receipt caps, and cannot say so. Show the send as not answered; an answer that comes
@@ -1938,7 +1941,7 @@ pub enum WalletEventKind {
     /// or the payee of an epic1 payment to the send's reply key. `tx_id` and `slate_id` are
     /// set. The send never happened: it was erased with its change and its inputs unlocked, so
     /// `tx_id` no longer names a stored transaction. Raised once per send. A cancellation the
-    /// relay reports raises nothing.
+    /// relay reports raises nothing. `declined_note` is the receiver's note, when it gave one.
     PaymentDeclined,
     /// An answer to an in-person code this wallet showed was taken, from its reply mailbox or
     /// by `EpicWallet::in_person_take`: `tx_id`, `slate_id`, `slate_stage` (`S2` or `I2`),
@@ -2040,6 +2043,9 @@ pub struct WalletEvent {
     pub delivery_state: Option<DeliveryState>,
     /// For `PaymentRefused`: the cap that refused it; `None` for a cap a later core adds.
     pub receipt_cap: Option<ReceiptCap>,
+    /// For `PaymentDeclined`: what the receiver said with its refusal (a payment check's note),
+    /// when it said anything. The send is erased, so this is the payer's chance to show it.
+    pub declined_note: Option<String>,
 }
 
 impl WalletEvent {
@@ -2078,6 +2084,7 @@ impl WalletEvent {
             recovery_state: None,
             delivery_state: None,
             receipt_cap: None,
+            declined_note: None,
         }
     }
 }

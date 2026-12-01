@@ -758,9 +758,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if 1.0.1",
  "cpufeatures 0.3.1",
@@ -981,7 +981,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "sha2 0.11.1",
  "subtle",
@@ -1826,7 +1826,7 @@ checksum = "8f512e325a1a71bf3273fb9b7fc9e5d96dac136fb4a95d0e6637001b12ea3e09"
 dependencies = [
  "aead 0.6.1",
  "chacha20poly1305 0.11.0",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "hkdf",
  "hybrid-array",
  "rand_core 0.10.1",
@@ -2301,7 +2301,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lepic-contact"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305 0.11.0",
@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-crypto"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "epic_secp256k1zkp",
  "rand_core 0.10.1",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-keychain"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "argon2",
  "bip39",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-legacy-slate"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "lepic-crypto",
  "lepic-primitives",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-node"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-primitives"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "blake2",
  "lepic-crypto",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-seal"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-slate"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "lepic-crypto",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-store"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "blake2",
  "chacha20poly1305 0.11.0",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-transport"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "lepic-crypto",
  "lepic-legacy-slate",
@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "lepic-wallet"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "blake2",
  "ed25519-dalek 3.0.0",
@@ -5458,7 +5458,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
 ]

@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac as _};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Uri};
@@ -27,7 +27,7 @@ const MAX_SECRET_FILE: u64 = 64 * 1024;
 
 /// The secrets of the file `path`: the base64-decoded part after `whsec_` of each line. The
 /// file is read at each call, so a new secret needs no restart. Blank lines are skipped.
-pub(super) fn secrets(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+pub(in crate::commands::serve) fn secrets(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
     let failed = |what: &str| format!("the secret file {what}");
     let file = std::fs::File::open(path).map_err(|_| failed("could not be opened"))?;
     #[cfg(unix)]
@@ -63,7 +63,7 @@ pub(super) fn secrets(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
 }
 
 /// The `webhook-signature` value: `v1,<signature>` for each of `secrets`, space-separated.
-pub(super) fn signature(
+pub(in crate::commands::serve) fn signature(
     secrets: &[Zeroizing<Vec<u8>>],
     id: &str,
     timestamp: i64,
@@ -125,7 +125,7 @@ pub(super) fn is_public(ip: IpAddr) -> bool {
 
 /// How long a request waits.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Limits {
+pub(in crate::commands::serve) struct Limits {
     /// Resolving, connecting and the TLS handshake.
     pub connect: Duration,
     /// The whole request.
@@ -133,16 +133,16 @@ pub(super) struct Limits {
 }
 
 /// Whether `url` names this computer, which a webhook reaches directly whatever the tor settings.
-pub(super) fn is_on_this_computer(url: &str) -> bool {
+pub(in crate::commands::serve) fn is_on_this_computer(url: &str) -> bool {
     url.parse::<Uri>()
         .ok()
         .and_then(|uri| uri.host().map(lepic_node::is_loopback_host))
         .unwrap_or(false)
 }
 
-/// POSTs `body` with `headers` to `url`. Ok on a 2xx answer; the error says why not, without
-/// the URL. Unless `allow_private`, every address the host resolves to must be public, and the
-/// connection goes to one of those, with the URL's host for SNI and `Host`.
+/// POSTs `body` with `headers` to `url`. Ok on a 2xx answer, whatever its body; the error says
+/// why not, without the URL. Unless `allow_private`, every address the host resolves to must be
+/// public, and the connection goes to one of those, with the URL's host for SNI and `Host`.
 pub(super) async fn post(
     url: &str,
     allow_private: bool,
@@ -150,6 +150,48 @@ pub(super) async fn post(
     body: Vec<u8>,
     limits: Limits,
 ) -> Result<(), String> {
+    request(url, allow_private, headers, body, limits, false)
+        .await
+        .map(|_| ())
+}
+
+/// The most of an answer's body [`post_read`] keeps.
+const MAX_ANSWER: usize = 16 * 1024;
+
+/// As [`post`], but only a 200 counts, and the body of that answer is returned, read up to a
+/// limit: an answer that is longer is an error.
+pub(in crate::commands::serve) async fn post_read(
+    url: &str,
+    allow_private: bool,
+    headers: &[(&'static str, String)],
+    body: Vec<u8>,
+    limits: Limits,
+) -> Result<Vec<u8>, String> {
+    request(url, allow_private, headers, body, limits, true).await
+}
+
+/// The three Standard Webhooks headers for `body`, made for this attempt.
+pub(in crate::commands::serve) fn signed_headers(
+    secrets: &[Zeroizing<Vec<u8>>],
+    id: &str,
+    timestamp: i64,
+    body: &[u8],
+) -> [(&'static str, String); 3] {
+    [
+        ("webhook-id", id.to_owned()),
+        ("webhook-timestamp", timestamp.to_string()),
+        ("webhook-signature", signature(secrets, id, timestamp, body)),
+    ]
+}
+
+async fn request(
+    url: &str,
+    allow_private: bool,
+    headers: &[(&'static str, String)],
+    body: Vec<u8>,
+    limits: Limits,
+    read_body: bool,
+) -> Result<Vec<u8>, String> {
     let uri: Uri = url.parse().map_err(|_| "the url is not valid".to_owned())?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -196,7 +238,7 @@ pub(super) async fn post(
         })
         .await
         .map_err(|_| "connecting timed out".to_owned())??;
-        exchange(stream, request).await
+        exchange(stream, request, read_body).await
     };
     tokio::time::timeout(limits.total, work)
         .await
@@ -234,32 +276,52 @@ enum Stream {
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
-/// Sends `request` over `stream` and judges the status; the answer's body is not read.
-async fn exchange(stream: Stream, request: Request<Full<Bytes>>) -> Result<(), String> {
+/// Sends `request` over `stream`, judges the status and, when `read_body`, reads the body of a
+/// success.
+async fn exchange(
+    stream: Stream,
+    request: Request<Full<Bytes>>,
+    read_body: bool,
+) -> Result<Vec<u8>, String> {
     match stream {
-        Stream::Plain(stream) => run(stream, request).await,
-        Stream::Tls(stream) => run(*stream, request).await,
+        Stream::Plain(stream) => run(stream, request, read_body).await,
+        Stream::Tls(stream) => run(*stream, request, read_body).await,
     }
 }
 
 async fn run<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     request: Request<Full<Bytes>>,
-) -> Result<(), String> {
+    read_body: bool,
+) -> Result<Vec<u8>, String> {
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| "the connection failed".to_owned())?;
     let connection = tokio::spawn(connection);
     let answer = sender.send_request(request).await;
-    connection.abort();
-    let status = answer
-        .map_err(|_| "the connection dropped before an answer".to_owned())?
-        .status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("the receiver answered {status}"))
+    let result = async {
+        let answer = answer.map_err(|_| "the connection dropped before an answer".to_owned())?;
+        let status = answer.status();
+        if read_body {
+            // The check takes exactly 200, as the docs say; a 3xx is not followed.
+            if status != hyper::StatusCode::OK {
+                return Err(format!("the receiver answered {status}"));
+            }
+        } else if !status.is_success() {
+            return Err(format!("the receiver answered {status}"));
+        }
+        if !read_body {
+            return Ok(Vec::new());
+        }
+        let body = http_body_util::Limited::new(answer.into_body(), MAX_ANSWER)
+            .collect()
+            .await
+            .map_err(|_| "the answer could not be read or is too long".to_owned())?;
+        Ok(body.to_bytes().to_vec())
     }
+    .await;
+    connection.abort();
+    result
 }
 
 #[cfg(test)]
@@ -392,6 +454,71 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, "the url is not https");
+    }
+
+    /// A loopback server that answers one request with `reply` and keeps the connection open
+    /// when `stall` is set, so a body that was promised never ends.
+    async fn answer_once(reply: String, stall: bool) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                data.extend_from_slice(&chunk[..read]);
+            }
+            let _ = stream.write_all(reply.as_bytes()).await;
+            if stall {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_webhook_answer_with_a_long_body_still_counts_as_delivered() {
+        let body = "x".repeat(MAX_ANSWER + 1024);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let url = answer_once(reply.clone(), false).await;
+        assert_eq!(post(&url, true, &[], b"{}".to_vec(), LIMITS).await, Ok(()));
+        // The check's reader refuses the same answer.
+        let url = answer_once(reply, false).await;
+        assert!(
+            post_read(&url, true, &[], b"{}".to_vec(), LIMITS)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_webhook_answer_whose_body_never_ends_still_counts_as_delivered() {
+        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\nabc".to_owned();
+        let url = answer_once(reply, true).await;
+        assert_eq!(post(&url, true, &[], b"{}".to_vec(), LIMITS).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn post_read_takes_exactly_a_200() {
+        for status in ["204 No Content", "201 Created", "302 Found"] {
+            let reply =
+                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let url = answer_once(reply, false).await;
+            assert!(
+                post_read(&url, true, &[], b"{}".to_vec(), LIMITS)
+                    .await
+                    .is_err(),
+                "{status}"
+            );
+        }
     }
 
     #[cfg(unix)]

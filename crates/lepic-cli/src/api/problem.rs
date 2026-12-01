@@ -131,6 +131,9 @@ struct Document {
     /// For `payment_declined`: when the receiver declined the send.
     #[serde(skip_serializing_if = "Option::is_none")]
     declined_at: Option<String>,
+    /// For `payment_declined`: what the receiver said with its refusal, when it said anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declined_note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<FieldError>,
     /// For `slate_too_large`: the size, the limit and the inputs.
@@ -196,6 +199,7 @@ impl Problem {
             payment_id: None,
             contact_id: None,
             declined_at: None,
+            declined_note: None,
             errors: Vec::new(),
             slate: None,
             allow: None,
@@ -390,7 +394,12 @@ impl Problem {
 
     /// 404 `payment_declined`: the receiver of the send `id` declined it at `declined_at`. The
     /// wallet erased the send and unlocked its inputs, so it holds nothing else of it.
-    pub(crate) fn payment_declined(id: &str, declined_at: String) -> Self {
+    /// `declined_note` is what the receiver said with its refusal, when it said anything.
+    pub(crate) fn payment_declined(
+        id: &str,
+        declined_at: String,
+        declined_note: Option<String>,
+    ) -> Self {
         let mut problem = Self::of(
             Category::NotFound,
             "payment_declined",
@@ -400,6 +409,7 @@ impl Problem {
         )
         .with_payment(id);
         problem.0.declined_at = Some(declined_at);
+        problem.0.declined_note = declined_note;
         problem
     }
 

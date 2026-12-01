@@ -27,7 +27,8 @@ use crate::error::WalletError;
 use crate::invoice::earliest_cutoff;
 use crate::legacy_history::{self, TxOrigin};
 use crate::notices::{
-    cancelled_report, payer_declined_report, posted_report, receiver_declined_report,
+    cancelled_report, payer_declined_report, posted_report, receiver_declined_note,
+    receiver_declined_report,
 };
 use crate::ports::{SecretVault, StoreOpener};
 use crate::post_retry::refused_every_time;
@@ -130,6 +131,10 @@ pub struct TransactionDetails {
     /// not erase (a send to the wallet itself, or one an open recovery holds). Show the send as
     /// declined by the receiver. `None` for any other transaction.
     pub receiver_declined_at: Option<Timestamp>,
+    /// For a send with [`TransactionDetails::receiver_declined_at`], the note its receiver
+    /// gave with the decline (ADR 0072): at most 120 bytes, without control characters. Show
+    /// it as the receiver's words. `None` when it gave none, and for any other transaction.
+    pub receiver_declined_note: Option<String>,
     /// For a send over stock Epicbox that still waits for its answer, when a refresh marked it
     /// unanswered, a day after it was made. Such a receiver cannot say that it refused the
     /// payment, as one at its open receipt caps does, or that it is offline. Show the send as
@@ -418,17 +423,22 @@ fn sender_report(
     }
 }
 
-/// When the receiver of a send this wallet made declined it unanswered. Read only for an
-/// outgoing transaction.
+/// When the receiver of a send this wallet made declined it unanswered, and the note it gave.
+/// Read only for an outgoing transaction.
 fn receiver_decline(
     repos: &dyn Repositories,
     transaction: &StoredTransaction,
-) -> Result<Option<Timestamp>, StoreError> {
+) -> Result<(Option<Timestamp>, Option<String>), StoreError> {
     match transaction.entry.slate_id {
         Some(slate_id) if transaction.entry.direction == TxDirection::Outgoing => {
-            receiver_declined_report(repos, slate_id)
+            let at = receiver_declined_report(repos, slate_id)?;
+            let note = match at {
+                Some(_) => receiver_declined_note(repos, slate_id)?,
+                None => None,
+            };
+            Ok((at, note))
         }
-        _ => Ok(None),
+        _ => Ok((None, None)),
     }
 }
 
@@ -617,6 +627,24 @@ where
         .await
     }
 
+    /// The note the receiver of this wallet's send under `slate_id` declined it with (ADR
+    /// 0072), beside [`Wallet::send_declined_at`]. `None` when no decline was taken for it or
+    /// its receiver gave no note. Reads only the store. Fails with [`WalletError::Locked`].
+    #[instrument(skip_all, fields(wallet = %self.config().name, slate_id = %slate_id))]
+    pub async fn send_declined_note(
+        &self,
+        slate_id: SlateId,
+    ) -> Result<Option<String>, WalletError> {
+        let session = self.session()?;
+        let uuid = Uuid::from_bytes(*slate_id.as_bytes());
+        self.blocking(move |_, _| {
+            session
+                .store
+                .read(|repos| Ok(receiver_declined_note(repos, uuid)?))
+        })
+        .await
+    }
+
     /// Every stored transaction of `account` with its details, newest first: in the reverse of
     /// the order they were stored in. Reads only the store. Fails with [`WalletError::Locked`]
     /// or an [`AccountError::UnknownAccount`].
@@ -788,6 +816,7 @@ fn imported_messages(messages: &[lepic_store::ImportedMessage]) -> Vec<SlateMess
 /// What the stored slates carry is decoded once per session by `slates`; the rest is read from
 /// the store on each call.
 #[allow(clippy::too_many_arguments)] // What one call reads once for all its transactions.
+#[allow(clippy::too_many_lines)] // One read per field of the details, in field order.
 fn details(
     repos: &dyn Repositories,
     codecs: &CodecRegistry,
@@ -851,7 +880,7 @@ fn details(
         transaction.entry.slate_id,
         transaction.entry.state,
     )?;
-    let receiver_declined_at = receiver_decline(repos, &transaction)?;
+    let (receiver_declined_at, receiver_declined_note) = receiver_decline(repos, &transaction)?;
     let payer_declined_at = payer_decline(repos, &transaction)?;
     let unverified =
         origin == TxOrigin::OtherWallet && crate::other_wallet::is_unverified(repos, tx_id)?;
@@ -871,6 +900,7 @@ fn details(
         sender_reported_posted_at,
         sender_reported_cancelled_at,
         receiver_declined_at,
+        receiver_declined_note,
         unanswered_at: crate::unanswered::unanswered_at(repos, &transaction.entry)?,
         payer_declined_at,
         output_commits,

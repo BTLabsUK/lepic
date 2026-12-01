@@ -17,6 +17,12 @@ pub(crate) fn record_payment(repos: &mut dyn Repositories, tx_id: TxId) -> Resul
     repos.put_setting(&format!("{TX_PREFIX}{}", tx_id.0), "0")
 }
 
+/// Deletes the index kept for `tx_id`, in the caller's store write, for a transaction that is
+/// erased.
+pub(crate) fn forget_payment(repos: &mut dyn Repositories, tx_id: TxId) -> Result<(), StoreError> {
+    repos.delete_setting(&format!("{TX_PREFIX}{}", tx_id.0))
+}
+
 /// The epic1 address index the payment `tx_id` came to; `None` for a transaction that did not
 /// come to an epic1 address, or whose stored index is damaged: it is only shown, and a
 /// damaged one does not keep the transaction from being listed.

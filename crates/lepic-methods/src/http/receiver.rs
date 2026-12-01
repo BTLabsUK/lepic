@@ -157,8 +157,9 @@ pub fn coinbase_answer(coinbase: &Coinbase) -> CoinbaseAnswer {
 /// The class the foreign server answers a failed receive with: [`Refusal::Rejected`] when the
 /// same slate would fail the same way again, so the sender gains nothing by trying again, as
 /// the engine's inbox decides for a message; [`Refusal::OpenReceipts`] at the open receipt caps;
-/// [`Refusal::Unavailable`] for everything else about this wallet, its node or the process that
-/// may pass.
+/// [`Refusal::Declined`] with its note when the payment check refused it; and
+/// [`Refusal::Unavailable`] for everything else about this wallet, its node or the process
+/// that may pass.
 pub fn refuse(error: &ReceiveError) -> Refusal {
     match error {
         ReceiveError::Decode(_)
@@ -193,6 +194,7 @@ pub fn refuse(error: &ReceiveError) -> Refusal {
             | WalletError::InvalidListing,
         ) => Refusal::Rejected,
         ReceiveError::OpenReceipts(_) => Refusal::OpenReceipts,
+        ReceiveError::Declined { note } => Refusal::Declined(note.as_deref().copied()),
         _ => Refusal::Unavailable,
     }
 }

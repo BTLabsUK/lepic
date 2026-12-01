@@ -188,6 +188,24 @@ fn ignores_method_direct_require_min_and_unknown_keys() {
     assert_eq!(link.amount, None);
 }
 
+/// A `t=` key, as an ADR 0072 draft once wrote for an order tag, is an unknown key: the link
+/// reads as the same link without it.
+#[test]
+fn a_t_key_is_ignored_like_any_unknown_key() {
+    let plain = Epic1Link::parse(&link_text(
+        Network::Mainnet,
+        "amount=1.5&http=pay.example.com",
+    ))
+    .unwrap();
+    let tagged = Epic1Link::parse(&link_text(
+        Network::Mainnet,
+        "amount=1.5&t=order-17&http=pay.example.com",
+    ))
+    .unwrap();
+    assert_eq!(tagged, plain);
+    assert!(tagged.ignored.is_empty());
+}
+
 #[test]
 fn message_aliases_and_bounds() {
     for key in ["message", "note", "memo"] {

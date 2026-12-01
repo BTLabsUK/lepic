@@ -13,5 +13,6 @@ pub mod host_rule;
 #[cfg(any(test, feature = "loopback"))]
 pub mod loopback;
 pub mod method;
+pub mod note;
 pub mod policy;
 pub mod transport;

@@ -86,3 +86,4 @@ they were written, and the file names do not change.
 | [0069](0069-epic1-payment-proofs.md) | Payment proofs for epic1 payments, signed by a tweak of the delivery key | accepted |
 | [0070](0070-coinbase-candidates-by-block.md) | Coinbase candidates are checked by block, and a reward a reorganisation takes expires | accepted |
 | [0071](0071-reorged-send-inputs.md) | A send whose inputs a reorganisation took waits for them | proposed |
+| [0072](0072-matching-payments-to-orders.md) | Matching payments to orders: invoices and the payment check on every lane | accepted |

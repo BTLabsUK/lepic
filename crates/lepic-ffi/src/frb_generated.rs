@@ -16907,6 +16907,7 @@ impl SseDecode for crate::api::types::TransactionDetails {
         let mut var_senderReportedPostedAtMs = <Option<i64>>::sse_decode(deserializer);
         let mut var_senderReportedCancelledAtMs = <Option<i64>>::sse_decode(deserializer);
         let mut var_receiverDeclinedAtMs = <Option<i64>>::sse_decode(deserializer);
+        let mut var_receiverDeclinedNote = <Option<String>>::sse_decode(deserializer);
         let mut var_unansweredAtMs = <Option<i64>>::sse_decode(deserializer);
         let mut var_unverified = <bool>::sse_decode(deserializer);
         let mut var_coinbase = <bool>::sse_decode(deserializer);
@@ -16951,6 +16952,7 @@ impl SseDecode for crate::api::types::TransactionDetails {
             sender_reported_posted_at_ms: var_senderReportedPostedAtMs,
             sender_reported_cancelled_at_ms: var_senderReportedCancelledAtMs,
             receiver_declined_at_ms: var_receiverDeclinedAtMs,
+            receiver_declined_note: var_receiverDeclinedNote,
             unanswered_at_ms: var_unansweredAtMs,
             unverified: var_unverified,
             coinbase: var_coinbase,
@@ -17343,6 +17345,7 @@ impl SseDecode for crate::api::types::WalletEvent {
         let mut var_deliveryState =
             <Option<crate::api::types::DeliveryState>>::sse_decode(deserializer);
         let mut var_receiptCap = <Option<crate::api::types::ReceiptCap>>::sse_decode(deserializer);
+        let mut var_declinedNote = <Option<String>>::sse_decode(deserializer);
         return crate::api::types::WalletEvent {
             kind: var_kind,
             session: var_session,
@@ -17377,6 +17380,7 @@ impl SseDecode for crate::api::types::WalletEvent {
             recovery_state: var_recoveryState,
             delivery_state: var_deliveryState,
             receipt_cap: var_receiptCap,
+            declined_note: var_declinedNote,
         };
     }
 }
@@ -22176,6 +22180,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::TransactionDetails {
                 .into_into_dart()
                 .into_dart(),
             self.receiver_declined_at_ms.into_into_dart().into_dart(),
+            self.receiver_declined_note.into_into_dart().into_dart(),
             self.unanswered_at_ms.into_into_dart().into_dart(),
             self.unverified.into_into_dart().into_dart(),
             self.coinbase.into_into_dart().into_dart(),
@@ -22597,6 +22602,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::WalletEvent {
             self.recovery_state.into_into_dart().into_dart(),
             self.delivery_state.into_into_dart().into_dart(),
             self.receipt_cap.into_into_dart().into_dart(),
+            self.declined_note.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -25846,6 +25852,7 @@ impl SseEncode for crate::api::types::TransactionDetails {
         <Option<i64>>::sse_encode(self.sender_reported_posted_at_ms, serializer);
         <Option<i64>>::sse_encode(self.sender_reported_cancelled_at_ms, serializer);
         <Option<i64>>::sse_encode(self.receiver_declined_at_ms, serializer);
+        <Option<String>>::sse_encode(self.receiver_declined_note, serializer);
         <Option<i64>>::sse_encode(self.unanswered_at_ms, serializer);
         <bool>::sse_encode(self.unverified, serializer);
         <bool>::sse_encode(self.coinbase, serializer);
@@ -26227,6 +26234,7 @@ impl SseEncode for crate::api::types::WalletEvent {
         <Option<crate::api::types::RecoveryState>>::sse_encode(self.recovery_state, serializer);
         <Option<crate::api::types::DeliveryState>>::sse_encode(self.delivery_state, serializer);
         <Option<crate::api::types::ReceiptCap>>::sse_encode(self.receipt_cap, serializer);
+        <Option<String>>::sse_encode(self.declined_note, serializer);
     }
 }
 

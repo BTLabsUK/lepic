@@ -208,6 +208,9 @@ pub enum CliError {
     PaymentDeclined {
         slate_id: String,
         declined_at: String,
+        /// What the payee said with its refusal, if anything: the peer's text, so it stays out
+        /// of the message and is shown through [`CliError::chain`].
+        note: Option<String>,
     },
     /// The shell's send costs other than its review showed: the wallet's outputs or the fee
     /// changed between the two. Nothing is stored.
@@ -541,7 +544,29 @@ impl CliError {
     /// The message and every cause under it, outermost first, cleaned and bounded for a
     /// terminal. Repeated texts, as when a wrapper prints its source, appear once.
     pub fn chain(&self) -> Vec<String> {
-        display_error_chain(self)
+        let mut chain = display_error_chain(self);
+        chain.extend(self.peer_said());
+        chain
+    }
+
+    /// "the other wallet says: <note>", cleaned as a chain entry, when the payee refused with
+    /// a note: the note of a payment check's refusal stays out of the error's message (it is
+    /// the peer's text), so the person sending reads it here.
+    pub fn peer_said(&self) -> Option<String> {
+        let note =
+            std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
+                error.source()
+            })
+            .find_map(|error| {
+                error
+                    .downcast_ref::<lepic_methods::http::RpcError>()?
+                    .note()
+                    .map(|note| note.as_str().to_owned())
+            })
+            .or_else(|| self.declined_note().map(str::to_owned))?;
+        Some(lepic_wallet::error_text::display_error_text(&format!(
+            "the other wallet says: {note}"
+        )))
     }
 
     /// The seconds a mailbox or peer asked to wait before the post goes again, when the error
@@ -578,6 +603,14 @@ impl CliError {
     pub fn declined_at(&self) -> Option<&str> {
         match self {
             Self::PaymentDeclined { declined_at, .. } => Some(declined_at),
+            _ => None,
+        }
+    }
+
+    /// What the payee said when it declined, for `payment_declined`.
+    pub fn declined_note(&self) -> Option<&str> {
+        match self {
+            Self::PaymentDeclined { note, .. } => note.as_deref(),
             _ => None,
         }
     }
@@ -797,7 +830,8 @@ fn receive_kind(error: &ReceiveError) -> ErrorKind {
         | ReceiveError::ForeignProofAddress
         | ReceiveError::ZeroAmount
         | ReceiveError::AboveSupply { .. }
-        | ReceiveError::Refused => ErrorKind::Rejected,
+        | ReceiveError::Refused
+        | ReceiveError::Declined { .. } => ErrorKind::Rejected,
         _ => ErrorKind::Internal,
     }
 }

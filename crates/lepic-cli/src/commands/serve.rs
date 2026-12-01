@@ -808,6 +808,9 @@ impl<H: Host> Run<'_, H> {
         stop_when: impl Future<Output = ()>,
     ) -> Result<Report, CliError> {
         let public_routes = self.public_routes(args)?;
+        // Set before any listener takes a payment; cleared when this function ends, on every
+        // path, after the listeners have stopped.
+        let _check = v1::install_payment_check(opened, self.settings.payment_check.as_ref())?;
         let http = if args.http {
             Some(
                 HttpListener::start(
@@ -985,5 +988,152 @@ mod tests {
         };
         assert_eq!(report.requests, 0);
         assert_eq!(report.socket, socket_arg);
+    }
+
+    /// What a serve on a held wallet did about the payment check: its result, whether the
+    /// wallet had a check while serve was working, and whether it still had one afterwards.
+    struct Held {
+        result: Result<Report, CliError>,
+        during: Option<bool>,
+        after: bool,
+    }
+
+    /// Runs `serve_opened` on a funded wallet kept open, with the config file text `config`
+    /// and the serve flags `flags`; stops as soon as serve is working.
+    fn serve_held(config: &str, flags: &[&str]) -> Held {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (host, wallet) = support::funded();
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secrets");
+        std::fs::write(&secret, "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!("webhook_secret_file = \"{}\"\n{config}", secret.display()),
+        )
+        .unwrap();
+        let socket = dir.path().join("s.sock");
+        let mut argv = vec![
+            "lepic".to_owned(),
+            "--config".to_owned(),
+            file.display().to_string(),
+            "serve".to_owned(),
+            "--socket".to_owned(),
+            socket.display().to_string(),
+        ];
+        argv.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("not serve");
+        };
+        let env = Env::new(wallet.env());
+        let settings = Settings::resolve(&cli.global, &env)
+            .unwrap()
+            .on_host_network(crate::host::Host::network(&host));
+        let mut console = Console {
+            env,
+            secrets: SecretInput::new(
+                Box::new(BufReader::new(std::io::empty())),
+                false,
+                Box::new(std::io::sink()),
+            ),
+            stdout: Box::new(std::io::sink()),
+            stderr: Box::new(std::io::sink()),
+            ansi: false,
+            stdout_terminal: false,
+        };
+        let (_keep, interrupt) = watch::channel(false);
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let _dir = dir;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let mut run = Run {
+                        host: &host,
+                        settings: &settings,
+                        console: &mut console,
+                        interrupt,
+                        graceful: Arc::new(AtomicBool::new(false)),
+                        held: None,
+                        reviewed: None,
+                    };
+                    let opened = run.open().await.unwrap();
+                    run.held = Some(Arc::clone(&opened));
+                    let during = Cell::new(None);
+                    let result = run
+                        .serve_opened(&opened, &socket, None, &args, async {
+                            during.set(Some(opened.wallet.has_payment_check()));
+                        })
+                        .await;
+                    Held {
+                        result,
+                        during: during.get(),
+                        after: opened.wallet.has_payment_check(),
+                    }
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    const CHECK: &str =
+        "payment_check_url = \"http://127.0.0.1:9/check\"\npayment_check_allow_private = true\n";
+
+    /// The check is on the wallet before serve starts working, so before its first payment,
+    /// and off again once serve has returned, though the wallet stays held.
+    #[test]
+    fn the_check_is_set_while_serve_works_and_cleared_when_it_ends() {
+        let held = serve_held(CHECK, &[]);
+        assert!(held.result.is_ok());
+        assert_eq!(held.during, Some(true));
+        assert!(!held.after);
+    }
+
+    /// A serve that fails to start (here the HTTP port is taken) leaves no check on the wallet
+    /// the shell keeps.
+    #[test]
+    fn a_serve_that_fails_to_start_leaves_no_check_on_a_held_wallet() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port().to_string();
+        let held = serve_held(CHECK, &["--http", "--port", &port]);
+        assert!(held.result.is_err());
+        assert_eq!(held.during, None);
+        assert!(!held.after);
+    }
+
+    /// A check that cannot be asked stops serve before it listens, and sets nothing.
+    #[test]
+    fn a_check_that_cannot_be_asked_stops_serve_from_starting() {
+        let tor = "epicbox_tor_socks = \"127.0.0.1:9050\"\n\
+                   payment_check_url = \"https://check.example.org/check\"\n";
+        let held = serve_held(tor, &[]);
+        let Err(error) = held.result else {
+            panic!("serve must not start");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("the payment check would connect directly"),
+            "{error}"
+        );
+        assert_eq!(held.during, None);
+        assert!(!held.after);
+
+        let offline = format!("connection_mode = \"offline\"\n{CHECK}");
+        let held = serve_held(&offline, &[]);
+        let Err(error) = held.result else {
+            panic!("serve must not start");
+        };
+        assert!(
+            error.to_string().contains("the payment check is not asked"),
+            "{error}"
+        );
+        assert!(!held.after);
     }
 }

@@ -40,6 +40,7 @@ pub struct Wallet<N, S: StoreOpener, V> {
     /// Paid invoices a refresh found in the node's pool and reported posted.
     pool_posted: Mutex<BTreeSet<TxId>>,
     boosts: crate::boost::Boosts,
+    pub(crate) payment_check: RwLock<Option<Arc<dyn crate::payment_check::PaymentCheck>>>,
 }
 
 impl<N, S, V> Wallet<N, S, V>
@@ -65,6 +66,7 @@ where
             finalizing: Mutex::new(Vec::new()),
             pool_posted: Mutex::new(BTreeSet::new()),
             boosts: crate::boost::Boosts::default(),
+            payment_check: RwLock::new(None),
         })
     }
 

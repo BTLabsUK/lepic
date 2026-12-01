@@ -259,6 +259,9 @@ pub(crate) enum Refusal {
     OpenReceipts,
     #[error("this wallet refuses payments nobody asked for")]
     Unsolicited,
+    /// The payment check refused the payment.
+    #[error("the payment check refused the payment")]
+    Declined,
 }
 
 /// A failure that leaves the message for the relay to deliver again.

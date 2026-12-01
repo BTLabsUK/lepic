@@ -712,7 +712,8 @@ impl From<ReceiveError> for WalletError {
             ReceiveError::UnknownTransport { .. } => WalletErrorKind::InvalidArgument,
             ReceiveError::OpenReceipts(_) => WalletErrorKind::WalletBusy,
             // The wallet's settings refuse payments nobody asked for.
-            ReceiveError::Refused => WalletErrorKind::Unsupported,
+            // The host's payment check refused it.
+            ReceiveError::Refused | ReceiveError::Declined { .. } => WalletErrorKind::Unsupported,
             _ => WalletErrorKind::Other,
         };
         Self::chained(kind, &error)

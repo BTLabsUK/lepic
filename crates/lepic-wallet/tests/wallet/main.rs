@@ -71,6 +71,7 @@ mod pairing;
 #[path = "pairing/helpers.rs"]
 mod pairing_helpers;
 mod pairing_v3;
+mod payment_check;
 mod post_retry;
 mod read_api;
 mod receive;

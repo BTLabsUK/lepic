@@ -23,6 +23,7 @@ use lepic_methods::tor::{
 };
 use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_tor::SocksReply;
+use lepic_transport::note::Note;
 use lepic_transport::transport::{BoxFuture, Destination, Outbound, Transport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -514,6 +515,44 @@ async fn an_answer_for_another_slate_is_refused_and_not_held() {
     assert_eq!(held.as_text(), Some(S2), "the earlier answer survives");
     honest.shutdown().await;
     other.shutdown().await;
+}
+
+/// Refuses every `receive_tx` as the payment check does, with this note.
+struct Declining(&'static str);
+
+impl ReceiveHandler for Declining {
+    fn receive(&self, _slate: WireSlate) -> BoxFuture<'_, Result<WireSlate, Refusal>> {
+        Box::pin(async move { Err(Refusal::Declined(Note::new(self.0))) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_payer_over_tor_reads_the_note_of_a_refused_payment() {
+    let listener = listen(
+        ListenSettings::new(
+            Exposure::LocalOnly,
+            0,
+            lepic_legacy_rpc::testing::listen_limits(),
+        ),
+        Arc::new(Declining("wrong amount")),
+    )
+    .await
+    .unwrap();
+    let socks = fake_socks(Behaviour::Forward(listener.local_addr())).await;
+    let transport = transport_through(socks.address, lepic_tor::testing::onion_client_settings());
+
+    let error = transport
+        .send(&onion().to_string(), &s1())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.class(), SendFailure::Refused, "{error:?}");
+    assert_eq!(
+        error.declined_note().as_ref().map(Note::as_str),
+        Some("wrong amount")
+    );
+    assert!(!error.to_string().contains("wrong amount"), "{error}");
+    listener.shutdown().await;
 }
 
 #[tokio::test]

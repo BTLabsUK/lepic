@@ -15,6 +15,7 @@ mod handed;
 mod mailboxes;
 mod metrics;
 mod network;
+mod payment_check;
 mod payments;
 mod service;
 mod wallet;
@@ -31,6 +32,7 @@ use crate::host::Host;
 
 pub(super) use events::{Log, writer as event_writer};
 pub(super) use metrics::Counters;
+pub(super) use payment_check::install as install_payment_check;
 pub(super) use payments::{CheckoutLocks, Creates, checkout_driver, make_queued, public_routes};
 pub(super) use wallet::{Scans, drive as scan_driver};
 pub(super) use webhook::drive as webhook_driver;

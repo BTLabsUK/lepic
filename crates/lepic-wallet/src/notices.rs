@@ -49,6 +49,7 @@ use crate::ports::{SecretVault, StoreOpener};
 use crate::refresh::{final_kernel, stored_slate};
 use crate::wallet::Wallet;
 use lepic_primitives::error_chain::ErrorChain;
+use lepic_transport::note::Note;
 
 /// What a taken notice changed, for the event it raises.
 #[derive(Clone, Copy)]
@@ -71,6 +72,8 @@ enum Effect {
     /// raises an event.
     SendDeclined {
         tx_id: TxId,
+        /// What the receiver said with the refusal, if anything.
+        note: Option<Note>,
     },
     /// The issuer withdrew an invoice: a parked one, now deleted, or the paid one `tx_id`.
     Withdrawn {
@@ -155,6 +158,11 @@ pub(crate) const DECLINED_PREFIX: &str = "notice.declined.";
 /// per send, keyed by its hyphenated slate id, valued with the time in RFC 3339.
 pub(crate) const SEND_DECLINED_PREFIX: &str = "notice.send_declined.";
 
+/// Prefix of the settings that keep the note the receiver of a send gave when it declined it
+/// (ADR 0072), one per send that had one, keyed by its hyphenated slate id. Its own prefix, so
+/// that a reader of [`SEND_DECLINED_PREFIX`] finds only times there.
+const SEND_DECLINED_NOTE_PREFIX: &str = "notice.send_declined_note.";
+
 /// Prefix of the settings that record when the issuer of an invoice this wallet paid withdrew
 /// it, one per invoice, keyed by its hyphenated slate id, valued with the time in RFC 3339.
 const WITHDRAWN_PREFIX: &str = "notice.withdrawn.";
@@ -213,8 +221,8 @@ fn apply_notice(
                 None => Effect::Dropped,
             }
         }
-        (Notice::Declined { .. }, NoticeFrom::ReplyKey(send)) if send == slate_id => {
-            take_send_decline(repos, id, None, now)?
+        (Notice::Declined { note, .. }, NoticeFrom::ReplyKey(send)) if send == slate_id => {
+            take_send_decline(repos, id, None, note, now)?
         }
         (Notice::Posted { excess, .. }, NoticeFrom::Pairing(contact)) => {
             let payment = transaction_with(
@@ -235,7 +243,7 @@ fn apply_notice(
                 None => report_posted(repos, codecs, id, excess, contact, now)?,
             }
         }
-        (Notice::Declined { .. }, NoticeFrom::Pairing(contact)) => match transaction_with(
+        (Notice::Declined { note, .. }, NoticeFrom::Pairing(contact)) => match transaction_with(
             repos,
             id,
             TxDirection::Incoming,
@@ -245,7 +253,7 @@ fn apply_notice(
             Some((tx_id, TxState::Received)) => take_decline(repos, tx_id, id, now)?,
             // The invoice was paid and finalized, or ended otherwise, before the decline came.
             Some(_) => Effect::Noted,
-            None => take_send_decline(repos, id, Some(contact), now)?,
+            None => take_send_decline(repos, id, Some(contact), note, now)?,
         },
         (Notice::Withdrawn { .. }, NoticeFrom::Pairing(contact)) => {
             withdraw(repos, id, contact, now)?
@@ -307,9 +315,11 @@ fn event_of(slate_id: SlateId, effect: Effect) -> Option<Event> {
         Effect::Declined { tx_id } => {
             Some(Event::InvoiceDeclined(DeclinedInvoice { tx_id, slate_id }))
         }
-        Effect::SendDeclined { tx_id } => {
-            Some(Event::PaymentDeclined(DeclinedPayment { tx_id, slate_id }))
-        }
+        Effect::SendDeclined { tx_id, note } => Some(Event::PaymentDeclined(DeclinedPayment {
+            tx_id,
+            slate_id,
+            note: note.map(|note| note.as_str().to_owned()),
+        })),
         Effect::Withdrawn { tx_id } => Some(Event::InvoiceWithdrawn(WithdrawnInvoice {
             slate_id,
             tx_id,
@@ -347,12 +357,18 @@ fn send_declined_setting(slate_id: Uuid) -> String {
     format!("{SEND_DECLINED_PREFIX}{slate_id}")
 }
 
+/// The settings key keeping the note the receiver of the send `slate_id` declined it with.
+fn send_declined_note_setting(slate_id: Uuid) -> String {
+    format!("{SEND_DECLINED_NOTE_PREFIX}{slate_id}")
+}
+
 /// A `declined` for a send this wallet made, from its receiver (ADR 0045): the paired
 /// `contact` it went through, or, with `None`, whoever holds the reply key the send named.
 /// Taken only while the send waits unanswered: `sent`, with its S1 stored and no S2, so the
 /// receiver never signed. Such a send never happened: it is erased with its change, context,
 /// pending posts and watch, and its inputs unlocked ([`erase_declined_send`]). The time is
-/// kept as the only trace, and the first decline raises the event. A send to the wallet itself
+/// kept as the only trace, with the receiver's `note` when it gave one, and the first decline
+/// raises the event. A send to the wallet itself
 /// or one an open recovery holds is not erased and nothing is recorded or raised for it. A
 /// repeat, one for a send that was answered, finalized or ended, or one for a send already
 /// erased, is noted.
@@ -360,6 +376,7 @@ fn take_send_decline(
     repos: &mut dyn Repositories,
     slate_id: Uuid,
     contact: Option<ContactId>,
+    note: Option<Note>,
     now: jiff::Timestamp,
 ) -> Result<Effect, StoreError> {
     let key = send_declined_setting(slate_id);
@@ -400,7 +417,10 @@ fn take_send_decline(
         return Ok(Effect::Noted);
     }
     repos.put_setting(&key, &now.to_string())?;
-    Ok(Effect::SendDeclined { tx_id })
+    if let Some(note) = note {
+        repos.put_setting(&send_declined_note_setting(slate_id), note.as_str())?;
+    }
+    Ok(Effect::SendDeclined { tx_id, note })
 }
 
 /// When the payer of the invoice `slate_id` declined it. A decline recorded without a time, as
@@ -422,6 +442,18 @@ pub(crate) fn receiver_declined_report(
     Ok(repos
         .setting(&send_declined_setting(slate_id))?
         .and_then(|at| at.parse().ok()))
+}
+
+/// The note the receiver of the send `slate_id` declined it with, read back through the note
+/// rule.
+pub(crate) fn receiver_declined_note(
+    repos: &dyn Repositories,
+    slate_id: Uuid,
+) -> Result<Option<String>, StoreError> {
+    Ok(repos
+        .setting(&send_declined_note_setting(slate_id))?
+        .and_then(|note| Note::new(&note))
+        .map(|note| note.as_str().to_owned()))
 }
 
 /// Whether this wallet holds a transaction or a parked invoice of `slate_id`.
@@ -951,6 +983,7 @@ mod tests {
                 Notice::Declined {
                     slate_id,
                     reason: None,
+                    note: None,
                 },
             ),
             ("withdrawn", Notice::Withdrawn { slate_id }),

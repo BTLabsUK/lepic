@@ -1603,10 +1603,14 @@ async fn declined_send<N: lepic_node::NodeApi + 'static>(
     opened: &Opened<N>,
     slate_id: SlateId,
 ) -> Result<Option<CliError>, CliError> {
-    let at = opened.wallet.send_declined_at(slate_id).await?;
-    Ok(at.map(|at| CliError::PaymentDeclined {
+    let Some(at) = opened.wallet.send_declined_at(slate_id).await? else {
+        return Ok(None);
+    };
+    let note = opened.wallet.send_declined_note(slate_id).await?;
+    Ok(Some(CliError::PaymentDeclined {
         slate_id: slate_id.to_string(),
         declined_at: at.to_string(),
+        note,
     }))
 }
 

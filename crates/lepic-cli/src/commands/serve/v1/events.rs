@@ -23,7 +23,7 @@ use lepic_node::NodeApi;
 use lepic_store::{AccountIndex, ApiEvent, ContactId, TxId};
 use lepic_wallet::error_text::node_text;
 use lepic_wallet::event::{
-    Connection, Event as EngineEvent, PairingFailure, RefusedPayment, SlateId,
+    Connection, Event as EngineEvent, PairingFailure, ReceiptCap, RefusedPayment, SlateId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, broadcast, watch};
@@ -184,8 +184,9 @@ async fn payment_of_tx<H: Host>(service: &Service<'_, H>, tx: TxId, change: Chan
 
 /// Logs `payment.declined` for the send under `slate_id` that its receiver declined unanswered.
 /// The wallet erased the send, so no payment object is left to snapshot: the entry carries the
-/// payment id and when the receiver declined, and the snapshot of the payment is dropped.
-async fn declined<H: Host>(service: &Service<'_, H>, slate_id: SlateId) {
+/// payment id, when the receiver declined and the note it gave (`declined_note`, `null` when it
+/// gave none), and the snapshot of the payment is dropped.
+async fn declined<H: Host>(service: &Service<'_, H>, slate_id: SlateId, note: Option<&str>) {
     let id = slate(slate_id);
     let at = match service.held.wallet.send_declined_at(slate_id).await {
         Ok(at) => at.map(|at| at.to_string()),
@@ -201,7 +202,7 @@ async fn declined<H: Host>(service: &Service<'_, H>, slate_id: SlateId) {
     append(
         service,
         "payment.declined",
-        &json!({ "payment_id": id, "declined_at": at }),
+        &json!({ "payment_id": id, "declined_at": at, "declined_note": note }),
     );
 }
 
@@ -595,10 +596,16 @@ fn slate(id: SlateId) -> String {
     id.to_string()
 }
 
-/// The data of a `slate.refused` entry: a payment refused at an open receipt cap.
+/// The data of a `slate.refused` entry: a payment refused at an open receipt cap, or by the
+/// payment check.
 fn refused_data(refused: &RefusedPayment) -> Value {
+    // The payment check refusing a payment is told apart from a full cap.
+    let reason = match refused.cap {
+        ReceiptCap::PaymentCheck => "payment_check",
+        _ => "receipts_full",
+    };
     json!({
-        "reason": "receipts_full",
+        "reason": reason,
         "cap": refused.cap.as_str(),
         "slate_id": slate(refused.slate_id),
         "stage": "S1",
@@ -702,7 +709,7 @@ async fn engine<H: Host>(service: &Service<'_, H>, event: &EngineEvent) {
         E::PaymentCancelled(notice) => {
             payment(s, &slate(notice.slate_id), Updated(&["their_notices"])).await;
         }
-        E::PaymentDeclined(notice) => declined(s, notice.slate_id).await,
+        E::PaymentDeclined(notice) => declined(s, notice.slate_id, notice.note.as_deref()).await,
         E::PairingReplied(pairing) | E::PairingConfirmed(pairing) => {
             contact(s, &contact_id(pairing.contact_id), State(None)).await;
         }
@@ -1024,6 +1031,13 @@ mod tests {
         let data = refused_data(&refused);
         assert_eq!(data["cap"], "total");
         assert_eq!(data["sender"], Value::Null);
+        let checked = RefusedPayment {
+            cap: lepic_wallet::event::ReceiptCap::PaymentCheck,
+            ..refused
+        };
+        let data = refused_data(&checked);
+        assert_eq!(data["cap"], "payment_check");
+        assert_eq!(data["reason"], "payment_check");
     }
 
     #[test]

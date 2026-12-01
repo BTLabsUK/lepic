@@ -336,7 +336,7 @@ pub(crate) fn drop_holdings(
 
 /// Erases the send `tx_id`, of `entry`, that its receiver declined before answering, so it
 /// never happened: what [`drop_holdings`] gives up, then its native posts and the entry
-/// itself, whose marks, watch and contact link go with it. The inputs it locked become
+/// itself, whose marks, watch, contact link and epic1 index go with it. The inputs it locked become
 /// spendable and belong to no transaction. Returns `false` and changes nothing for a send to
 /// the wallet itself or one an open recovery holds. The caller checks that the send waits
 /// unanswered.
@@ -362,6 +362,8 @@ pub(crate) fn erase_declined_send(
         repos.delete_slates(slate_id)?;
         repos.delete_slate_contact(slate_id)?;
     }
+    // Kept by transaction id, which the store may give again to a later transaction.
+    crate::epic1_index::forget_payment(repos, tx_id)?;
     repos.delete_transaction(tx_id)?;
     Ok(true)
 }
@@ -493,6 +495,27 @@ mod tests {
         );
         assert_eq!(state(&store, tx_id), TxState::Cancelled);
         assert_eq!(state(&store, partner), TxState::Expired);
+    }
+
+    #[test]
+    fn erasing_a_declined_send_forgets_its_epic1_index() {
+        let (store, tx_id) = store_with(TxState::Sent);
+        let erased = store
+            .write(|repos| {
+                crate::epic1_index::record_payment(repos, tx_id)?;
+                let entry = repos.transaction(tx_id)?.unwrap();
+                erase_declined_send(repos, tx_id, &entry)
+            })
+            .unwrap();
+
+        assert!(erased);
+        store
+            .read(|repos| {
+                assert_eq!(crate::epic1_index::index_of(repos, tx_id)?, None);
+                assert!(repos.transaction(tx_id)?.is_none());
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
     }
 
     #[test]

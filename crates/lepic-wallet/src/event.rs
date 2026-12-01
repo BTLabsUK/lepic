@@ -105,7 +105,8 @@ pub enum Event {
     /// and no receipt was cancelled. Raised once for each refused delivery, on every transport,
     /// so a relay that offers the same S1 again raises it again; over stock Epicbox the sender
     /// is not told and its send waits unanswered. Advisory: the count drops as open receipts
-    /// confirm or end, and the owner may raise the caps.
+    /// confirm or end, and the owner may raise the caps. Also raised, with
+    /// [`ReceiptCap::PaymentCheck`], when the payment check refused the payment (ADR 0072 §2).
     PaymentRefused(RefusedPayment),
     /// A reply to one of this wallet's invites paired a contact; its SAS waits for the user's
     /// check (RFC 0002 7.3).
@@ -459,7 +460,7 @@ pub struct UnknownSlate {
     pub sender: String,
 }
 
-/// A new payment refused at an open receipt cap.
+/// A new payment refused at an open receipt cap, or by the payment check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedPayment {
     pub slate_id: SlateId,
@@ -472,7 +473,7 @@ pub struct RefusedPayment {
     pub cap: ReceiptCap,
 }
 
-/// An open receipt cap.
+/// An open receipt cap, or the payment check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReceiptCap {
@@ -480,6 +481,8 @@ pub enum ReceiptCap {
     PerSender,
     /// [`crate::config::WalletPolicy::max_open_receipts`].
     Total,
+    /// The payment check ([`crate::payment_check::PaymentCheck`]) refused the payment.
+    PaymentCheck,
 }
 
 impl ReceiptCap {
@@ -489,6 +492,7 @@ impl ReceiptCap {
         match self {
             Self::PerSender => "per_sender",
             Self::Total => "total",
+            Self::PaymentCheck => "payment_check",
         }
     }
 }
@@ -516,11 +520,15 @@ pub struct NotPosted {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclinedPayment {
     /// The send, erased by the decline.
     pub tx_id: TxId,
     pub slate_id: SlateId,
+    /// What the receiver said with the refusal (a payment check's note), when it said anything.
+    /// The decline erased the send, so this event, [`crate::Wallet::send_declined_note`] and
+    /// the answer of `lepic serve` for the payment are where the payer can read it.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

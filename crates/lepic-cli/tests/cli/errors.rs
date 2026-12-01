@@ -906,6 +906,10 @@ fn a_declined_send_answers_payment_declined_for_show_and_for_a_reused_slate_id()
         repos.put_setting(
             &format!("notice.send_declined.{DECLINED_SLATE}"),
             "2026-11-18T00:00:00Z",
+        )?;
+        repos.put_setting(
+            &format!("notice.send_declined_note.{DECLINED_SLATE}"),
+            "wrong amount",
         )
     });
     for args in [
@@ -926,6 +930,13 @@ fn a_declined_send_answers_payment_declined_for_show_and_for_a_reused_slate_id()
         assert_eq!(error["kind"], "not_found", "{error}");
         assert_eq!(error["code"], "payment_declined", "{error}");
         assert_eq!(error["declined_at"], "2026-11-18T00:00:00Z", "{error}");
+        assert_eq!(error["declined_note"], "wrong amount", "{error}");
+        assert!(
+            error["causes"]
+                .to_string()
+                .contains("the other wallet says: wrong amount"),
+            "{error}"
+        );
     }
     // An id nobody used is plain not found, with no code.
     let unknown = wallet.run(

@@ -56,7 +56,7 @@ use lepic_wallet::receive::{ProofKey, ReceiveError, ReceiveRequest, Received};
 use lepic_wallet::send::{
     CarriedSend, Delivery, MeasurePost, SendError, SendRequest, StoreCarried,
 };
-use lepic_wallet::{NoticeFrom, Taken};
+use lepic_wallet::{Note, NoticeFrom, Taken};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
@@ -614,6 +614,9 @@ fn stored_entries(
 struct PaymentContext {
     /// Whether the payment's slate was answered before.
     taken: bool,
+    /// Whether the payment's slate was refused before, so a copy read on another relay is
+    /// refused without asking the payment check again.
+    refused: bool,
     /// The label of the address's account.
     label: Option<String>,
 }
@@ -1197,9 +1200,10 @@ where
         slate_id: SlateId,
         reply_key: &EncPublicKey,
         reply_to: (&[u8; 33], &str),
+        note: Option<Note>,
     ) -> Result<(), ContactError> {
         let stored = self
-            .store_refusal(relays, account, slate_id, reply_key, reply_to)
+            .store_refusal(relays, account, slate_id, reply_key, reply_to, note)
             .await;
         match stored {
             Err(error) if passes(&error) => Err(error),
@@ -1215,8 +1219,8 @@ where
         }
     }
 
-    /// Seals the refusal of the payment `slate_id`, a `declined` with the reason `declined`, to
-    /// its reply key and
+    /// Seals the refusal of the payment `slate_id`, a `declined` with the reason `declined` and
+    /// the payment check's `note`, if any, to its reply key and
     /// stores it to post to the reply mailbox `reply_mailbox` on `relay`, the relay the payment
     /// was read from. One already stored for the slate is kept, as is the store when
     /// [`MAX_REFUSALS`] are kept: a copy of the payment read on another relay is refused once.
@@ -1227,11 +1231,13 @@ where
         slate_id: SlateId,
         reply_key: &EncPublicKey,
         (reply_mailbox, relay): (&[u8; 33], &str),
+        note: Option<Note>,
     ) -> Result<(), ContactError> {
         let network = self.wallet.config().network;
         let notice = Notice::Declined {
             slate_id,
             reason: Some(Reason::Declined),
+            note,
         };
         let state = RefusalState {
             account: account.0,
@@ -1326,7 +1332,7 @@ where
     }
 
     /// What the wallet knows for a payment of `slate_id` to the address of `account`: whether
-    /// it was taken before, and the account's label.
+    /// it was taken or refused before, and the account's label.
     async fn payment_context(
         &self,
         account: AccountIndex,
@@ -1336,12 +1342,17 @@ where
         self.contact_work(move |_, _| {
             session.store.read(|repos| {
                 let taken = repos.setting(&answer_key(slate_id))?.is_some();
+                let refused = repos.setting(&refusal_key(slate_id))?.is_some();
                 let label = repos
                     .accounts()?
                     .into_iter()
                     .find(|record| record.index == account)
                     .map(|record| record.label);
-                Ok::<_, ContactError>(PaymentContext { taken, label })
+                Ok::<_, ContactError>(PaymentContext {
+                    taken,
+                    refused,
+                    label,
+                })
             })
         })
         .await
@@ -1402,6 +1413,11 @@ where
             self.answer_again(slate_id).await?;
             debug!(slate_id = %slate_id, "epic1 payment taken before");
             return Ok(false);
+        }
+        // Its refusal is stored and posted once: a copy read on another relay changes nothing.
+        if context.refused {
+            debug!(slate_id = %slate_id, "epic1 payment refused before");
+            return Err(ContactError::Receive(ReceiveError::Declined { note: None }));
         }
         let received = self
             .receive_unless_declined(relays, account, relay, &payment, context)
@@ -1469,10 +1485,10 @@ where
 
     /// Receives `payment` at the address of `account`, unless it is declined: any payment while
     /// the wallet refuses unsolicited payments, one that asks for a payment proof, which an
-    /// epic1 address has no key to sign, or one that comes while the open receipts are at a
-    /// cap of [`lepic_wallet::config::WalletPolicy`]. A declined payment's notice is sealed to
-    /// its reply key and stored to post to its reply mailbox on `relay`, nothing is received,
-    /// and it fails as `take_payment` says.
+    /// epic1 address has no key to sign, one that comes while the open receipts are at a cap
+    /// of [`lepic_wallet::config::WalletPolicy`], or one the payment check refuses. A declined
+    /// payment's notice is sealed to its reply key and stored to post to its reply mailbox on
+    /// `relay`, nothing is received, and it fails as `take_payment` says.
     async fn receive_unless_declined(
         &self,
         relays: &ContactRelays,
@@ -1489,6 +1505,7 @@ where
                 payment.slate_id,
                 &payment.reply_key,
                 reply_to,
+                None,
             )
             .await?;
             return Err(ContactError::Receive(ReceiveError::Refused));
@@ -1507,13 +1524,22 @@ where
             .await;
         match received {
             Ok(received) => Ok(received),
-            Err(error @ (ReceiveError::ForeignProofAddress | ReceiveError::OpenReceipts(_))) => {
+            Err(
+                error @ (ReceiveError::ForeignProofAddress
+                | ReceiveError::OpenReceipts(_)
+                | ReceiveError::Declined { .. }),
+            ) => {
+                let note = match &error {
+                    ReceiveError::Declined { note } => note.as_deref().copied(),
+                    _ => None,
+                };
                 self.refuse(
                     relays,
                     account,
                     payment.slate_id,
                     &payment.reply_key,
                     reply_to,
+                    note,
                 )
                 .await?;
                 Err(ContactError::Receive(error))
