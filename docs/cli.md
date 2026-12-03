@@ -521,6 +521,8 @@ sealed.
 <details>
 <summary>Safe repeats and exit codes</summary>
 
+**Scripts that pay out (pools, exchanges): always pass `--slate-id`, a random UUID stored with the payout, and run the same command again after a timeout. Without it every run is a new payment. To give up on a send, `tx cancel` it before sending under a new id. The full rules are in [Paying out safely](api/README.md#paying-out-safely-pools-exchanges-services).**
+
 `--slate-id` makes a send safe to repeat. A send made again under the same id sends nothing: it
 reports the first send with `repeated: true` and exit code 0, or fails with code 7 when the
 account, amount, destination or transport differ. `lepic tx show --slate-id UUID` finds it.

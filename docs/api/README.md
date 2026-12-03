@@ -37,6 +37,66 @@ curl --unix-socket ./w.sock http://lepic/api/v1/accounts
 {"items":[{"label":"default","index":0,"balance":{"spendable":"0.00000000","confirming":"0.00000000","pending":"0.00000000","maturing":"0.00000000","locked":"0.00000000","total":"0.00000000"}}]}
 ```
 
+## Paying out safely (pools, exchanges, services)
+
+A service that pays out coins (a pool paying miners, an exchange paying withdrawals) follows four
+rules. They keep one payout from becoming two payments.
+
+1. **Send an `id` on every payment that moves coins.** Use a random version-4 UUID, and store it
+   with the payout's own row before the first call. A create without an `id` that times out can
+   still have made a payment, and its answer names none.
+2. **After a timeout or a lost answer, repeat the same request with the same `id`, or read
+   `GET /payments/{id}`.** Never create a new payment for the same payout. The same `id` with the
+   same body answers 200 with the stored payment. See [Repeating a create](#repeating-a-create).
+3. **A payment stays open and can still complete later.** A send in `awaiting_answer` finishes
+   when the receiver answers, until it expires (10,080 blocks, about 7 days, unless `ttl_blocks`
+   says otherwise) or you cancel it. A payout that looks lost is not lost.
+4. **To give up on a payout, cancel it first.** Call `POST /payments/{id}/cancel` while it is
+   `awaiting_answer` or `finalized`, and check that its `state` is `cancelled`. Only then pay
+   again, under a new `id`. A `posted` send cannot be cancelled (409 `use_recover`); see
+   [Recover a send](#recover-a-send).
+
+The same payout, safe to retry. The `id` is made once and every attempt reuses it:
+
+```bash
+PAYOUT_ID=$(uuidgen -r)   # made once, stored with the payout row
+body="{\"id\":\"$PAYOUT_ID\",\"to\":\"KEY@HOST\",\"amount\":\"1.5\"}"
+while :; do
+  code=$(curl -s --max-time 30 -o reply.json -w '%{http_code}' --unix-socket ./w.sock \
+    -H 'content-type: application/json' -d "$body" http://lepic/api/v1/payments)
+  case $code in
+    200|201) break ;;                 # the payment: read its state
+    000|409|5??) sleep 10 ;;          # no answer, in_progress, busy, node trouble: same call again
+    *) echo "refused: $code" >&2; break ;;  # made nothing; fix the body, same id
+  esac
+done
+```
+
+On a 409 `in_progress` or a 503 `busy`, wait for `Retry-After`. To look instead of repeating, call
+`GET /payments/{id}`.
+
+A 404 from `GET /payments/{id}` is one of two things. Read `code`:
+
+| `code` | Meaning | What to do |
+|---|---|---|
+| `payment_declined` | The receiver declined a send of yours. `declined_at` says when, and `declined_note` carries its words when it gave any. Nothing was paid. | Treat the payout as refused. A new attempt needs a new `id`. |
+| `not_found` | Serve holds no payment under that `id`. It answers this for an `id` never sent, and also while a create under it is still being made. | Repeat the create with the same `id`: it makes the payment or returns the one that exists. |
+
+Do not treat every 404 as declined. A client that does, and pays again after a `not_found`, can
+pay twice.
+
+With the CLI, the same rules hold with `--slate-id`:
+
+```bash
+SLATE=$(uuidgen -r)   # made once, stored with the payout row
+lepic tx send 1.5 --to KEY@HOST --slate-id "$SLATE"
+```
+
+After a crash or a lost reply, run the same command again: it sends nothing new and reports the
+first send with `repeated: true`. `lepic tx show --slate-id "$SLATE"` reads it. To give up,
+`lepic tx cancel TX_ID` it, then send again under a new slate id. A `tx send` without
+`--slate-id` makes a new payment on every run. See [Send](../cli.md#send).
+
 ## Payment lifecycle
 
 A payment is one object, whatever its kind: a send, an invoice you issue or pay, or a payment a
@@ -764,8 +824,8 @@ request is a POST with the webhook's headers and signature (`webhook-id` is `chk
 `via` is `epicbox`, `http`, `tor`, `epic1` or `contact`. `counterparty` is `{"address": …}`, or for
 `contact` `{"contact_id": "<hex id>"}`, or `{}` when the lane names no sender. Checks run one at a
 time, each with a 10 s limit, so a slow service delays the payers behind it. Answer within 10 s (5 s to connect) with
-status 200 and `{"decision": "take"}`, or `{"decision": "refuse", "note": "Order 1042 is 12.5
-EPIC"}`. The note is at most 120 bytes without control characters; a longer one is cut. Anything
+status 200 and `{"decision": "take"}`, or `{"decision": "refuse", "note": "Order 1042 is 12.5 EPIC"}`.
+The note is at most 120 bytes without control characters; a longer one is cut. Anything
 else (another status, a timeout, a body serve cannot read, a service that is down) means take:
 serve logs a warning without the body and the wallet takes the payment as it does with no check
 set. Over the legacy Epicbox address a refusal sends nothing back; over
