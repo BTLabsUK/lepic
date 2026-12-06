@@ -545,7 +545,7 @@ fn a_receive_whose_kernel_is_on_chain_is_confirmed_not_superseded() {
 }
 
 #[test]
-fn a_receive_whose_inputs_are_unspent_waits_and_costs_no_kernel_lookup() {
+fn a_receive_whose_inputs_are_unspent_waits_after_one_kernel_lookup() {
     let world = World::new();
     on_chain(&world, &world.payer);
     let twin = world.issuer_twin();
@@ -566,7 +566,8 @@ fn a_receive_whose_inputs_are_unspent_waits_and_costs_no_kernel_lookup() {
 
     assert_eq!(incoming(&twin).1, TxState::Received);
     assert!(superseded(&mut twin_events).is_empty());
-    assert_eq!(kernel_lookups(), before);
+    // Every open payment with a known kernel is looked up on every refresh.
+    assert_eq!(kernel_lookups(), before + 1);
 }
 
 #[test]
@@ -793,6 +794,94 @@ fn a_coin_a_send_cancelled_before_its_answer_released_counts_in_the_other_instal
     let entry = &entries[0].transaction.entry;
     assert_eq!(entry.amount_debited, Amount::new(FUNDING));
     assert!(entry.amount_credited < entry.amount_debited, "{entry:?}");
+}
+
+/// The twin holds three outputs and a send of its own, never mined, holds one of them. The
+/// payer spends all three in one block with change back to the phrase. One refresh finds the
+/// two free outputs gone and ends the send for its spent input: the twin shows the one spend,
+/// with the three outputs as its debit and the change as its credit.
+#[test]
+fn a_spend_of_free_outputs_and_a_send_input_by_the_other_install_is_one_entry() {
+    const SECOND: u64 = 400_000_000;
+    const THIRD: u64 = 600_000_000;
+    let world = World::new();
+    world.payer.fund(1, SECOND);
+    world.payer.fund(2, THIRD);
+    plain_outputs(&world.payer);
+    on_chain(&world, &world.payer);
+    let twin = world.payer_twin();
+    twin.fund(0, FUNDING);
+    twin.fund(1, SECOND);
+    twin.fund(2, THIRD);
+    plain_outputs(&twin);
+    on_chain(&world, &twin);
+    refresh_and_scan(&world, &twin);
+    // The twin's own send takes the smallest output that covers it, and the node never sees it.
+    let dir = tempfile::tempdir().unwrap();
+    let held = world
+        .block_on(twin.wallet.send(
+            &crate::support::file(),
+            send_request(),
+            Delivery::Export {
+                to: Location::File(dir.path().join("s1.tx")),
+            },
+        ))
+        .unwrap();
+    let locked: Vec<Amount> = twin
+        .read(|repos| repos.outputs(ACCOUNT, None))
+        .into_iter()
+        .filter(|output| output.status == OutputStatus::Locked)
+        .map(|output| output.amount)
+        .collect();
+    assert_eq!(locked, [Amount::new(SECOND)]);
+
+    // The payer spends every output of the phrase in one transaction.
+    world
+        .block_on(world.payer.wallet.send(
+            &world.payer.method,
+            SendRequest {
+                strategy: SelectionStrategy::All,
+                ..send_request()
+            },
+            Delivery::Deliver {
+                to: Destination::new(world.issuer.address.to_string()),
+            },
+        ))
+        .unwrap();
+    assert_eq!(drain(&world, &world.issuer).received, 1);
+    assert_eq!(drain(&world, &world.payer).finalized, 1);
+    assert_eq!(world.node.pushed_transactions()[0].inputs().len(), 3);
+    mine_pushed(&world, true);
+    let payer_change: Vec<Amount> = world
+        .payer
+        .read(|repos| repos.outputs(ACCOUNT, None))
+        .into_iter()
+        .filter(|output| output.status == OutputStatus::Unconfirmed)
+        .map(|output| output.amount)
+        .collect();
+    assert_eq!(payer_change.len(), 1);
+
+    refresh_and_scan(&world, &twin);
+
+    assert_eq!(state(&twin, held.tx_id), TxState::Cancelled);
+    assert_eq!(
+        world
+            .block_on(twin.wallet.transaction_details(held.tx_id))
+            .unwrap()
+            .cancelled_reason,
+        Some(lepic_wallet::details::CancelledReason::SpentElsewhere)
+    );
+    let entries = other_wallet_entries(&world, &twin);
+    assert_eq!(entries.len(), 1, "{entries:#?}");
+    let entry = &entries[0].transaction.entry;
+    assert_eq!(entry.direction, TxDirection::Outgoing);
+    assert_eq!(entry.amount_debited, Amount::new(FUNDING + SECOND + THIRD));
+    assert_eq!(
+        entry.amount_credited, payer_change[0],
+        "the change is the spend's"
+    );
+    assert_eq!(entries[0].spent_commits.len(), 3);
+    assert_eq!(twin.wallet.balance(ACCOUNT).unwrap().total, payer_change[0]);
 }
 
 /// Raises the mock chain's tip by `blocks` and dates block `height` long before: returns that

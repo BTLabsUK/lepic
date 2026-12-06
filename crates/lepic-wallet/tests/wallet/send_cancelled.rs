@@ -106,13 +106,12 @@ fn a_send_cancelled_after_its_answer_was_finalized_posts_nothing() {
         .read(|repos| repos.transaction_by_slate(uuid(sent.slate_id), TxDirection::Incoming))
         .unwrap()
         .id;
-    // The sender finalizes the answer, and the node does not take the transaction.
+    // The sender finalizes the answer, and the node refuses the transaction.
     world
         .node
-        .fail_next("push_transaction", MockFailure::Unreachable);
+        .fail_next("push_transaction", MockFailure::PoolRefused);
     assert_eq!(drain(&world, &world.payer).finalized, 1);
     assert!(world.node.pushed_transactions().is_empty());
-
     cancel(&world, sent.tx_id);
 
     assert_eq!(world.relay.pending(&world.issuer.address), 0);

@@ -133,8 +133,8 @@ A task id appears in code only as `TODO(<task-id>)`.
   second version of a crate that `skip` does not list with a reason, wildcard version requirements,
   registries other than crates.io and git sources, and these crates anywhere in the graph:
   `randomx`, `progpow`, `croaring`, the LMDB crates, `openssl` and `native-tls` with their
-  companions, `aws-lc-rs`, `cmake`, `bindgen`, and the `cxx` and `autocxx` family. The rustls
-  provider is `ring`.
+  companions, `cmake` (except under `aws-lc-sys`), `bindgen`, and the `cxx` and `autocxx`
+  family. The rustls provider is `aws_lc_rs` with `prefer-post-quantum` (ADR 0006).
 - `cargo xtask deps-check` also fails when a workspace crate depends directly on `failure`,
   `log4rs`, `lazy_static`, `once_cell`, `chrono` or `log`. Use `std::sync::LazyLock` and `OnceLock`
   in place of `lazy_static` and `once_cell`, `jiff` in place of `chrono`, and `tracing` in place of
@@ -245,11 +245,12 @@ as one log line from leaking.
 - Crypto: the vendored secp256k1-zkp wrapper for everything Epic consensus needs, reached through
   `lepic-crypto` only; RustCrypto crates for symmetric crypto and key derivation. No code
   implements a primitive.
-- Supply chain: `cargo deny check` runs in the `check` job of CI (`cargo xtask check`) and
-  `cargo deny check advisories` runs weekly. `cargo xtask ci-lint` fails when a GitHub Actions
-  workflow uses an action that is not pinned to a full commit SHA, lacks a top-level `permissions`
-  block, holds a write scope that `xtask/src/ci_lint.rs` does not list, or has a checkout without
-  `persist-credentials: false`.
+- Supply chain: `cargo deny check` runs in `cargo xtask check`, and a weekly timer on the build
+  machine runs `cargo deny check advisories` on the workspace and OSV on the app's and
+  `lepic-flutter`'s `pubspec.lock`, posting new findings (ADR 0010). `cargo xtask ci-lint` fails
+  when a GitHub Actions workflow uses an action that is not pinned to a full commit SHA, lacks a
+  top-level `permissions` block, holds a write scope that `xtask/src/ci_lint.rs` does not list,
+  or has a checkout without `persist-credentials: false`.
 - Reporting: [`SECURITY.md`](../SECURITY.md).
 
 ## Versioning

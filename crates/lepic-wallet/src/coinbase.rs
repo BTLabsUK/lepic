@@ -426,18 +426,21 @@ pub(crate) fn confirm(
     lock_height: Height,
     now: Timestamp,
 ) -> Result<StateChange, StoreError> {
-    let tx_id = repos.insert_transaction(&TransactionEntry {
-        account: output.account,
-        direction: TxDirection::Incoming,
-        state: TxState::Confirmed,
-        slate_id: None,
-        transport: None,
-        amount_credited: output.amount,
-        amount_debited: Amount::ZERO,
-        fee: None,
-        created_at: now,
-        updated_at: now,
-    })?;
+    let tx_id = crate::state::insert_entry(
+        repos,
+        &TransactionEntry {
+            account: output.account,
+            direction: TxDirection::Incoming,
+            state: TxState::Confirmed,
+            slate_id: None,
+            transport: None,
+            amount_credited: output.amount,
+            amount_debited: Amount::ZERO,
+            fee: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )?;
     repos.set_confirmed_height(tx_id, height)?;
     output.tx = Some(tx_id);
     output.status = OutputStatus::Unspent;

@@ -24,7 +24,7 @@
 //! by the stage that takes it.
 
 use jiff::Timestamp;
-use lepic_store::{Repositories, TxId, TxState};
+use lepic_store::{Repositories, StoreError, TransactionEntry, TxId, TxState};
 use thiserror::Error;
 
 use crate::error::WalletError;
@@ -63,6 +63,21 @@ pub const fn is_final(state: TxState) -> bool {
         state,
         TxState::Confirmed | TxState::Cancelled | TxState::Expired
     )
+}
+
+/// Stores a new transaction entry and returns its id. A refresh takes a cutoff only from an
+/// entry's slate, so one stored with no slate id never expires: it must be final when stored.
+/// The legacy history import, which keeps the old wallet's entries as they were, stores its own.
+pub(crate) fn insert_entry(
+    repos: &mut dyn Repositories,
+    entry: &TransactionEntry,
+) -> Result<TxId, StoreError> {
+    debug_assert!(
+        entry.slate_id.is_some() || is_final(entry.state),
+        "entry stored with no slate id in state {}",
+        state_name(entry.state)
+    );
+    repos.insert_transaction(entry)
 }
 
 /// Whether a transaction may move from `from` to `to` in one step. Every state may "move" to
@@ -258,6 +273,31 @@ mod tests {
             })
             .unwrap();
         (store, tx_id)
+    }
+
+    /// An open entry stored with no slate id would never expire (R13).
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "entry stored with no slate id in state sent")]
+    fn an_open_entry_stored_with_no_slate_id_trips_the_guard() {
+        let (store, _) = store_with(TxState::Confirmed);
+        let _ = store.write(|repos| {
+            insert_entry(
+                repos,
+                &TransactionEntry {
+                    account: AccountIndex(0),
+                    direction: TxDirection::Outgoing,
+                    state: TxState::Sent,
+                    slate_id: None,
+                    transport: None,
+                    amount_credited: Amount::ZERO,
+                    amount_debited: Amount::ZERO,
+                    fee: None,
+                    created_at: at(),
+                    updated_at: at(),
+                },
+            )
+        });
     }
 
     #[test]

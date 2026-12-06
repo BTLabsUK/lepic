@@ -21,6 +21,7 @@ use lepic_primitives::kernel::{KernelFeatures, TxKernel};
 use lepic_primitives::output::OutputFeatures;
 use lepic_primitives::tx::Transaction;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::api::{
     BlockHeaderInfo, LocatedKernel, MAX_POOL_KERNELS, NodeVersion, OutputLocation, PmmrIndices,
@@ -200,7 +201,8 @@ pub(crate) fn validate_output_locations(
         return Err(NodeError::invalid(method, "outputs", FieldProblem::TooMany));
     }
     let mut seen = BTreeSet::new();
-    outputs
+    let answered = outputs.len();
+    let located = outputs
         .into_iter()
         .map(|output| {
             let commitment = output.commitment(method)?;
@@ -218,21 +220,31 @@ pub(crate) fn validate_output_locations(
                     FieldProblem::Duplicate,
                 ));
             }
+            // `get_outputs` lists unspent outputs only. One that says otherwise is dropped, so
+            // it counts as missing and the caller re-checks it, rather than failing the read.
             if output.spent {
-                return Err(NodeError::invalid(
-                    method,
-                    "spent",
-                    FieldProblem::Contradiction,
-                ));
+                return Ok(None);
             }
-            Ok(OutputLocation {
+            Ok(Some(OutputLocation {
                 commitment,
                 features: output.output_type.into(),
                 height: output.height(method)?,
                 mmr_index: output.mmr_index,
-            })
+            }))
         })
-        .collect()
+        .collect::<Result<Vec<_>, NodeError>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let dropped = answered.saturating_sub(located.len());
+    if dropped > 0 {
+        warn!(
+            method,
+            outputs = dropped,
+            "node listed spent outputs as unspent, dropped"
+        );
+    }
+    Ok(located)
 }
 
 /// `api::OutputListing`, the answer to `get_unspent_outputs` and `get_pmmr_indices`.

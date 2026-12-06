@@ -53,8 +53,8 @@ rules. They keep one payout from becoming two payments.
    says otherwise) or you cancel it. A payout that looks lost is not lost.
 4. **To give up on a payout, cancel it first.** Call `POST /payments/{id}/cancel` while it is
    `awaiting_answer` or `finalized`, and check that its `state` is `cancelled`. Only then pay
-   again, under a new `id`. A `posted` send cannot be cancelled (409 `use_recover`); see
-   [Recover a send](#recover-a-send).
+   again, under a new `id`. A `posted` send, or a `finalized` one pushed to the node, cannot be
+   cancelled (409 `use_recover`); see [Recover a send](#recover-a-send).
 
 The same payout, safe to retry. The `id` is made once and every attempt reuses it:
 
@@ -135,10 +135,10 @@ stateDiagram-v2
 |---|---|---|
 | `needs_approval` | An invoice someone handed you, held until you approve or decline it. Nothing is spent. Past its expiry height it drops out of the list. | `approve`, `decline` |
 | `awaiting_answer` | The slate went out and the other side has not answered. A send you made, an invoice you issued, a payment you received or an invoice you approved. | `deliver` before its cutoff height for an outgoing payment not yet delivered or an epic1 payment whose post is `uncertain` or `failed`, `cancel` |
-| `finalized` | The answer arrived and the transaction is built. Serve posts it to the node by itself. | `post` until its expiry height, `cancel`, `recover` for a send |
+| `finalized` | The answer arrived and the transaction is built. Serve posts it to the node by itself. | `post` until its expiry height, `cancel` until a push the node did not refuse, `recover` for a send |
 | `posted` | The node took the transaction. | `post` until its expiry height, `recover` for a send |
 | `confirmed` | The transaction is on the chain. Within 1,440 blocks of its confirmation, a reorg that takes it off the chain reopens it: serve moves it back to `posted` (`received` for a payment you received, `sent` for a send not yet posted) and raises `payment.state_changed`. | none |
-| `cancelled` | Ended without a transaction. `state_reason` is `by_us`, `by_them`, or `recovered` once a recovery is done. | `recover` for a send whose inputs are still held for it |
+| `cancelled` | Ended without a transaction. `state_reason` is `by_us`, `by_them`, `recovered` once a recovery is done, or `spent_elsewhere` when another wallet on the same phrase spent the inputs of a send still open (both entries of a send to the wallet itself). A send you cancelled stays `by_us` when its freed inputs are spent later. | `recover` for a send whose inputs are still held for it |
 | `declined` | One side refused the invoice. `state_reason` says which. A send this wallet made that its receiver declines is erased instead: no payment is left, `GET /payments/{id}` answers 404 `payment_declined` with `declined_at` and, when the receiver gave one, `declined_note`, and `payment.declined` is raised with the same two fields. | none |
 | `expired` | Ended at its expiry height. `state_reason` is `expired_no_answer` when the answer to a payment or invoice you started never came, `expired_not_mined` when it was answered but not mined, `expired_rejected_by_node` for a send whose every push the node's pool refused, `expired_orphaned` for a block reward whose block a reorganisation replaced (see [Coinbase outputs](#coinbase-outputs)), and `expired_inputs_reorged` for a send whose inputs a reorganisation took and that were still gone 60 blocks later (ADR 0071). | `recover` for a send whose inputs are still held for it |
 
@@ -169,6 +169,7 @@ A service that credits a customer back when a send ends can go by this table, fo
 | `expired` | `expired_not_mined` | Yes: the send was answered, and another node may still mine it | No |
 | `cancelled` | `by_us`, while it was `awaiting_answer` | No | Yes |
 | `cancelled` | `recovered` | No: the recovery spent its inputs | Yes |
+| `cancelled` | `spent_elsewhere` | No: another wallet on the phrase spent its inputs | Yes |
 | any other ended state | any | Yes | No |
 
 A payment that becomes `confirmed` later counts as paid, even after `expired_rejected_by_node`. Never credit back on `expired_rejected_by_node` alone.
@@ -208,6 +209,18 @@ is then cut to 256 characters, escapes counted, the last one `…` when it was c
 error is one line; the cap keeps every event and webhook that carries it small.
 `recovery.error` is treated the same way.
 
+### Stem or Fluff
+
+The wallet pushes a transaction by Stem, through the stem phase, unless told to push by Fluff, to
+all peers at once. The `fluff` setting serve starts with (`LEPIC_FLUFF`, `lepic.toml`) sets the
+wallet's choice for the session. Serve's own pushes follow it: the pushes again at refresh, the
+answers and payments it finalizes as they arrive, and the in-person requests with `finalize:
+first`. Each call that pushes takes `fluff: true` in its body, which pushes that call's
+transaction by Fluff whatever the setting: `POST /payments` (an answer that comes back at once),
+`POST /payments/{id}/deliver`, `POST /payments/{id}/post`, `POST /payments/{id}/recover`,
+`POST /open` and `POST /outputs/consolidate`. The choice is never stored, and no call changes it
+while serve runs.
+
 ### What a client sees
 
 A payment shows four sets of values, each with its own event:
@@ -244,9 +257,12 @@ cutoff height has expired and offers no `deliver`.
 
 The payer of an invoice and the receiver of a send never pass `finalized`: the other side posts, and
 the payment goes from `awaiting_answer` to `confirmed`. Cancel on a `posted` send (`direction`
-`out`) answers 409 `use_recover` and changes nothing: only a recovery spends its inputs again.
-Cancel on any other `posted` payment, a recovery's self payment included, follows `actions` and
-answers 409 `action_not_available`. Cancel on a payment that went out over an Epicbox relay offering
+`out`), on a `finalized` one with a push the node did not refuse, and on a payment of an invoice
+this wallet signed, answers 409 `use_recover` and changes nothing: only a recovery spends its
+inputs again, since the node or the issuer may still complete it. Its `actions` lists no
+`cancel`.
+Cancel on any other `posted` payment, a recovery's self payment included, and on a send to this
+wallet pushed to the node, follows `actions` and answers 409 `action_not_available`. Cancel on a payment that went out over an Epicbox relay offering
 cancel also asks the relay to drop its slate, once; the answer does not depend on the relay, which
 may be unreachable or refuse. A payment that expires at refresh asks the relay the same way; when
 many expire together and the relay cannot be reached or cannot cancel, the rest are not asked. The
@@ -265,8 +281,9 @@ the full role and answers 202 with the payment. It spends all of the send's inpu
 wallet in one transaction, so the send can never be mined once the recovery is. Serve asks the
 node first and refuses while the node's pool or chain holds the send.
 
-`recover` is in `actions` for a send that is `finalized`, `posted`, `cancelled` or `expired`,
-whose inputs are still held for it and that has no recovery open. A call can still answer 409
+`recover` is in `actions` for a send that is `finalized`, `posted`, `cancelled` or `expired`, or
+a payment of an invoice this wallet signed, whose inputs are still held for it and that has no
+recovery open. A call can still answer 409
 when the node holds the send. The call is not checked against `actions`: on a payment the list
 does not name, it answers `not_recoverable` or `recovery_open` from the table below, never
 `action_not_available`.
@@ -484,7 +501,7 @@ A payment carries these. The [Payment lifecycle](#payment-lifecycle) covers `sta
 | `kind` | `send`, `invoice`, `coinbase`, `unknown` (found by a scan). Only `send` and `invoice` can be created. |
 | `direction` | `in`, `out`, `self` (between your own accounts, or splitting your own coins). |
 | `confirmations`, `final` | Present once the payment is on the chain. `confirmations` counts blocks on top of it; `final` turns true when they reach the `final_confirmations` setting (6 unless set, 1 to 1440). `confirmed` means one confirmation. Credit a received payment when `final` is true, or on the `payment.confirmations_reached` event. A reorg can still reopen a `confirmed` payment for 1,440 blocks, so watch for `payment.state_changed` away from `confirmed` until then. |
-| `state_reason` | Why a payment reached an end state: `by_us`, `by_them`, `recovered` and others. |
+| `state_reason` | Why a payment reached an end state: `by_us`, `by_them`, `recovered`, `spent_elsewhere` and others. |
 | `via` | How the slate travels: `epicbox`, `http`, `tor`, `contact`, `link`, `in_person`, `file`, `peer`, `chain`. A payment made through an epic1 address or link shows `link`. On the payer's side `counterparty.address` holds the address paid. On the payee's side `our_address.type` is `epic1` and `counterparty` is absent: an epic1 payer has no address. Older payments show it too. |
 | `delivery.state` | Serve sets `by_hand` (handed over as text or a file), `queued` (an epic1 post waits for its turn), `uncertain` (it went out and is not known to have arrived), `failed` (an epic1 post failed on its last route) and `sent`. A send the receiver refused reads `sent`. A send cancelled before any route took its slate reads `uncertain` with `undelivered: true`, and keeps `delivery.error`. |
 | `handoff` | On a create or an open: the text, file name and QR frames to give the other person by hand. |

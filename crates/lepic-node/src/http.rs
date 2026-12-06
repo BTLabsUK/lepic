@@ -46,18 +46,19 @@ pub struct HttpSettings {
 /// it carries a range proof.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-/// A rustls client configuration with the ring provider and the Mozilla roots from
+/// A rustls client configuration with the aws-lc-rs provider and the Mozilla roots from
 /// `webpki-roots`, built without touching any process-wide default.
 pub fn webpki_tls_config() -> Result<Arc<ClientConfig>, NodeError> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(NodeError::TlsConfig)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(NodeError::TlsConfig)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -140,8 +141,8 @@ impl HttpTransport {
         Self::build(node_url, settings, tls, None)
     }
 
-    /// As [`HttpTransport::new`], but every connection is opened by `dialer`, which the
-    /// connect timeout of `settings` does not bound. TLS and the `Host` header still use the
+    /// As [`HttpTransport::new`], but every connection is opened by `dialer`, and the
+    /// connect timeout of `settings` bounds each dial. TLS and the `Host` header still use the
     /// host of `node_url`, wherever the dialer connects.
     pub fn with_dialer(
         node_url: &str,
@@ -167,7 +168,7 @@ impl HttpTransport {
                 http.set_nodelay(true);
                 NodeConnector::Direct(http)
             },
-            NodeConnector::Dialed,
+            |dialer| NodeConnector::Dialed(dialer, settings.connect_timeout),
         );
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(Arc::unwrap_or_clone(tls))
@@ -268,8 +269,8 @@ impl RpcTransport for HttpTransport {
             .map_err(|_| NodeError::Timeout)?
     }
 
-    fn node_label(&self) -> &str {
-        &self.host
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
+        self.host.as_str().into()
     }
 }
 

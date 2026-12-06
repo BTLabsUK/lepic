@@ -15,15 +15,16 @@ mod claims;
 mod counters;
 mod inbound;
 mod link;
+mod loss;
 mod manager;
 mod negotiate;
 mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -71,6 +72,12 @@ const FIRST_RECONNECT_TO: Duration = Duration::from_secs(10);
 /// 60 a minute per socket.
 const WAITING_BUDGET: u32 = 20;
 const WAITING_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a session that rests ([`MuxOptions::rest_unreachable`]) waits after the first
+/// socket in a row that could not reach the relay, doubling with each one after it up to
+/// [`REST_MAX`].
+const REST_FIRST: Duration = Duration::from_secs(30);
+const REST_MAX: Duration = Duration::from_secs(3600);
 
 /// `text` cut to [`LAST_ERROR_MAX_CHARS`] characters, never inside one, ending in `…` when cut.
 fn kept_error(text: &str) -> String {
@@ -227,6 +234,14 @@ pub struct MuxOptions {
     pub waiting_budget: u32,
     /// The rolling window of [`MuxOptions::waiting_budget`].
     pub waiting_window: Duration,
+    /// Whether the session rests while the relay cannot be reached: after a socket that did
+    /// not open, it waits 30 s, doubling with each such socket in a row up to an hour, instead
+    /// of the client's backoff when that is shorter. Only [`MuxSession::wake`] or a socket that
+    /// opens ends the rest early; the wallet wakes its sessions on open, unlock, resume or pull
+    /// to refresh. A session on which the payments listener claims a mailbox
+    /// never rests: it keeps the backoff. Either way, after such a socket
+    /// [`MuxSession::retry_now`] does not cut the wait.
+    pub rest_unreachable: bool,
 }
 
 impl Default for MuxOptions {
@@ -240,6 +255,7 @@ impl Default for MuxOptions {
             first_reconnect_to: FIRST_RECONNECT_TO,
             waiting_budget: WAITING_BUDGET,
             waiting_window: WAITING_WINDOW,
+            rest_unreachable: false,
         }
     }
 }
@@ -280,6 +296,13 @@ impl MuxOptions {
         self.waiting_window = window;
         self
     }
+
+    /// Sets [`MuxOptions::rest_unreachable`].
+    #[must_use]
+    pub fn with_rest_unreachable(mut self, rest: bool) -> Self {
+        self.rest_unreachable = rest;
+        self
+    }
 }
 
 /// Where a session is.
@@ -296,6 +319,9 @@ pub enum MuxState {
     NotOffered,
     /// The session was stopped.
     Stopped,
+    /// The app paused the network ([`crate::NetworkPause`]): no socket until it resumes, then
+    /// an attempt at once.
+    Paused,
 }
 
 impl MuxState {
@@ -394,6 +420,8 @@ struct Shared {
     layout: Mutex<Layout>,
     /// Why the last socket was lost, until a socket attaches again.
     last_error: Mutex<Option<String>>,
+    /// The last socket could not reach the relay, and no socket has opened since.
+    unreachable: AtomicBool,
 }
 
 /// What a session tells its registry about the relay as it happens.
@@ -405,6 +433,9 @@ pub(crate) enum HealthNote {
     Attached,
     /// A socket was lost, for this reason.
     Lost(String),
+    /// The session rests until then because the relay could not be reached; `None` once the
+    /// rest is over.
+    Resting(Option<SystemTime>),
 }
 
 /// Told each [`HealthNote`] of a session.
@@ -423,6 +454,8 @@ struct Layout {
     notes: Option<HealthNotes>,
     /// The keys of the mailboxes another socket took over.
     replaced: BTreeSet<String>,
+    /// The registry's group of the session, for the log lines.
+    group: Option<String>,
 }
 
 impl Shared {
@@ -466,6 +499,11 @@ impl Shared {
         if let Some(notes) = notes {
             notes(note);
         }
+    }
+
+    /// The registry's group of the session, once it is set.
+    fn group(&self) -> Option<String> {
+        self.layout().group.clone()
     }
 
     /// Drops the queued mail of one mailbox, or of all when `mailbox` is `None`.
@@ -516,8 +554,11 @@ enum Command {
         socket: u64,
         reply: oneshot::Sender<Result<MuxWaiting, MuxError>>,
     },
-    /// Ends the wait before the next reconnect attempt.
+    /// Ends the wait before the next reconnect attempt, unless the relay could not be reached.
     Retry,
+    /// Ends any wait before the next reconnect attempt, a rest included, and counts the
+    /// attempts from the first again.
+    Wake,
     /// Ends every takeover's hold-off: on a socket, attaches those mailboxes again at once;
     /// without one, the next socket attaches them.
     TakeBack,
@@ -648,14 +689,17 @@ impl MuxSession {
                 offers_mux: None,
                 notes: None,
                 replaced: BTreeSet::new(),
+                group: None,
             }),
             last_error: Mutex::new(None),
+            unreachable: AtomicBool::new(false),
         });
         let cancel = CancelToken::new();
         let answer_timeout = settings.response_timeout;
         let connect_timeout = settings.connect_timeout;
         let relay = settings.endpoint.domain().to_string();
         let span = info_span!("epicbox_mux", transport = TRANSPORT_ID.as_str(), relay);
+        let pause = settings.pause.watch();
         let mut manager = Manager {
             settings,
             connector,
@@ -675,6 +719,9 @@ impl MuxSession {
             cancel: cancel.clone(),
             shared: Arc::clone(&shared),
             waiting: WaitingBudget::new(options.waiting_budget, options.waiting_window),
+            opened_at: None,
+            connect_failures: 0,
+            pause,
         };
         for identity in identities {
             manager.add_claimed(identity)?;
@@ -952,16 +999,25 @@ impl MuxSession {
     /// next attempt starts it at once, and one already connecting goes on. Waits for that
     /// attempt and returns the state it ended in, [`MuxState::Attached`] once the relay answered
     /// the first attach or resume. An attached or ended session is left alone and returns at
-    /// once. A mailbox another socket took over stays with it until its hold-off ends
-    /// ([`MuxSession::take_back_now`] ends it sooner), so that two installs that both read
-    /// often do not trade it on every read. An attempt still under way after the connect
-    /// timeout and two answers' time (the greeting's and the attach's) returns
-    /// [`MuxState::Connecting`].
+    /// once, as is one waiting after a socket that could not reach the relay: only the end of
+    /// that wait or [`MuxSession::wake`] dials it again, and a `retry_now` right after a wake
+    /// waits for that attempt. A mailbox another socket took over
+    /// stays with it until its hold-off ends ([`MuxSession::take_back_now`] ends it sooner), so
+    /// that two installs that both read often do not trade it on every read. An attempt still
+    /// under way after the connect timeout and two answers' time (the greeting's and the
+    /// attach's) returns [`MuxState::Connecting`].
     pub async fn retry_now(&self) -> MuxState {
         let mut state = self.shared.state.subscribe();
         let now = *state.borrow_and_update();
         match now {
-            MuxState::Attached | MuxState::NotOffered | MuxState::Stopped => return now,
+            MuxState::Attached | MuxState::NotOffered | MuxState::Stopped | MuxState::Paused => {
+                return now;
+            }
+            // A relay that could not be reached is not dialled again for a read: only the wait,
+            // or [`MuxSession::wake`], ends.
+            MuxState::Waiting { .. } if self.shared.unreachable.load(Ordering::Relaxed) => {
+                return now;
+            }
             MuxState::Waiting { .. } => {
                 if self.commands.send(Command::Retry).is_err() {
                     return *state.borrow();
@@ -991,6 +1047,17 @@ impl MuxSession {
     /// them from the other socket; a session without a socket attaches them on its next one.
     pub fn take_back_now(&self) {
         let _ = self.commands.send(Command::TakeBack);
+    }
+
+    /// Ends the wait before the next reconnect attempt at once, a rest
+    /// ([`MuxOptions::rest_unreachable`]) included, and counts the attempts from the first
+    /// again: for open, unlock, resume or pull to refresh. An attached, connecting or ended
+    /// session is left alone; a mailbox another socket took over keeps its hold-off.
+    pub fn wake(&self) {
+        // Cleared here, not when the manager takes the command, so a `retry_now` right after
+        // this call dials the relay instead of returning at once.
+        self.shared.unreachable.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Wake);
     }
 
     fn post_ended(&self) -> MuxPostNotSent {
@@ -1067,8 +1134,10 @@ impl MuxSession {
 
     /// Tells `notes` each [`HealthNote`] from now on, and the answer about mux/1 already read,
     /// if any. The same lock covers the read and the setting, so no answer falls between them.
-    pub(crate) fn note_health(&self, notes: HealthNotes) {
+    /// `group` names the session in its log lines.
+    pub(crate) fn note_health(&self, notes: HealthNotes, group: &str) {
         let mut layout = self.shared.layout();
+        layout.group = Some(group.to_owned());
         if let Some(offered) = layout.offers_mux {
             notes(HealthNote::Greeted(offered));
         }

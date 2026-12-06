@@ -17,6 +17,7 @@ use crate::address::EpicboxAddress;
 use crate::client::{Awaiting, ClientError};
 use crate::crypto::ReceivedMessage;
 use crate::frame::{ClientFrame, EpicboxTxId, RelayFrame, RelayMessageId, SlateFrame};
+use crate::pause::PauseWatch;
 use crate::prefilter::Admission;
 use crate::session::{Connection, Greeting, ProtocolVersion, deadline_after};
 
@@ -140,8 +141,12 @@ impl<'a> Session<'a> {
     /// Runs the session to its end. The reconnect backoff starts over only after a session
     /// stayed subscribed for a ping interval, so a relay that accepts and then drops every
     /// subscription is retried with growing delays.
-    pub(super) async fn run(mut self, attempt: &mut u32) -> Result<End, ClientError> {
-        let outcome = self.serve().await;
+    pub(super) async fn run(
+        mut self,
+        attempt: &mut u32,
+        pause: &mut PauseWatch,
+    ) -> Result<End, ClientError> {
+        let outcome = self.serve(pause).await;
         let ping_every = self.manager.context.settings.ping_interval;
         if self.rotated
             || self
@@ -153,7 +158,7 @@ impl<'a> Session<'a> {
         outcome
     }
 
-    pub(super) async fn serve(&mut self) -> Result<End, ClientError> {
+    pub(super) async fn serve(&mut self, pause: &mut PauseWatch) -> Result<End, ClientError> {
         let settings = &self.manager.context.settings;
         let ping_every = settings.ping_interval;
         let response_timeout = settings.response_timeout;
@@ -170,11 +175,13 @@ impl<'a> Session<'a> {
         // Set once the route changed: the connection is replaced when nothing is in flight on
         // it, or at this instant.
         let mut reroute_by: Option<Instant> = None;
+        let listening = self.manager.mode == Mode::Listen;
 
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(self.leave().await),
+                () = pause.switched(), if listening => return Ok(self.leave_for_switch().await),
                 sent = self.send_next() => sent?,
             }
             self.publish_expecting();
@@ -187,6 +194,7 @@ impl<'a> Session<'a> {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(self.leave().await),
+                () = pause.switched(), if listening => return Ok(self.leave_for_switch().await),
                 command = self.manager.commands.recv() => match command {
                     Some(Command::Made { msg_id, reply }) => self.queue.push_back(Request::Made {
                         msg_id,
@@ -672,6 +680,12 @@ impl<'a> Session<'a> {
                 reply: None,
             });
         }
+    }
+
+    /// Leaves the connection for the app's network switch.
+    async fn leave_for_switch(&mut self) -> End {
+        self.leave().await;
+        End::Switched
     }
 
     /// Unsubscribes and closes, best effort and briefly.

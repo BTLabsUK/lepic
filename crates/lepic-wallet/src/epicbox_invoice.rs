@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use lepic_crypto::Commitment;
-use lepic_node::NodeApi;
+use lepic_node::{NodeApi, NodeError};
 use lepic_primitives::amount::{Amount, Height};
+use lepic_primitives::error_chain::ErrorChain;
 use lepic_primitives::params::Network;
 use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_slate::model::{MAX_MESSAGE_LEN, Slate, SlateId};
@@ -32,7 +33,7 @@ use crate::inbox::InboxError;
 use crate::invoice::payer_release_height;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::receive::verify_message;
-use crate::refresh::{final_kernel, last_confirmed, ttl_cutoff};
+use crate::refresh::{CancelOutcome, final_kernel, last_confirmed, ttl_cutoff};
 use crate::wallet::Wallet;
 
 /// How long an unpaid invoice is kept by default, on either side.
@@ -191,8 +192,9 @@ where
     ///   never cancelled here: the user decides.
     ///
     /// Emits [`Event::InvoiceExpired`] for each deletion and cancel. Asks the node only when a
-    /// payment is past its TTL. Fails with [`WalletError::Locked`], [`WalletError::Node`]
-    /// when a lookup fails, and as [`Wallet::cancel`] does.
+    /// payment is past its TTL. A cancel or a lookup that fails leaves that invoice or payment
+    /// for the next sweep, logged, and the sweep goes on. Fails with [`WalletError::Locked`] or
+    /// when the store fails before anything changed.
     #[instrument(skip_all, fields(wallet = %self.config().name))]
     pub async fn sweep_invoices(&self, expiry: InvoiceExpiry) -> Result<InvoiceSweep, WalletError> {
         let session = self.session()?;
@@ -223,10 +225,14 @@ where
         }
         for (tx_id, slate_uuid) in due {
             match self.cancel(tx_id).await {
-                Ok(()) => {}
+                Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyCancelled) => {}
+                Ok(CancelOutcome::SpentElsewhere) => continue,
                 // Paid and finalized meanwhile: no longer unpaid.
                 Err(WalletError::ChangedDuringCancel(_) | WalletError::Transition(_)) => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    warn!(tx_id = %tx_id, error = %ErrorChain(&error), "issued invoice not expired");
+                    continue;
+                }
             }
             info!(tx_id = %tx_id, "issued invoice expired");
             self.emit(Event::InvoiceExpired(ExpiredInvoice {
@@ -235,18 +241,24 @@ where
             }));
             sweep.cancelled.push(tx_id);
         }
+        let node = &self.ports().node;
         for (tx_id, excess, min_height) in overdue {
-            let node = &self.ports().node;
-            if pool_holds(node, &excess).await.map_err(WalletError::Node)? {
-                continue;
-            }
-            let on_chain = node
-                .get_kernel(&excess, Some(min_height), None)
-                .await
-                .map_err(WalletError::Node)?;
-            if on_chain.is_none() {
-                debug!(tx_id = %tx_id, "invoice payment cancellable");
-                sweep.cancellable.push(tx_id);
+            let unheld = async {
+                if pool_holds(node, &excess).await? {
+                    return Ok(false);
+                }
+                let on_chain = node.get_kernel(&excess, Some(min_height), None).await?;
+                Ok::<_, NodeError>(on_chain.is_none())
+            };
+            match unheld.await {
+                Ok(true) => {
+                    debug!(tx_id = %tx_id, "invoice payment cancellable");
+                    sweep.cancellable.push(tx_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(tx_id = %tx_id, error = %ErrorChain(&error), "invoice payment lookup failed");
+                }
             }
         }
         Ok(sweep)

@@ -60,20 +60,28 @@ pub enum WalletError {
     UnknownTransaction(TxId),
     #[error("transaction state change rejected")]
     Transition(#[from] InvalidTransition),
-    /// The other entry of a send to the wallet itself is posted, so the chain may still spend
-    /// the inputs; neither entry is cancelled.
-    #[error(
-        "transaction {tx_id} cannot be cancelled while its self-send partner {partner} is posted"
-    )]
-    PartnerPosted { tx_id: TxId, partner: TxId },
     /// The node holds the transaction's kernel, so it can no longer be cancelled; the next
     /// refresh confirms it.
     #[error("transaction {0} is already on chain")]
     OnChain(TxId),
+    /// The send left the wallet, posted, pushed to the node or a paid invoice, so the chain may
+    /// still mine it, and it is not cancelled: spending its inputs back
+    /// ([`crate::Wallet::recover`]) ends it. Names the send to spend back: for either entry of a
+    /// send to the wallet itself, its outgoing entry.
+    #[error("transaction {0} left the wallet and needs its inputs spent back")]
+    NeedsSpendBack(TxId),
     /// The node's transaction pool holds the transaction's kernel, so it may still be mined
     /// and is not released.
     #[error("transaction {0} is in the node's pool")]
     InPool(TxId),
+    /// The node did not answer the read of its transaction pool, which may hold the
+    /// transaction's kernel, so it is not released.
+    #[error("the node did not answer the pool read for transaction {tx_id}")]
+    PoolUnread {
+        tx_id: TxId,
+        #[source]
+        error: NodeError,
+    },
     /// The payment has a recovery that may still be mined or has not reached its count of
     /// confirmations: it cannot be recovered again or cancelled until that recovery ends.
     #[error("transaction {0} is being recovered")]

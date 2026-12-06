@@ -152,6 +152,31 @@ fn a_flag_an_epic1_payment_has_no_use_for_is_refused_before_anything_is_stored()
 }
 
 #[test]
+fn fluff_on_a_send_whose_answer_comes_later_is_refused_before_anything_is_stored() {
+    let (host, wallet) = funded();
+    let before = transactions(&wallet, &host);
+    let file = wallet.path("later.slate");
+
+    let refused = wallet.run(
+        &host,
+        &[
+            "tx",
+            "send",
+            "1",
+            "--to-file",
+            file.to_str().unwrap(),
+            "--fluff",
+        ],
+    );
+    assert_eq!(refused.code, 2, "{refused:?}");
+    let error = &refused.json()["error"];
+    assert_eq!(error["kind"], "usage", "{error}");
+    assert!(text(error, "message").starts_with("--fluff"), "{error}");
+    assert!(!file.exists());
+    assert_eq!(transactions(&wallet, &host), before);
+}
+
+#[test]
 fn epic1_pay_takes_a_bare_address_as_the_link_that_pays_it() {
     let (host, wallet) = funded();
     offer_own_relay_only(&wallet);

@@ -35,12 +35,12 @@ use lepic_slate::ur_slate::{BINARY_FRAGMENT_LEN, encode_ur_binary};
 use lepic_store::{MailClass, TxState, WatchRow};
 use lepic_transport::host_rule::HostClass;
 use lepic_transport::method::Method;
-use lepic_wallet::Event;
 use lepic_wallet::epicbox_invoice::InvoiceExpiry;
 use lepic_wallet::invoice::{INVOICE_TTL_MARGIN_BLOCKS, InvoiceError};
 use lepic_wallet::receive::ReceiveRequest;
 use lepic_wallet::selection::{SelectionOptions, SelectionStrategy};
 use lepic_wallet::send::SendRequest;
+use lepic_wallet::{Event, WalletError};
 use lepic_wallet_contacts::in_person_testing::{
     armored, for_network, sealed_to_code, with_mailbox_host, with_proof, without_tail,
 };
@@ -659,7 +659,7 @@ fn a_wallet_on_this_device_relay_shows_codes_without_a_mailbox() {
 }
 
 #[test]
-fn a_payment_past_the_ttl_frees_its_inputs_when_cancelled_and_the_code_is_forgotten() {
+fn a_payment_past_the_ttl_frees_its_inputs_at_a_refresh_and_the_code_is_forgotten() {
     let world = World::new();
     let code = world.show(&relays(&world.issuer));
     let paid = world
@@ -675,17 +675,14 @@ fn a_payment_past_the_ttl_frees_its_inputs_when_cancelled_and_the_code_is_forgot
     world
         .node
         .update_chain(|chain| chain.tip.height = Height::new(offered_at));
+    // The refresh at the payer's release height expires the payment the node never saw and
+    // frees its inputs, so the sweep has nothing left to offer for a cancel.
     world.block_on(world.payer.wallet.refresh()).unwrap();
     let sweep = world
         .block_on(world.payer.wallet.sweep_invoices(InvoiceExpiry::default()))
         .unwrap();
-    assert_eq!(sweep.cancellable, vec![paid.tx_id]);
-    world
-        .block_on(world.payer.wallet.cancel(paid.tx_id))
-        .unwrap();
+    assert_eq!(sweep.cancellable, Vec::new());
 
-    // The world funds the store only, so the refresh at the new tip drops the output: the
-    // cancel shows as nothing locked and the payment cancelled.
     assert_eq!(
         world.payer.wallet.balance(ACCOUNT).unwrap().locked,
         Amount::ZERO
@@ -695,7 +692,7 @@ fn a_payment_past_the_ttl_frees_its_inputs_when_cancelled_and_the_code_is_forgot
         .read(|repos| repos.transaction(paid.tx_id))
         .unwrap()
         .state;
-    assert_eq!(paid_state, TxState::Cancelled);
+    assert_eq!(paid_state, TxState::Expired);
 
     world
         .block_on(world.issuer.wallet.cancel(code.tx_id))
@@ -721,6 +718,53 @@ fn a_payment_past_the_ttl_frees_its_inputs_when_cancelled_and_the_code_is_forgot
         ),
         InPersonRefusal::NoCode
     );
+}
+
+/// R14b: a pool lookup that fails leaves that payment for the next sweep, and the sweep still
+/// offers the other payments past their TTL.
+#[test]
+fn a_failing_lookup_leaves_its_payment_to_the_next_sweep_and_the_others_are_swept() {
+    let world = World::new();
+    world.payer.fund(9, 2 * FUNDING);
+    let pay = || {
+        let code = world.show(&relays(&world.issuer));
+        let paid = world
+            .block_on(world.payer.wallet.contact_book().in_person_pay(
+                &relays(&world.payer),
+                &code.bytes,
+                pay_request(),
+            ))
+            .unwrap();
+        (code.ttl_cutoff, paid.tx_id)
+    };
+    let (first_cutoff, first) = pay();
+    let (second_cutoff, second) = pay();
+    // The confirmed tip is past both release heights. No refresh runs, so neither payment
+    // has been expired before the sweep looks at it.
+    let offered_at = first_cutoff.max(second_cutoff) + INVOICE_TTL_MARGIN_BLOCKS;
+    world
+        .payer
+        .write(|repos| repos.put_setting("refresh.last_confirmed_height", &offered_at.to_string()));
+    let sweep = || {
+        world
+            .block_on(world.payer.wallet.sweep_invoices(InvoiceExpiry::default()))
+            .unwrap()
+    };
+
+    world
+        .node
+        .fail_next("get_unconfirmed_transactions", MockFailure::Unreachable);
+    assert_eq!(sweep().cancellable, vec![second]);
+
+    assert_eq!(sweep().cancellable, vec![first, second]);
+    for tx_id in [first, second] {
+        let state = world
+            .payer
+            .read(|repos| repos.transaction(tx_id))
+            .unwrap()
+            .state;
+        assert_eq!(state, TxState::Sent);
+    }
 }
 
 #[test]
@@ -1112,7 +1156,7 @@ fn a_ttl_at_or_under_the_margin_is_refused_and_the_default_is_thirty_blocks() {
 }
 
 #[test]
-fn an_answer_to_a_cancelled_payment_is_not_posted() {
+fn an_answer_to_a_payment_that_ended_is_not_posted() {
     let world = World::new();
     let code = world.show(&relays(&world.issuer));
     let paid = world
@@ -1122,9 +1166,21 @@ fn an_answer_to_a_cancelled_payment_is_not_posted() {
             pay_request(),
         ))
         .unwrap();
-    world
-        .block_on(world.payer.wallet.cancel(paid.tx_id))
-        .unwrap();
+    // A signed payment is not cancelled; here it ends by its expiry.
+    assert!(matches!(
+        world.block_on(world.payer.wallet.cancel(paid.tx_id)),
+        Err(WalletError::NeedsSpendBack(id)) if id == paid.tx_id
+    ));
+    world.node.update_chain(|chain| {
+        chain.tip.height = Height::new(code.ttl_cutoff + INVOICE_TTL_MARGIN_BLOCKS);
+    });
+    world.block_on(world.payer.wallet.refresh()).unwrap();
+    let state = world
+        .payer
+        .read(|repos| repos.transaction(paid.tx_id))
+        .unwrap()
+        .state;
+    assert_eq!(state, TxState::Expired);
 
     assert_eq!(
         refusal(
@@ -1139,6 +1195,51 @@ fn an_answer_to_a_cancelled_payment_is_not_posted() {
         InPersonRefusal::Ended
     );
     assert_eq!(world.collect_with(&world.issuer, &relays(&world.issuer)), 0);
+}
+
+/// A paid code the payer spends back is not answered again, even when the node refused the
+/// spend back: the payment stays open with its coins held until it expires or a new recovery
+/// ends it.
+#[test]
+fn an_answer_to_a_payment_spent_back_is_not_posted() {
+    let world = World::new();
+    let code = world.show(&relays(&world.issuer));
+    let paid = world
+        .block_on(world.payer.wallet.contact_book().in_person_pay(
+            &relays(&world.payer),
+            &code.bytes,
+            pay_request(),
+        ))
+        .unwrap();
+    world.node.fail_every(
+        "push_transaction",
+        MockFailure::Internal("Failed to update pool: InvalidTx(kernel sum mismatch)"),
+    );
+
+    let recovery = world
+        .block_on(world.payer.wallet.recover(paid.tx_id))
+        .unwrap();
+
+    let recovery = crate::recover::recovering(recovery);
+    assert_eq!(recovery.state, lepic_store::RecoveryState::Failed);
+    let state = world
+        .payer
+        .read(|repos| repos.transaction(paid.tx_id))
+        .unwrap()
+        .state;
+    assert_eq!(state, TxState::Sent);
+    assert_eq!(
+        refusal(
+            world.block_on(
+                world
+                    .payer
+                    .wallet
+                    .contact_book()
+                    .in_person_post(&relays(&world.payer), paid.slate_id)
+            )
+        ),
+        InPersonRefusal::Ended
+    );
 }
 
 #[test]

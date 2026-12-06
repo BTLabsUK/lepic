@@ -75,6 +75,12 @@ pub trait NodeApi: Send + Sync {
     fn get_unconfirmed_transactions(
         &self,
     ) -> impl Future<Output = Result<Vec<PoolTransaction>, NodeError>> + Send;
+
+    /// Whether the node is synced and takes transactions. `Ok(None)` when the node does not
+    /// say, as a node before epic-server 4.1.0 does not; a port that cannot ask answers so.
+    fn ready_for_txs(&self) -> impl Future<Output = Result<Option<bool>, NodeError>> + Send {
+        std::future::ready(Ok(None))
+    }
 }
 
 /// The most kernels a pool listing may carry: one per transaction in a node pool of the

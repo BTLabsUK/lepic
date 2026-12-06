@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use jiff::Timestamp;
 use lepic_crypto::Commitment;
 use lepic_legacy_slate::v3_json::LEGACY_V3_JSON;
-use lepic_node::NodeApi;
+use lepic_node::{NodeApi, NodeError};
 use lepic_primitives::amount::{Amount, Fee, Height};
 use lepic_primitives::output::OutputFeatures;
 use lepic_slate::model::{Slate, SlateId};
@@ -17,7 +17,7 @@ use lepic_store::{
     SlateStage, StoreError, StoredTransaction, TxDirection, TxId, TxState, WalletStore,
 };
 use lepic_transport::transport::Destination;
-use tracing::instrument;
+use tracing::{instrument, warn};
 use uuid::Uuid;
 
 use crate::account::AccountError;
@@ -161,7 +161,7 @@ pub struct TransactionDetails {
     pub expired_reason: Option<ExpiredReason>,
     /// Why the wallet ended the transaction `cancelled`, where it can say
     /// ([`cancelled_reason`]). `None` for a transaction in any other state, and for one the
-    /// user or its counterparty cancelled.
+    /// user or its counterparty cancelled, even when its freed inputs were spent later.
     pub cancelled_reason: Option<CancelledReason>,
     /// The latest recovery of this payment ([`Wallet::recover`]), in any state. `None` for a
     /// transaction never recovered.
@@ -171,10 +171,20 @@ pub struct TransactionDetails {
     /// other transaction.
     pub recovery_of: Option<TxId>,
     /// Whether [`Wallet::recover`] takes the transaction by what the store holds: an outgoing
-    /// payment that is finalized, posted, cancelled or expired, with no open recovery, whose
+    /// payment that is finalized, posted, cancelled or expired, or an invoice payment this
+    /// wallet signed, with no open recovery, whose
     /// final kernel and inputs are stored, each input held for it, and whose inputs pay the
-    /// recovery's fee. The node may still refuse it.
+    /// recovery's fee. The incoming entry of a send to the wallet itself reads as its outgoing
+    /// entry does, since a recovery of either spends the outgoing one back. The node may still
+    /// refuse it.
     pub recoverable: bool,
+    /// Whether a cancel refuses the transaction because it, or the other entry of its send to
+    /// the wallet itself, left the wallet (pushed to the node, or a paid invoice) and may still
+    /// be mined
+    /// ([`crate::cancel::left_the_wallet`]). The cancel fails with
+    /// [`WalletError::NeedsSpendBack`]; only a recovery of the send ([`Wallet::recover`]) spends
+    /// its inputs again, at the cost of a fee.
+    pub needs_spend_back: bool,
     /// Whether a reorganisation replaced a block this open transaction depends on
     /// ([`ChainReplaced`]). `None` for an ended transaction, and for an open one the wallet saw
     /// no replaced block for.
@@ -226,10 +236,22 @@ pub enum CancelledReason {
     /// A send whose inputs a recovery spent back to this wallet: the recovery reached the
     /// account's spend confirmations, so the send can never be mined.
     Recovered,
+    /// A send the wallet ended because another wallet on the same phrase spent its inputs
+    /// while it was still open (sent, finalized or posted): the send can never be mined. For
+    /// a send to the wallet itself, both entries.
+    SpentElsewhere,
 }
 
 /// Why `transaction` ended `cancelled`: [`CancelledReason::Recovered`] when a recovery of it
-/// reached its confirmations. A recovery that ended any other way leaves no reason.
+/// reached its confirmations, else [`CancelledReason::SpentElsewhere`] when the wallet ended
+/// it, or the outgoing entry of its send to the wallet itself, for inputs another wallet
+/// spent. A recovery that ended any other way, and a cancel by the user or the counterparty,
+/// leave no reason.
+///
+/// The second reads the send's `inputs_spent_elsewhere` mark, which only the end of a pending
+/// post for its spent inputs sets ([`crate::other_wallet::mark_inputs_lost`]), and only while
+/// the send is still open: a user's cancel never sets it, nor does a later spend of the inputs
+/// that cancel freed.
 pub fn cancelled_reason(
     repos: &dyn Repositories,
     transaction: &StoredTransaction,
@@ -237,10 +259,19 @@ pub fn cancelled_reason(
     if transaction.entry.state != TxState::Cancelled {
         return Ok(None);
     }
-    Ok(repos
+    if repos
         .recovery(transaction.id)?
-        .filter(|recovery| recovery.state == RecoveryState::Done)
-        .map(|_| CancelledReason::Recovered))
+        .is_some_and(|recovery| recovery.state == RecoveryState::Done)
+    {
+        return Ok(Some(CancelledReason::Recovered));
+    }
+    let mut spent_elsewhere = repos.tx_marks(transaction.id)?.inputs_spent_elsewhere;
+    if !spent_elsewhere
+        && let Some(partner) = crate::cancel::self_send_partner(repos, &transaction.entry)?
+    {
+        spent_elsewhere = repos.tx_marks(partner.id)?.inputs_spent_elsewhere;
+    }
+    Ok(spent_elsewhere.then_some(CancelledReason::SpentElsewhere))
 }
 
 /// Why the wallet ended a transaction `expired`, from its stored records only.
@@ -361,10 +392,11 @@ fn post_cutoff(
             let legacy_issued = repos
                 .slate(slate_id, SlateStage::Invoice1)?
                 .is_some_and(|stored| stored.codec == LEGACY_V3_JSON.as_str());
-            Ok(earliest_cutoff(
+            let slates = earliest_cutoff(
                 ttl(SlateStage::Invoice3),
                 legacy_issued.then(|| ttl(SlateStage::Invoice1)).flatten(),
-            ))
+            );
+            effective_cutoff(repos, transaction.id, slates)
         }
     }
 }
@@ -526,6 +558,30 @@ where
             })
         })
         .await
+    }
+
+    /// [`TransactionDetails::needs_spend_back`] of `tx_id` once a push of it failed with
+    /// `source`, for the error that says how to end it. When the store cannot be read, whether
+    /// the node may hold that push.
+    pub(crate) async fn needs_spend_back_after(&self, tx_id: TxId, source: &NodeError) -> bool {
+        let read = match self.session() {
+            Ok(session) => {
+                self.blocking(move |_, _| {
+                    session.store.read(|repos| {
+                        let entry = repos
+                            .transaction(tx_id)?
+                            .ok_or(WalletError::UnknownTransaction(tx_id))?;
+                        needs_spend_back(repos, &StoredTransaction { id: tx_id, entry })
+                    })
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        read.unwrap_or_else(|error| {
+            warn!(tx_id = %tx_id, error = %lepic_primitives::error_chain::ErrorChain(&error), "spend back need not read");
+            !crate::finalize::push_refused(source)
+        })
     }
 
     /// The details of the transactions `tx_ids` that exist, in the order given, in one read of
@@ -890,7 +946,8 @@ fn details(
         chain_replaced: chain_replaced(repos, &transaction.entry, replaced_recently)?,
         recovery: recoveries.of(repos, tx_id)?,
         recovery_of: recoveries.pair_of(tx_id),
-        recoverable: recoveries.recoverable(repos, &transaction, stages)?,
+        recoverable: recoverable(repos, codecs, slates, recoveries, &transaction, stages)?,
+        needs_spend_back: needs_spend_back(repos, &transaction)?,
         expired_reason: expiry(repos, &transaction, stages, excess, coinbase)?,
         cancelled_reason: cancelled_reason(repos, &transaction)?,
         post_cutoff_height: post_cutoff(repos, stages, &transaction)?,
@@ -930,6 +987,41 @@ fn details(
         flow,
         transaction,
     })
+}
+
+/// Whether a cancel of `transaction` fails because it or its self-send partner left the wallet,
+/// by the same checks [`crate::cancel::cancel_transaction`] runs first.
+fn needs_spend_back(
+    repos: &dyn Repositories,
+    transaction: &StoredTransaction,
+) -> Result<bool, WalletError> {
+    Ok(crate::cancel::spend_back_target(repos, transaction)?.is_some())
+}
+
+/// Whether [`Wallet::recover`] takes `transaction`; for the incoming entry of a send to the
+/// wallet itself, whether it takes the outgoing entry it spends back instead
+/// ([`crate::recover::recovery_target`]).
+fn recoverable(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    slates: &SlateCache,
+    recoveries: &Recoveries,
+    transaction: &StoredTransaction,
+    stages: Option<&Stages>,
+) -> Result<bool, WalletError> {
+    let target = crate::recover::recovery_target(repos, transaction.id)?;
+    if target == transaction.id {
+        return recoveries.recoverable(repos, transaction, stages);
+    }
+    let Some(entry) = repos.transaction(target)? else {
+        return Ok(false);
+    };
+    let send = StoredTransaction { id: target, entry };
+    let stages = match send.entry.slate_id {
+        Some(slate_id) => Some(slates.stages(repos, codecs, target, slate_id)?),
+        None => None,
+    };
+    recoveries.recoverable(repos, &send, stages.as_deref())
 }
 
 /// How a reorganisation touched the open transaction `entry`, by the marks of

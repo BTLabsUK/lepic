@@ -377,6 +377,18 @@ impl EpicWallet {
             .guard_or("epicbox_over_tor", true, || self.session.epicbox_over_tor())
     }
 
+    /// Whether the connections to the Epicbox relays go through the wallet's tor now: Epicbox
+    /// over Tor is on and tor runs or is expected (see [`EpicWallet::expect_tor`]). An app
+    /// reads it to pick the group of [`EpicWallet::start_listener_via`]: its own group while
+    /// the relays are reached through tor, the shared one otherwise, as the wallet picks the
+    /// group of the contacts' connections. Always `false` on iOS and in a build without tor.
+    #[frb(sync)]
+    pub fn epicbox_through_tor(&self) -> bool {
+        self.boundary().guard_or("epicbox_through_tor", false, || {
+            self.session.relay_through_tor()
+        })
+    }
+
     #[frb(sync)]
     pub fn tor_status(&self) -> TorStatus {
         self.boundary().guard_or(

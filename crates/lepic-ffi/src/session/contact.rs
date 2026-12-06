@@ -929,7 +929,7 @@ impl Session {
         let finalized = self
             .engine
             .contact_book()
-            .sealed_finalize(text, lepic_node::Propagation::Fluff)
+            .sealed_finalize(text, self.engine.push_propagation())
             .await?;
         Ok(FinalizedTx {
             tx_id: finalized.tx_id.0,

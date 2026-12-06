@@ -22,6 +22,32 @@ impl Chain {
     }
 }
 
+/// How the wallet pushes its transactions to the node: through the stem phase first, or to
+/// all peers at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Propagation {
+    /// Through a few peers before it spreads, which hides where the transaction came from.
+    Stem,
+    /// To all peers at once.
+    Fluff,
+}
+
+impl Propagation {
+    pub(crate) const fn engine(self) -> lepic_node::Propagation {
+        match self {
+            Self::Stem => lepic_node::Propagation::Stem,
+            Self::Fluff => lepic_node::Propagation::Fluff,
+        }
+    }
+
+    pub(crate) const fn from_engine(propagation: lepic_node::Propagation) -> Self {
+        match propagation {
+            lepic_node::Propagation::Stem => Self::Stem,
+            lepic_node::Propagation::Fluff => Self::Fluff,
+        }
+    }
+}
+
 /// A loop of the app's that [`crate::api::wallet::EpicWallet::boost`] speeds up (ADR 0058).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Poller {
@@ -238,6 +264,10 @@ pub struct WalletSummary {
     pub locked: u64,
     /// False when the numbers come from an earlier refresh instead of one that just ended.
     pub validated_with_node: bool,
+    /// Payments the refresh that just ended left as they were, because a node lookup for them
+    /// failed or gave an implausible answer; a later refresh decides them. Above zero, the
+    /// refresh was partial. Zero when the numbers do not come from a refresh that just ended.
+    pub skipped_payments: u64,
 }
 
 /// A slate as the text exchanged with the other wallet, and the local transaction it belongs to.
@@ -546,7 +576,8 @@ pub struct TransactionDetails {
     /// expiry with no recorded reason.
     pub expired_reason: Option<ExpiredReason>,
     /// For status `Cancelled`: why the wallet ended it. `None` for any other status, and for a
-    /// send the user or its counterparty cancelled.
+    /// send the user or its counterparty cancelled, even when its freed inputs were spent
+    /// later.
     pub cancelled_reason: Option<CancelledReason>,
     /// The latest recovery of this send (`EpicWallet::recover_transaction`), in any state.
     /// `None` for a transaction never recovered.
@@ -556,10 +587,17 @@ pub struct TransactionDetails {
     /// `None` for any other transaction.
     pub recovery_of: Option<u32>,
     /// Whether `EpicWallet::recover_transaction` takes the transaction by what the wallet
-    /// stores: a send that is finalized, posted, cancelled or expired, with no open recovery,
+    /// stores: a send that is finalized, posted, cancelled or expired, or a signed invoice
+    /// payment, with no open recovery,
     /// whose inputs are all held for it and pay the recovery's fee. The node may still refuse
-    /// it: the call then fails with `InPool` or `OnChain`.
+    /// it: the call then fails with `InPool` or `OnChain`. A send pushed to the node, which
+    /// `EpicWallet::cancel_transaction` refuses with `NeedsSpendBack`, ends only this way.
     pub recoverable: bool,
+    /// Whether `EpicWallet::cancel_transaction` refuses the transaction with `NeedsSpendBack`: it,
+    /// or the other entry of its send to the wallet itself, was pushed to the node or is a signed
+    /// invoice payment, and may still be mined. Only `EpicWallet::recover_transaction` then spends
+    /// its inputs again, at the cost of a fee: say so before the user taps Cancel.
+    pub needs_spend_back: bool,
     /// Where the post of the payment's slate stands, when the wallet posted it to a route of
     /// an epic1 link or a contact's mailbox. `None` before the first post and for any other
     /// transaction.
@@ -626,12 +664,36 @@ pub enum NodePostOutcome {
     Unreachable,
 }
 
+/// What the node's latest answer to a push says, by class. A pool that already held the
+/// transaction counts as `Accepted`. Values are only added, at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePostAnswer {
+    /// The node took the transaction, or its pool held it already.
+    Accepted,
+    /// The node refused it and the transaction is `Confirmed`: the chain holds its kernel.
+    AlreadyOnChain,
+    /// The node refused it and the transaction is `Cancelled`: inputs of it were spent
+    /// elsewhere.
+    SpentInputs,
+    /// The pool is full; a refresh pushes the transaction again.
+    OverCapacity,
+    /// The node could not read its own chain; a refresh pushes the transaction again.
+    ChainUnread,
+    /// The pool refused the transaction.
+    Refused,
+    /// No answer from the node itself: a connection, a timeout, a proxy, a Dandelion refusal
+    /// or a text the wallet does not know. A refresh pushes the transaction again.
+    Unreachable,
+}
+
 /// The pushes of a finalized transaction to the node, from `TransactionDetails.post`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePostView {
     pub attempts: u32,
     /// What the node did with the latest push.
     pub last_outcome: NodePostOutcome,
+    /// What the node's latest answer says, by class.
+    pub answer: NodePostAnswer,
     /// The node's text for the latest push, when it refused it or could not be reached.
     pub last_error: Option<String>,
     pub last_attempt_at_ms: i64,
@@ -670,6 +732,10 @@ pub enum CancelledReason {
     /// A recovery spent the send's inputs back to this wallet and reached its confirmations,
     /// so the send can never be mined.
     Recovered,
+    /// Another wallet on the same phrase spent the send's inputs while it was still open
+    /// (`Sent`, `Finalized` or `Posted`), so the send can never be mined. For a send to the wallet itself, both entries.
+    /// A send the user cancelled keeps no reason, even when its freed inputs were spent later.
+    SpentElsewhere,
 }
 
 /// Where a recovery stands. Values are only added, at the end.
@@ -724,6 +790,36 @@ pub enum RelayCancelOutcome {
     /// The transaction was never filed on the relay under an id, so there is nothing to cancel
     /// there: it was sent another way, by an older version, or restored from a backup.
     NoRelayId,
+}
+
+/// How `EpicWallet::cancel_transaction` ended. Values are only added, at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// Cancelled now: its inputs are spendable again.
+    Cancelled,
+    /// It was cancelled already; nothing changed.
+    AlreadyCancelled,
+    /// Another wallet on the recovery phrase spent an input of it, so it can never be mined:
+    /// it was closed as `Cancelled`, and that input stays spent.
+    SpentElsewhere,
+}
+
+/// How `EpicWallet::recover_transaction` ended. Values are only added, at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverOutcome {
+    /// The recovery was built and pushed; `TransactionDetails.recovery` is as the push left it.
+    Recovering,
+    /// Another wallet on the recovery phrase spent an input of the send, so it can never be
+    /// mined and nothing is left to recover: it was closed as `Cancelled`.
+    SpentElsewhere,
+}
+
+/// The answer of `EpicWallet::recover_transaction`: how it ended, and the send's details after
+/// it.
+#[derive(Debug, Clone)]
+pub struct RecoverResult {
+    pub outcome: RecoverOutcome,
+    pub transaction: TransactionDetails,
 }
 
 /// Which scan stored an entry for an output it found with no record.
@@ -1086,14 +1182,89 @@ pub struct ScanResult {
     pub found: u64,
     /// Found on chain but not stored, now stored with a received transaction each.
     pub restored: u64,
-    /// Stored as spent but found unspent; their transactions were cancelled.
+    /// Stored as spent but found unspent. Those still locked by an open payment stay locked;
+    /// `report` lists the payment.
     pub revived: u64,
     /// Locked outputs made spendable again: found on chain by a scan with
-    /// `delete_unconfirmed`, or inputs of a transaction the scan cancelled.
+    /// `delete_unconfirmed`, or inputs of a payment the scan cancelled.
     pub unlocked: u64,
     /// Outputs not on chain that were deleted: not found by a scan with
-    /// `delete_unconfirmed`, or the change of a transaction the scan cancelled.
+    /// `delete_unconfirmed`, or the change of a payment the scan cancelled.
     pub deleted: u64,
+    /// What a scan from the start of the chain decided about the payments still open; `None`
+    /// for a scan from any other height.
+    pub report: Option<ScanReport>,
+}
+
+/// What a scan from the start of the chain found: after it ended what the chain decides, as
+/// a refresh does, the outputs on chain and the payments still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReport {
+    /// The refresh the scan ran read every payment. False when the node was behind or a
+    /// payment's lookup failed: `conflicts` may then hold payments a later refresh confirms or
+    /// closes.
+    pub decided: bool,
+    /// The value of the default account's unspent and locked outputs: what a fresh restore of
+    /// the phrase would find, without the change of open payments.
+    pub on_chain: u64,
+    /// The payments still open after the chain's decision, in id order, and what the scan did
+    /// to each.
+    pub conflicts: Vec<ScanConflict>,
+}
+
+/// A payment a scan from the start of the chain found open, and what the scan did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanConflict {
+    pub tx_id: u32,
+    /// Its status after the chain's decision, before any cancel.
+    pub status: TxStatus,
+    /// The value of its unconfirmed outputs the balance counts.
+    pub change: u64,
+    /// The value of the inputs it locks.
+    pub locked: u64,
+    pub action: ConflictAction,
+    /// How the cancel ended, when `action` is `Cancelled`.
+    pub cancelled: Option<CancelOutcome>,
+    /// Where its spend back stands, when `action` is `SpendingBack`: `Posted` or `Uncertain`.
+    pub recovery: Option<RecoveryState>,
+    /// Why it stays open, when `action` is `Kept`.
+    pub kept: Option<ScanKeptReason>,
+}
+
+/// What a scan from the start of the chain did to an open payment. Values are only added, at
+/// the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    /// Nothing: the scan ran without `delete_unconfirmed`.
+    Listed,
+    /// The scan cancelled it; `cancelled` says how.
+    Cancelled,
+    /// The chain holds its kernel: it is `Confirmed`.
+    Confirmed,
+    /// It was posted, so the scan pushed its spend back, as `recover_transaction` does;
+    /// `recovery` says where it stands.
+    SpendingBack,
+    /// It stays open; `kept` says why.
+    Kept,
+}
+
+/// Why a scan with `delete_unconfirmed` left a payment open. Values are only added, at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanKeptReason {
+    /// The node's pool holds its kernel: a block may still mine it.
+    InPool,
+    /// The node did not answer the pool read: a pooled payment is never cancelled on a guess.
+    PoolUnread,
+    /// The node could not be asked about it, or gave an implausible answer.
+    NodeUnread,
+    /// A spend back of it, or of the payment it spends back, is open.
+    RecoveryOpen,
+    /// The node refused its spend back; the error is on the recovery.
+    SpendBackRefused,
+    /// Its spend back could not be built.
+    SpendBackFailed,
+    /// Another operation moved it on during the cancel.
+    Changed,
 }
 
 /// Progress of `EpicWallet::refresh`. Only the last event of a successful refresh has `summary`.
@@ -1747,6 +1918,9 @@ pub enum ListenerEventKind {
     Connected,
     /// The connection dropped or could not be made; the listener retries with backoff.
     Disconnected,
+    /// The app paused the network: the listener closed its connection and stays subscribed.
+    /// `Connected` follows the resume.
+    Paused,
     /// Signed an incoming payment and answered it.
     Received,
     /// A payment signed before arrived again and was answered with the reply stored then.
@@ -1786,6 +1960,8 @@ pub enum TransportState {
     Connecting,
     Connected,
     Disconnected,
+    /// The app paused the network; the transport connects again at the resume.
+    Paused,
     Stopped,
 }
 
@@ -2502,6 +2678,9 @@ pub enum EpicboxSessionState {
     Attached,
     /// The connection dropped; the session retries with backoff.
     Reconnecting,
+    /// The app paused the network; the session keeps its mailboxes and attaches again at the
+    /// resume.
+    Paused,
     /// The relay does not offer push sessions. Nothing was started.
     NotOffered,
     Stopped,

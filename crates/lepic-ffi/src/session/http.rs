@@ -12,7 +12,7 @@ use lepic_methods::http::{
     PlainHttp, ReceiveHandler, Receiver, Refusal, RpcClient, RpcDialFuture, RpcDialer, RpcStream,
     SocketRoute, TRANSPORT_ID, UrlError, listen_with, refuse, webpki_tls_config,
 };
-use lepic_node::{Propagation, is_loopback_host};
+use lepic_node::is_loopback_host;
 use lepic_store::TxId;
 use lepic_transport::method::Method;
 use lepic_transport::transport::{BoxFuture, Destination, TransportId};
@@ -322,7 +322,7 @@ impl Session {
             .ok_or(FinalizeError::UnknownTransport { transport })?;
         match self
             .engine
-            .finalize(method, &reply, Propagation::Fluff)
+            .finalize(method, &reply, self.engine.push_propagation())
             .await
         {
             Ok(_) => Ok(true),

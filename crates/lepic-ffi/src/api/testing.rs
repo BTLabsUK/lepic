@@ -255,6 +255,167 @@ impl MockChain {
             let _ = unreachable;
         });
     }
+
+    /// Mines `count` blocks above the tip. Each takes what the node's pool holds and the chain
+    /// can spend (see [`MockChain::set_node_pools`]); a transaction in the stempool is fluffed
+    /// first.
+    #[frb(sync)]
+    pub fn mine(&self, count: u64) {
+        guard_or("mock_chain_mine", (), || {
+            #[cfg(feature = "mock")]
+            self.backend.mine(count);
+            #[cfg(not(feature = "mock"))]
+            let _ = count;
+        });
+    }
+
+    /// The next transaction a wallet posts gets `refusal` instead of the node's answer.
+    #[frb(sync)]
+    pub fn refuse_next_push(&self, refusal: MockPushRefusal) {
+        guard_or("mock_chain_refuse_next_push", (), || {
+            #[cfg(feature = "mock")]
+            self.backend.fail_next_push(refusal.failure());
+            #[cfg(not(feature = "mock"))]
+            let _ = refusal;
+        });
+    }
+
+    /// Every transaction a wallet posts gets `refusal` instead of the node's answer, after the
+    /// ones [`MockChain::refuse_next_push`] set; `None` ends it.
+    #[frb(sync)]
+    pub fn refuse_pushes(&self, refusal: Option<MockPushRefusal>) {
+        guard_or("mock_chain_refuse_pushes", (), || {
+            #[cfg(feature = "mock")]
+            self.backend
+                .fail_pushes(refusal.map(MockPushRefusal::failure));
+            #[cfg(not(feature = "mock"))]
+            let _ = refusal;
+        });
+    }
+
+    /// Marks the chain's output with this commitment (66 hex characters, as
+    /// `WalletOutput.commitment` gives it) spent, as another wallet on the same phrase does.
+    /// The node then refuses a transaction that spends it.
+    #[frb(sync)]
+    pub fn spend_output(&self, commitment: String) -> Result<(), WalletError> {
+        guard("mock_chain_spend_output", || {
+            #[cfg(feature = "mock")]
+            {
+                let commitment = lepic_wallet::selection::Commitment::from_hex(&commitment)
+                    .map_err(|_| {
+                        WalletError::new(
+                            WalletErrorKind::InvalidArgument,
+                            "commitment is not 66 hex characters",
+                        )
+                    })?;
+                self.backend.spend_output(&commitment)
+            }
+            #[cfg(not(feature = "mock"))]
+            {
+                let _ = commitment;
+                Err(unsupported())
+            }
+        })
+    }
+
+    /// Lowers the tip the node answers by `blocks`, as a node that is behind the chain its
+    /// wallets saw. The outputs and kernels above it stay.
+    #[frb(sync)]
+    pub fn set_node_behind(&self, blocks: u64) {
+        guard_or("mock_chain_set_node_behind", (), || {
+            #[cfg(feature = "mock")]
+            self.backend
+                .set_height(self.backend.height().saturating_sub(blocks));
+            #[cfg(not(feature = "mock"))]
+            let _ = blocks;
+        });
+    }
+
+    /// Lets the node refuse a push it checks as invalid (a spent input, a double spend)
+    /// without failing the test. Without it, dropping the mock after such a refusal panics,
+    /// so a test of how the app handles one aborts. [`MockChain::spend_output`] calls it; a
+    /// refusal [`MockChain::refuse_next_push`] scripts needs no call.
+    #[frb(sync)]
+    pub fn expect_invalid_pushes(&self) {
+        guard_or("mock_chain_expect_invalid_pushes", (), || {
+            #[cfg(feature = "mock")]
+            self.backend.expect_invalid_pushes();
+        });
+    }
+
+    /// While `failing`, every kernel lookup fails with an HTTP 500, as a node that cannot
+    /// answer one: a refresh leaves each payment that needs a lookup for the next refresh
+    /// and counts it in `WalletSummary.skipped_payments`. Off, as until this is called, the
+    /// node answers lookups again.
+    #[frb(sync)]
+    pub fn set_kernel_lookups_failing(&self, failing: bool) {
+        guard_or("mock_chain_set_kernel_lookups_failing", (), || {
+            #[cfg(feature = "mock")]
+            self.backend.set_kernel_lookups_failing(failing);
+            #[cfg(not(feature = "mock"))]
+            let _ = failing;
+        });
+    }
+
+    /// While `on`, a transaction the node takes waits in its pool until [`MockChain::mine`],
+    /// and a stem push waits unlisted in its stempool until then, as Epic node 4.1.2 holds it.
+    /// Off, as until this is called, a push changes nothing until it is mined by hand.
+    #[frb(sync)]
+    pub fn set_node_pools(&self, on: bool) {
+        guard_or("mock_chain_set_node_pools", (), || {
+            #[cfg(feature = "mock")]
+            self.backend.set_node_pools(on);
+            #[cfg(not(feature = "mock"))]
+            let _ = on;
+        });
+    }
+}
+
+/// What the node answers a posted transaction in place of taking it, for
+/// [`MockChain::refuse_next_push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockPushRefusal {
+    /// The connection is refused.
+    Unreachable,
+    /// The node does not answer within the request timeout.
+    Timeout,
+    /// The node takes the transaction, then the connection drops before its answer.
+    LostReply,
+    /// A proxy in front of the node answers 502.
+    BadGateway,
+    /// The pool refuses inputs the chain does not hold unspent.
+    SpentInputs,
+    /// The pool is full.
+    OverCapacity,
+    /// The node cannot read its chain head.
+    ChainUnread,
+    /// The node's Dandelion relay fails.
+    Dandelion,
+    /// The pool holds the transaction already.
+    Duplicate,
+    /// The fee is below the pool's minimum.
+    LowFee,
+}
+
+#[cfg(feature = "mock")]
+impl MockPushRefusal {
+    fn failure(self) -> lepic_node::mock::MockFailure {
+        use lepic_node::mock::MockFailure;
+        match self {
+            Self::Unreachable => MockFailure::Unreachable,
+            Self::Timeout => MockFailure::Timeout,
+            Self::LostReply => MockFailure::TakenThenDropped,
+            Self::BadGateway => MockFailure::HttpStatus(502),
+            Self::SpentInputs => MockFailure::PoolRefused,
+            Self::OverCapacity => MockFailure::OverCapacity,
+            Self::ChainUnread => MockFailure::Internal("Failed to get chain head: store error"),
+            Self::Dandelion => MockFailure::Internal("Failed to update pool: Dandelion error"),
+            Self::Duplicate => MockFailure::Internal("Failed to update pool: Duplicate tx"),
+            Self::LowFee => {
+                MockFailure::Internal("Failed to update pool: Low fee transaction: 7000000")
+            }
+        }
+    }
 }
 
 /// An in-process Epicbox relay with the public relay's semantics, for the wallets of

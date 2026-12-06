@@ -343,9 +343,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    // The pins of ADR 0059 (node v4.1.2, wallet v4.1.0). Changing one is a deliberate pin bump:
-    // update the ADR, the lockfile and the regenerated vectors together.
-    const NODE_COMMIT: &str = "bd3a8c8c5e957e57574364326dfb17051d0096ae";
+    // The pins of ADRs 0059 and 0073 (node v4.1.3, wallet v4.1.0). Changing one is a deliberate
+    // pin bump: update the ADR, the lockfile and the regenerated vectors together.
+    const NODE_COMMIT: &str = "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344";
     const WALLET_COMMIT: &str = "845b3fcf4df12ed0139929c62157015447a9d063";
     const SECP_COMMIT: &str = "1131a20920576413cd949e012a160561080324c1";
     // The LEPIC crates the differential tests link bring the product workspace's vendored
@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn lockfile_resolves_to_adr_0059_commits() -> Result<(), Error> {
+    fn lockfile_resolves_to_adr_0073_commits() -> Result<(), Error> {
         let expected = [
             ("epic_core", "https://github.com/EpicCash/epic", NODE_COMMIT),
             (

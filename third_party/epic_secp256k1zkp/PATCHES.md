@@ -216,6 +216,15 @@ accepts; the golden vectors in `testdata/vectors`, written by the unpatched refe
 7. `src/pedersen.rs`, LEPIC's own: the unused `use std::mem;` and the deprecated `use std::u64;`
    are removed, so the crate builds without those warnings. The three `u64::MAX` then name the
    type's associated constant, the same value.
+8. `Cargo.toml`, `src/lib.rs`, `src/key.rs`, `src/aggsig.rs`, `src/pedersen.rs`, LEPIC's own:
+   `rand` 0.9 becomes 0.10 (and the test-only `rand_core` 0.9 becomes 0.10), the versions the
+   rest of the workspace uses, so one copy of `rand`, `rand_core` and `getrandom` is built.
+   rand 0.10 moved `fill` and `random` to the `RngExt` trait, so the imports name it; `Rng` (the
+   old `RngCore`) stays the bound of `SecretKey::new` and `Secp256k1::randomize`. The test RNGs
+   in `src/key.rs` implement `TryRng` with `Infallible` errors, and `DumbRng` fills through
+   `rand_core::utils::fill_bytes_via_next_word` over `next_u64`, the 8-byte words rand_core 0.9's
+   `fill_bytes_via_next` used, so its expected key and public key bytes are unchanged. `fill`
+   still calls `fill_bytes` once on the whole buffer. Byte-neutral.
 
 Nothing else differs from 42fcb29 and the changes listed here. This file is the only addition.
 

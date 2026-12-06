@@ -20,8 +20,10 @@ The database file and its WAL are encrypted page by page with SQLite3 Multiple C
 
 - **Build.** rusqlite links `third_party/libsqlite3-sys`, libsqlite3-sys 0.38.2 with a rewritten
   build script. The script compiles the SQLite3MC amalgamation from crates.io `sqlite3mc-src`,
-  pinned `=206.1.0`, a byte-for-byte copy of the release amalgamation (checksums in
-  `third_party/libsqlite3-sys/PATCHES.md`). The root `Cargo.toml` and `fuzz/Cargo.toml` patch
+  pinned `=207.1.0` (SQLite3MC 2.7.1, SQLite 3.54.1), a byte-for-byte copy of the release
+  amalgamation (checksums in `third_party/libsqlite3-sys/PATCHES.md`). The script copies it and
+  removes one test before compiling: SQLite3MC takes libsodium's ChaCha20 for every page, as 2.6.1
+  did, also on a block counter that wraps, so pages written by 2.6.1 still read. The root `Cargo.toml` and `fuzz/Cargo.toml` patch
   crates.io's `libsqlite3-sys` with it. Only the ChaCha20-Poly1305 scheme is compiled
   (`CODEC_TYPE_CHACHA20`, every other scheme off), with `SQLITE_TEMP_STORE=3` and
   `SQLITE3MC_SECURE_MEMORY=1`. The build needs only a C compiler: it refuses pkg-config, a system
@@ -36,7 +38,7 @@ The database file and its WAL are encrypted page by page with SQLite3 Multiple C
   reads as "not a database".
 - **Key.** `store_key = BLAKE2b-256(key = seed, "lepic-wallet store key v1")`
   (`lepic-wallet/src/lifecycle.rs`), derived beside the context key. It is given to SQLite3MC as
-  the bytes `raw:` ‖ key through `sqlite3_key_v2` before the first read, never in a SQL text, so
+  the bytes `raw:bin:` ‖ key through `sqlite3_key_v2` before the first read, never in a SQL text, so
   SQLite3MC runs no key stretching. The connection first sets `PRAGMA memory_security = fill`, so
   SQLite wipes freed memory. `StoreKey` zeroizes on drop and has no `Debug`. A password or PIN
   change needs no re-key, and "Recover with phrase" opens the same file.

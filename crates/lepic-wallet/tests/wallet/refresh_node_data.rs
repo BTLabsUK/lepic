@@ -317,6 +317,18 @@ fn refuses_a_tip_beyond_any_plausible_chain_height() {
 
 /// Whichever layer refuses the answer, the node client or the wallet, the refresh fails and
 /// nothing is stored.
+/// Asserts the refresh completed but left one payment for the next refresh, as a per-payment
+/// answer the wallet refuses does.
+fn assert_one_skipped(result: &Result<RefreshOutcome, RefreshError>) {
+    assert!(
+        matches!(
+            result,
+            Ok(RefreshOutcome::Refreshed(summary)) if summary.skipped_payments == 1
+        ),
+        "{result:?}"
+    );
+}
+
 fn assert_refused(result: &Result<RefreshOutcome, RefreshError>) {
     assert!(
         matches!(
@@ -605,10 +617,7 @@ fn refuses_a_kernel_height_above_the_tip() {
 
     let result = sender.harness.block_on(wallet.refresh());
 
-    assert!(
-        matches!(result, Err(RefreshError::Implausible(_))),
-        "{result:?}"
-    );
+    assert_one_skipped(&result);
     assert_eq!(state(&sender, tx_id), TxState::Posted);
 }
 
@@ -664,15 +673,7 @@ fn a_tip_read_again_is_not_read_a_third_time_for_a_kernel_above_it() {
 
     let result = sender.harness.block_on(wallet.refresh());
 
-    assert!(
-        matches!(
-            result,
-            Err(RefreshError::Implausible(
-                ImplausibleNodeData::KernelOutOfRange { tip, .. }
-            )) if tip == Height::new(height + 1)
-        ),
-        "{result:?}"
-    );
+    assert_one_skipped(&result);
     assert_eq!(tip_requests(&sender) - tips_before, 2);
     assert_eq!(state(&sender, tx_id), TxState::Posted);
 }
@@ -774,8 +775,8 @@ impl RpcTransport for RaisedKernels {
         Ok(serde_json::to_vec(&response).unwrap())
     }
 
-    fn node_label(&self) -> &str {
-        "raised kernels"
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
+        "raised kernels".into()
     }
 }
 
@@ -819,12 +820,12 @@ fn a_kernel_height_above_the_tip_changes_nothing_through_the_node_client() {
 
     let result = sender.harness.block_on(wallet.refresh());
 
-    assert_refused(&result);
+    assert_one_skipped(&result);
     assert_eq!(state(&sender, tx_id), TxState::Posted);
 }
 
 #[test]
-fn never_expires_a_finalized_transaction() {
+fn expires_a_finalized_transaction_past_its_ttl() {
     let (sender, funding) = funded();
     let sent = send_with_ttl(&sender);
     sender
@@ -840,11 +841,11 @@ fn never_expires_a_finalized_transaction() {
     let outcome = sender.harness.block_on(sender.wallet.refresh()).unwrap();
 
     assert!(
-        matches!(outcome, RefreshOutcome::Refreshed(summary) if summary.expired_transactions == 0),
+        matches!(outcome, RefreshOutcome::Refreshed(summary) if summary.expired_transactions == 1),
         "{outcome:?}"
     );
-    assert_eq!(state(&sender, sent), TxState::Finalized);
-    assert_eq!(status(&sender, &funding), OutputStatus::Locked);
+    assert_eq!(state(&sender, sent), TxState::Expired);
+    assert_eq!(status(&sender, &funding), OutputStatus::Unspent);
 }
 
 #[test]

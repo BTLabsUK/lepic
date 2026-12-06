@@ -502,8 +502,8 @@ fn start_above_the_tip_changes_nothing() {
     assert!(snapshot(&harness).last_scanned.is_none());
 }
 
-both_stores!(spent_output_found_unspent_is_revived_and_its_transaction_cancelled);
-fn spent_output_found_unspent_is_revived_and_its_transaction_cancelled() {
+both_stores!(spent_output_found_unspent_is_revived_and_locked_while_its_payment_is_open);
+fn spent_output_found_unspent_is_revived_and_locked_while_its_payment_is_open() {
     let (harness, wallet, _) = scanned();
     let spending = open_transaction(&harness, TxDirection::Outgoing, TxState::Posted);
     let mut output = output_by_child(&harness, 3);
@@ -521,14 +521,16 @@ fn spent_output_found_unspent_is_revived_and_its_transaction_cancelled() {
         .block_on(wallet.scan(ScanOptions::update(Network::Mainnet), &ScanCancel::new()))
         .unwrap();
 
+    // The scan cancels nothing: the posted payment may still be mined, so its input stays
+    // locked to it until a refresh, a cancel or its spend back ends it.
     assert_eq!(summary.revived, 1);
     let revived = output_by_child(&harness, 3);
-    assert_eq!(revived.status, OutputStatus::Unspent);
+    assert_eq!(revived.status, OutputStatus::Locked);
     assert_eq!(revived.mmr_index, original.mmr_index);
-    assert_eq!(transaction_state(&harness, spending), TxState::Cancelled);
-    assert!(drain(&mut events).iter().any(|event| matches!(
+    assert_eq!(transaction_state(&harness, spending), TxState::Posted);
+    assert!(!drain(&mut events).iter().any(|event| matches!(
         event,
-        Event::Transaction(change) if change.tx_id == spending && change.to == TxState::Cancelled
+        Event::Transaction(change) if change.tx_id == spending
     )));
 }
 

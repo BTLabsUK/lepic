@@ -47,7 +47,7 @@ impl RpcTransport for Recorder {
         Ok(response)
     }
 
-    fn node_label(&self) -> &str {
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
         self.inner.node_label()
     }
 }

@@ -24,6 +24,7 @@ lepic-transport.workspace = true
 rustls = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
+socket2 = { workspace = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tower-service.workspace = true

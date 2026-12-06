@@ -89,7 +89,7 @@ listener only a local tor reaches. A port another program holds fails with
 
 | Setting | Values |
 |---|---|
-| `exposure` | `Exposure::LocalOnly` (`127.0.0.1`) or `Exposure::Internet` (`0.0.0.0`, for a forwarded port) |
+| `exposure` | `Exposure::LocalOnly` (`127.0.0.1`) or `Exposure::Internet` (`[::]`, IPv6 and IPv4, for a forwarded port) |
 | `port` | 0 picks a free port |
 | `coinbase` | `CoinbaseAccess::Off` (the default), `LocalOnly` or `Remote` |
 | The `ListenLimits` fields | Connections, timeouts and per-minute budgets, below |

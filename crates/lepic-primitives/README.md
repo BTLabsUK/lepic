@@ -64,5 +64,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [Architecture](../../docs/architecture.md)
 - [ADR 0011: no process-global state](../../docs/adr/0011-no-global-state.md),
   [ADR 0013: network parameters](../../docs/adr/0013-network-parameters.md),
-  [ADR 0038: reference node 4.1.2](../../docs/adr/0038-reference-node-4-1-2.md)
+  [ADR 0073: reference node 4.1.3](../../docs/adr/0073-interop-and-conformance-node-4-1-3.md)
 - `upstream.toml` at the repository root lists the node files each module follows.

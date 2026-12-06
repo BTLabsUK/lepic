@@ -372,7 +372,7 @@ async fn a_rate_limited_waiting_pauses_the_session_until_its_retry_after() {
 }
 
 #[tokio::test]
-async fn retry_now_ends_the_wait_before_the_next_attempt() {
+async fn after_a_refused_connect_a_read_waits_and_a_wake_tries_at_once() {
     let relay = mux_relay();
     relay.set_refusing(true);
     let mut settings = settings();
@@ -396,7 +396,16 @@ async fn retry_now_ends_the_wait_before_the_next_attempt() {
     .unwrap();
     relay.set_refusing(false);
     store(&relay, ALICE, "while away");
-    assert_eq!(within(LONG, session.retry_now()).await, MuxState::Attached);
+    // A read does not undo the backoff of a relay that refused the connect; a wake does.
+    assert!(matches!(
+        within(LONG, session.retry_now()).await,
+        MuxState::Waiting { .. }
+    ));
+    assert_eq!(relay.connections_made(), 0);
+    session.wake();
+    within(LONG, state.wait_for(|state| *state == MuxState::Attached))
+        .await
+        .unwrap();
     // Mail pushed before the answer is queued when it comes.
     let answer = within(LONG, session.waiting()).await.unwrap();
     assert_eq!(answer.inflight, 1);

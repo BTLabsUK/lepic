@@ -270,6 +270,15 @@ pub fn recovery(error: &CliError) -> Vec<String> {
     let resend = |tx_id: &TxId| format!("lepic tx resend {tx_id} --to <ADDRESS>");
     let cancel = |tx_id: &TxId| format!("lepic tx cancel {tx_id}");
     let post = |tx_id: &TxId| format!("lepic tx post {tx_id}");
+    // A send no push of which the node may hold is ended by a cancel; otherwise, as the
+    // wallet's `needs_spend_back` says, only a recovery spends its inputs again.
+    let give_up = |tx_id: &TxId, needs_spend_back: bool| {
+        if needs_spend_back {
+            format!("lepic tx recover {tx_id}")
+        } else {
+            cancel(tx_id)
+        }
+    };
     match error {
         CliError::Send(SendError::Undelivered { tx_id, .. })
         | CliError::Invoice(InvoiceError::PaymentUndelivered { tx_id, .. })
@@ -283,23 +292,40 @@ pub fn recovery(error: &CliError) -> Vec<String> {
         | CliError::Contact(ContactError::Invoice(InvoiceError::Undelivered { tx_id, .. })) => {
             vec![cancel(tx_id)]
         }
-        CliError::Finalize(
-            FinalizeError::NotPosted { tx_id, .. } | FinalizeError::InputsReorged { tx_id, .. },
-        )
-        | CliError::Invoice(
-            InvoiceError::NotPosted { tx_id, .. } | InvoiceError::InputsReorged { tx_id, .. },
-        )
+        CliError::Finalize(FinalizeError::NotPosted {
+            tx_id,
+            needs_spend_back,
+            ..
+        })
+        | CliError::Invoice(InvoiceError::NotPosted {
+            tx_id,
+            needs_spend_back,
+            ..
+        })
         | CliError::Contact(
-            ContactError::Finalize(
-                FinalizeError::NotPosted { tx_id, .. } | FinalizeError::InputsReorged { tx_id, .. },
-            )
-            | ContactError::Invoice(
-                InvoiceError::NotPosted { tx_id, .. } | InvoiceError::InputsReorged { tx_id, .. },
-            ),
+            ContactError::Finalize(FinalizeError::NotPosted {
+                tx_id,
+                needs_spend_back,
+                ..
+            })
+            | ContactError::Invoice(InvoiceError::NotPosted {
+                tx_id,
+                needs_spend_back,
+                ..
+            }),
+        ) => {
+            vec![post(tx_id), give_up(tx_id, *needs_spend_back)]
+        }
+        CliError::Finalize(FinalizeError::InputsReorged { tx_id, .. })
+        | CliError::Invoice(InvoiceError::InputsReorged { tx_id, .. })
+        | CliError::Contact(
+            ContactError::Finalize(FinalizeError::InputsReorged { tx_id, .. })
+            | ContactError::Invoice(InvoiceError::InputsReorged { tx_id, .. }),
         ) => {
             vec![post(tx_id), cancel(tx_id)]
         }
         CliError::HttpReplyLost { tx_id } => vec![resend(&TxId(*tx_id)), cancel(&TxId(*tx_id))],
+        CliError::PostedSend { tx_id } => vec![format!("lepic tx recover {tx_id}")],
         CliError::PaymentUnanswered { slate_id, .. } => {
             vec![format!("lepic tx show --slate-id {slate_id}")]
         }
@@ -321,11 +347,11 @@ fn finalize_hint(error: &FinalizeError) -> Option<String> {
     }
 }
 
-/// What to do with a send the node took: a cancel cannot end it, a recovery can.
+/// What to do with a send that left the wallet: a cancel cannot end it, a recovery can.
 fn posted_send_hint(tx_id: u32) -> String {
     format!(
-        "the node took it; only a recovery spends its inputs again: `lepic tx recover {tx_id}`, \
-         once the node no longer holds it"
+        "the node or the other party may still complete it; only a recovery spends its inputs \
+         again: `lepic tx recover {tx_id}`, once the node no longer holds it"
     )
 }
 
@@ -607,8 +633,10 @@ mod tests {
 
     #[test]
     fn a_posted_send_points_to_its_recovery() {
-        let text = hint_for(&CliError::PostedSend { tx_id: 7 });
+        let error = CliError::PostedSend { tx_id: 7 };
+        let text = hint_for(&error);
         assert!(text.contains("`lepic tx recover 7`"), "{text}");
+        assert_eq!(recovery(&error), ["lepic tx recover 7"]);
     }
 
     #[test]
@@ -680,10 +708,31 @@ mod tests {
     fn a_finalized_transaction_the_node_refused_names_tx_post() {
         let text = hint_for(&CliError::Finalize(FinalizeError::NotPosted {
             tx_id: TxId(7),
+            needs_spend_back: true,
             source: NodeError::Timeout,
         }));
         assert!(text.contains("lepic tx post 7"), "{text}");
         assert!(text.contains("nor holds its kernel"), "{text}");
+    }
+
+    #[test]
+    fn a_send_not_posted_is_given_up_as_the_wallet_says_a_cancel_takes_it() {
+        let not_posted = |needs_spend_back| {
+            CliError::Finalize(FinalizeError::NotPosted {
+                tx_id: TxId(7),
+                needs_spend_back,
+                // The last push's answer does not decide it: the wallet's records do.
+                source: NodeError::Timeout,
+            })
+        };
+        assert_eq!(
+            recovery(&not_posted(true)),
+            ["lepic tx post 7", "lepic tx recover 7"]
+        );
+        assert_eq!(
+            recovery(&not_posted(false)),
+            ["lepic tx post 7", "lepic tx cancel 7"]
+        );
     }
 
     fn undelivered() -> TransportError {

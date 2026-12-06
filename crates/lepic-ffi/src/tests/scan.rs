@@ -13,7 +13,7 @@ use super::eventually;
 use super::http::{EPIC, funded_pair, password};
 use crate::api::error::WalletErrorKind;
 use crate::api::secret_store::AppSecretStore;
-use crate::api::types::{Chain, ScanProgress, ScanResult, TxStatus, WalletConfig};
+use crate::api::types::{Chain, ScanProgress, ScanReport, ScanResult, TxStatus, WalletConfig};
 use crate::session::{SeedOrigin, Session};
 
 #[derive(Clone, Default)]
@@ -298,6 +298,11 @@ async fn a_restore_scan_reports_the_outputs_it_restored() {
             revived: 0,
             unlocked: 0,
             deleted: 0,
+            report: Some(ScanReport {
+                decided: true,
+                on_chain: 10 * EPIC,
+                conflicts: Vec::new(),
+            }),
         }
     );
     let again = scan(&restored, false).await;

@@ -1081,6 +1081,9 @@ fn state(details: &TransactionDetails) -> (&'static str, Option<&'static str>) {
         TxState::Cancelled if details.cancelled_reason == Some(CancelledReason::Recovered) => {
             ("cancelled", Some("recovered"))
         }
+        TxState::Cancelled if details.cancelled_reason == Some(CancelledReason::SpentElsewhere) => {
+            ("cancelled", Some("spent_elsewhere"))
+        }
         TxState::Cancelled if details.sender_reported_cancelled_at.is_some() => {
             ("cancelled", Some("by_them"))
         }
@@ -1091,7 +1094,9 @@ fn state(details: &TransactionDetails) -> (&'static str, Option<&'static str>) {
 /// The calls that work on the payment now, as `tx cancel`, `tx post`, `tx resend` and
 /// `tx recover` take them. From its post cutoff at the wallet's last known
 /// `tip`, the wallet no longer posts a transaction. While a recovery is open, neither the
-/// payment nor an entry of the recovery's pair is posted or cancelled.
+/// payment nor an entry of the recovery's pair is posted or cancelled. A send pushed to the
+/// node, or the incoming entry of such a send to the wallet itself, offers no `cancel`: the
+/// cancel answers `use_recover` or refuses, and `recover` spends its inputs back.
 fn actions(details: &TransactionDetails, state: &str, tip: Option<u64>) -> Vec<String> {
     let entry = &details.transaction.entry;
     let postable = !matches!(
@@ -1111,13 +1116,17 @@ fn actions(details: &TransactionDetails, state: &str, tip: Option<u64>) -> Vec<S
             {
                 actions.push("deliver");
             }
-            actions.push("cancel");
+            if !details.needs_spend_back {
+                actions.push("cancel");
+            }
         }
         "finalized" => {
             if postable {
                 actions.push("post");
             }
-            actions.push("cancel");
+            if !details.needs_spend_back {
+                actions.push("cancel");
+            }
         }
         "posted" if postable => actions.push("post"),
         _ => {}
@@ -1563,6 +1572,7 @@ mod tests {
             recovery: None,
             recovery_of: None,
             recoverable: false,
+            needs_spend_back: false,
             chain_replaced: None,
         }
     }
@@ -1595,6 +1605,15 @@ mod tests {
         assert_eq!(delivery.error.as_deref(), Some(UNANSWERED));
         assert!(!delivery.undelivered);
         assert_eq!(delivery.to.as_deref(), Some(ROUTE));
+    }
+
+    #[test]
+    fn a_send_another_wallet_spent_the_inputs_of_is_cancelled_spent_elsewhere() {
+        let mut send = epicbox_send(None);
+        send.transaction.entry.state = TxState::Cancelled;
+        assert_eq!(state(&send), ("cancelled", Some("by_us")));
+        send.cancelled_reason = Some(CancelledReason::SpentElsewhere);
+        assert_eq!(state(&send), ("cancelled", Some("spent_elsewhere")));
     }
 
     #[test]

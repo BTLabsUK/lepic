@@ -18,7 +18,7 @@ use crate::ffi;
 use crate::key::{PublicKey, SecretKey};
 use crate::{AggSigPartialSignature, Error, Message, Signature};
 use libc::size_t;
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use std::ptr;
 
 const SCRATCH_SPACE_SIZE: size_t = 1024 * 1024;
@@ -431,7 +431,7 @@ mod tests {
     use crate::ffi;
     use crate::key::{PublicKey, SecretKey};
     use crate::{AggSigPartialSignature, Message, Signature};
-    use rand::{Rng, rng};
+    use rand::{RngExt, rng};
 
     #[test]
     fn test_aggsig_multisig() {

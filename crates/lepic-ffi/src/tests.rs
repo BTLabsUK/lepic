@@ -24,7 +24,9 @@ mod listener;
 mod live_restore;
 #[cfg(feature = "tor")]
 mod live_send_http_tor;
+mod mailbox_sessions;
 mod mailboxes;
+mod network_pause;
 mod node;
 mod offline;
 mod outputs;
@@ -716,6 +718,7 @@ async fn a_build_without_tor_answers_every_tor_call_without_tor() {
     wallet.set_epicbox_over_tor(true);
     wallet.set_node_over_tor(true);
     assert!(!wallet.epicbox_over_tor());
+    assert!(!wallet.epicbox_through_tor());
     assert!(!wallet.node_over_tor());
     wallet.set_onion_routes(Vec::new()).unwrap();
     assert!(wallet.transactions().await.unwrap().is_empty());
@@ -1193,6 +1196,12 @@ fn the_log_ring_keeps_redacted_records_in_its_files() {
     runtime.log_message(LogLevel::Warn, "app".to_owned(), "screen opened".to_owned());
     tracing::dispatcher::with_default(&runtime.inner.boundary.dispatch, || {
         tracing::warn!(amount = 123_456_789_u64, tx_id = 7, "slate sent");
+        tracing::warn!(
+            relay = "epicbox.example:443",
+            reason = "dns failed",
+            loss = "connect:dns",
+            "mailbox lost"
+        );
     });
 
     // The segments, oldest (highest index) first.
@@ -1206,6 +1215,20 @@ fn the_log_ring_keeps_redacted_records_in_its_files() {
         "{text}"
     );
     assert!(!text.contains("123456789"));
+    assert!(
+        text.contains(
+            ": mailbox lost relay=epicbox.example:443 reason=dns failed loss=connect:dns\n"
+        ),
+        "{text}"
+    );
+    let first = text.lines().next().unwrap_or_default();
+    assert!(
+        first.ends_with(&format!(
+            ": log ring opened lepic_version={}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{first}"
+    );
 }
 
 /// A new PIN that is too short is refused before the old PIN is tried, so it costs no attempt

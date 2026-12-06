@@ -248,12 +248,7 @@ async fn pushes_the_transaction_as_node_json() {
 
 #[tokio::test]
 async fn rejects_malformed_json() {
-    for body in [
-        &b"{"[..],
-        b"not json",
-        b"",
-        b"{\"id\":1,\"result\":{\"Ok\":",
-    ] {
+    for body in [&b"{"[..], b"{\"id\":1,\"result\":{\"Ok\":"] {
         let server = TestServer::start(move |_| Reply::json(body.to_vec())).await;
         let error = client(&server).get_tip().await.unwrap_err();
         assert!(
@@ -378,11 +373,8 @@ async fn rejects_outputs_that_were_not_asked_for() {
     spent["spent"] = Value::Bool(true);
     let body = ok_body(&json!([spent]));
     let server = TestServer::start(move |_| Reply::json(body.clone())).await;
-    let error = client(&server).get_outputs(&[asked]).await.unwrap_err();
-    assert_eq!(
-        assert_invalid_field(error, "spent"),
-        FieldProblem::Contradiction
-    );
+    let found = client(&server).get_outputs(&[asked]).await.unwrap();
+    assert!(found.is_empty(), "a spent output counts as missing");
 
     let mut missing_height = output_json(&asked, 1, None);
     missing_height["block_height"] = Value::Null;
@@ -519,7 +511,7 @@ async fn rejects_pmmr_indices_outside_the_mmr() {
         ok_body(&json!({"highest_index": last, "last_retrieved_index": first, "outputs": []}))
     };
     for body in [listing(0, 5), listing(900, 5)] {
-        let server = TestServer::start(move |_| Reply::json(body.clone())).await;
+        let server = serving_with_tip(body.clone()).await;
         let error = client(&server)
             .get_pmmr_indices(Height::new(1), None)
             .await
@@ -530,12 +522,26 @@ async fn rejects_pmmr_indices_outside_the_mmr() {
         );
     }
     let body = listing(6, 5);
-    let server = TestServer::start(move |_| Reply::json(body.clone())).await;
+    let server = serving_with_tip(body.clone()).await;
     let empty = client(&server)
         .get_pmmr_indices(Height::new(1), None)
         .await
         .unwrap();
     assert_eq!((empty.first_index, empty.last_index), (6, 5));
+}
+
+#[tokio::test]
+async fn rejects_pmmr_indices_for_heights_above_the_tip() {
+    let body = ok_body(&json!({"highest_index": 9, "last_retrieved_index": 5, "outputs": []}));
+    let server = serving_with_tip(body).await;
+    let error = client(&server)
+        .get_pmmr_indices(Height::new(1), Some(Height::new(5_000)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        assert_invalid_field(error, "height"),
+        FieldProblem::AboveTip
+    );
 }
 
 #[cfg(test)]
@@ -1057,4 +1063,45 @@ async fn a_dialer_that_fails_is_a_connect_error_and_nothing_goes_around_it() {
         .unwrap_err();
     assert!(matches!(error, NodeError::Connect(_)), "{error:?}");
     assert!(server.received().is_empty());
+}
+
+struct StallingDialer;
+
+impl NodeDialer for StallingDialer {
+    fn dial<'a>(&'a self, _host: &'a str, _port: u16) -> DialFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_dialer_that_never_answers_is_cut_off_by_the_connect_timeout() {
+    let server = serving_with_tip(Vec::new()).await;
+    let quick = HttpSettings {
+        connect_timeout: Duration::from_millis(100),
+        ..settings()
+    };
+    let transport = HttpTransport::with_dialer(
+        &server.url(),
+        &quick,
+        webpki_tls_config().unwrap(),
+        Arc::new(StallingDialer),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = NodeClient::new(transport, lepic_node::testing::call_policy())
+        .get_tip()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NodeError::Connect(_)), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_200_page_that_is_not_json_is_named_and_not_retried() {
+    let server =
+        TestServer::start(|_| Reply::json(&b"<html><body>Sign in to the Wi-Fi</body></html>"[..]))
+            .await;
+    let error = client(&server).get_tip().await.unwrap_err();
+    assert!(matches!(error, NodeError::NotJson { .. }), "{error:?}");
+    assert_eq!(server.received().len(), 1);
 }

@@ -782,7 +782,11 @@ fn the_keyed_uri_never_grows_and_its_errors_never_carry_the_key() {
     let copy = dir.path().join("missing folder").join(COPY_FILE);
     let uri = keyed_uri(&copy, &key()).unwrap();
     let hex = "07".repeat(32);
-    assert!(uri.ends_with(&format!("key=raw:{hex}")), "{}", uri.as_str());
+    assert!(
+        uri.ends_with(&format!("key=raw:hex:{hex}")),
+        "{}",
+        uri.as_str()
+    );
     assert_eq!(uri.capacity(), uri.len());
 
     plain_database(dir.path(), 0);

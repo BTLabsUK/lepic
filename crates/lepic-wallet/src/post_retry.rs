@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use lepic_crypto::Commitment;
-use lepic_node::{NodeApi, NodeError, NodeRejection, Propagation};
+use lepic_node::{NodeApi, NodeError, NodeRejection, RejectionClass};
 use lepic_primitives::amount::{Fee, Height};
 use lepic_primitives::error_chain::ErrorChain;
 use lepic_store::{
     MAX_NODE_ERROR_LEN, NodeOutcome, NodePost, Repositories, StoreError, TxId, TxState, WalletStore,
 };
-use tracing::{debug, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::cancel::pool_kernels;
 use crate::chain;
@@ -21,7 +21,7 @@ use crate::finalize::{FinalizeError, FinalizedSlate, PushFailure, postable, push
 use crate::lifecycle::Session;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::recover::recovering;
-use crate::refresh::{RefreshError, confirmed_by_output, open_transactions};
+use crate::refresh::{RefreshError, Skips, open_transactions};
 use crate::wallet::Wallet;
 
 /// Blocks a refresh waits after a push that failed before it pushes again, by the number of
@@ -35,8 +35,39 @@ pub(crate) const RETRY_BACKOFF_LAST_BLOCKS: u64 = 30;
 /// neither the node's pool nor its chain holds it.
 pub(crate) const POSTED_RECHECK_BLOCKS: u64 = 10;
 
-/// How a refresh pushes a transaction again: as the inbox pushes a send it finalized.
-pub(crate) const RETRY_PROPAGATION: Propagation = Propagation::Stem;
+/// Seconds after a push during which the node may hold the transaction in its stempool, which
+/// `get_unconfirmed_transactions` does not list. Epic node 4.1.2 fluffs a stem transaction
+/// within about 3.5 minutes.
+pub(crate) const STEM_WINDOW_SECONDS: i64 = 300;
+
+/// Blocks after a push past which the node no longer holds the transaction in its stempool, as
+/// [`STEM_WINDOW_SECONDS`] is about five blocks. The chain bounds the window when the clock does
+/// not move, as on a phone whose clock is wrong.
+pub(crate) const STEM_WINDOW_BLOCKS: u64 = 10;
+
+/// Whether the node may hold `tx_id` in its stempool, unlisted, at `now` with the chain at
+/// `height`: its last push, which the node did not refuse, is less than [`STEM_WINDOW_SECONDS`]
+/// old and less than [`STEM_WINDOW_BLOCKS`] below `height`. A push left without an answer
+/// counts, since the node may have taken it before the connection dropped. A push dated after
+/// `now` does not, so a clock set back holds nothing for ever.
+pub(crate) fn in_stem_window(
+    repos: &dyn Repositories,
+    tx_id: TxId,
+    now: Timestamp,
+    height: Height,
+) -> Result<bool, StoreError> {
+    let held = repos.node_post(tx_id)?.is_some_and(|post| {
+        let age = now.as_second().saturating_sub(post.last_at.as_second());
+        let blocks = height.value().saturating_sub(post.last_height.value());
+        post.last_outcome != NodeOutcome::Refused
+            && (0..STEM_WINDOW_SECONDS).contains(&age)
+            && blocks < STEM_WINDOW_BLOCKS
+    });
+    if held {
+        info!(tx_id = %tx_id, "transaction within the stem window");
+    }
+    Ok(held)
+}
 
 /// One push the node answered, as [`record_push`] stores it.
 #[derive(Debug, Clone)]
@@ -69,16 +100,54 @@ pub(crate) fn stored_error(error: &NodeError) -> String {
     text
 }
 
-/// Adds `push`, made at `at`, to the record of its transaction and returns the record as it was
-/// before. An accepted push keeps the text of the last failed one.
+/// Stamps the record of `tx_id` with a push about to go out at `height`, made at `at`, before
+/// the node answers, and returns the record as it was before. Until [`record_push`] stores the
+/// answer, the stamp reads as a push without an answer, which holds the transaction in the
+/// stem window ([`in_stem_window`]): a stop between the node taking a push and the wallet
+/// storing its answer leaves no unrecorded push behind. The push is counted; the flags of the
+/// earlier answers are kept.
+pub(crate) fn stamp_push(
+    repos: &mut dyn Repositories,
+    tx_id: TxId,
+    height: Height,
+    at: Timestamp,
+) -> Result<Option<NodePost>, StoreError> {
+    let previous = repos.node_post(tx_id)?;
+    let stamp = match &previous {
+        Some(previous) => NodePost {
+            attempts: previous.attempts.saturating_add(1),
+            last_at: at,
+            last_height: height,
+            last_outcome: NodeOutcome::Unreachable,
+            last_error: None,
+            ..previous.clone()
+        },
+        None => NodePost {
+            tx_id,
+            attempts: 1,
+            last_at: at,
+            last_height: height,
+            last_outcome: NodeOutcome::Unreachable,
+            last_error: None,
+            accepted_once: false,
+            unreachable_once: false,
+        },
+    };
+    repos.put_node_post(&stamp)?;
+    Ok(previous)
+}
+
+/// Stores the answer to `push`, made at `at`, over its stamp ([`stamp_push`]), from the record
+/// `previous` as it was before the stamp. An accepted push keeps the text of the last failed
+/// one.
 pub(crate) fn record_push(
     repos: &mut dyn Repositories,
     push: PushRecord,
+    previous: Option<&NodePost>,
     at: Timestamp,
-) -> Result<Option<NodePost>, StoreError> {
-    let previous = repos.node_post(push.tx_id)?;
+) -> Result<(), StoreError> {
     let failed = push.outcome != NodeOutcome::Accepted;
-    let post = match &previous {
+    let post = match previous {
         Some(previous) => NodePost {
             tx_id: push.tx_id,
             attempts: previous.attempts.saturating_add(1),
@@ -104,8 +173,7 @@ pub(crate) fn record_push(
             unreachable_once: push.outcome == NodeOutcome::Unreachable,
         },
     };
-    repos.put_node_post(&post)?;
-    Ok(previous)
+    repos.put_node_post(&post)
 }
 
 /// Whether a failed push with `outcome` and the stored `text` tells the host something new
@@ -130,15 +198,65 @@ pub(crate) fn refused_every_time(post: &NodePost) -> bool {
         && post.last_outcome == NodeOutcome::Refused
 }
 
+/// What the node's latest answer to a push of a transaction says, by class: the one reading of
+/// a push record for a host. A pool that already held the transaction counts as
+/// [`Self::Accepted`], as the push does ([`crate::finalize::Posted::Accepted`]); the record
+/// does not keep it apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostAnswer {
+    /// The node took the transaction, or its pool held it already.
+    Accepted,
+    /// The node refused it and the transaction is confirmed: its chain holds the kernel.
+    AlreadyOnChain,
+    /// The node refused it and the transaction ended cancelled: inputs of it were spent
+    /// elsewhere.
+    SpentInputs,
+    /// The pool is full; the transaction is pushed again.
+    OverCapacity,
+    /// The node could not read its own chain; the transaction is pushed again.
+    ChainUnread,
+    /// The pool refused the transaction.
+    Refused,
+    /// No answer from the node itself: a connection, a timeout, a proxy, a Dandelion refusal
+    /// or a text the wallet does not know. The transaction is pushed again.
+    Unreachable,
+}
+
+impl PostAnswer {
+    /// The class of the latest push in `post`, of a transaction now in `state`.
+    #[must_use]
+    pub fn of(post: &NodePost, state: TxState) -> Self {
+        match post.last_outcome {
+            NodeOutcome::Accepted => Self::Accepted,
+            NodeOutcome::Refused => match state {
+                TxState::Confirmed => Self::AlreadyOnChain,
+                TxState::Cancelled => Self::SpentInputs,
+                _ => Self::Refused,
+            },
+            NodeOutcome::Unreachable => match post.last_error.as_deref().map(RejectionClass::of) {
+                Some(RejectionClass::OverCapacity) => Self::OverCapacity,
+                Some(RejectionClass::ChainHead) => Self::ChainUnread,
+                _ => Self::Unreachable,
+            },
+        }
+    }
+}
+
 /// The height from which a refresh pushes the transaction of `post` again: `POSTED_RECHECK_BLOCKS`
 /// after a push the node accepted, and after a failed one the backoff of
 /// `RETRY_BACKOFF_BLOCKS` by the number of pushes, then `RETRY_BACKOFF_LAST_BLOCKS`.
 pub fn next_attempt_height(post: &NodePost) -> Height {
-    let wait = match post.last_outcome {
+    retry_height(post.last_outcome, post.attempts, post.last_height)
+}
+
+/// The height from which a transaction whose push number `attempts` ended `outcome` at
+/// `height` is pushed again ([`next_attempt_height`]).
+pub(crate) fn retry_height(outcome: NodeOutcome, attempts: u32, height: Height) -> Height {
+    let wait = match outcome {
         NodeOutcome::Accepted => POSTED_RECHECK_BLOCKS,
-        NodeOutcome::Refused | NodeOutcome::Unreachable => backoff_blocks(post.attempts),
+        NodeOutcome::Refused | NodeOutcome::Unreachable => backoff_blocks(attempts),
     };
-    Height::new(post.last_height.value().saturating_add(wait))
+    Height::new(height.value().saturating_add(wait))
 }
 
 fn backoff_blocks(attempts: u32) -> u64 {
@@ -155,9 +273,6 @@ struct DuePush {
     finalized: FinalizedSlate,
     /// Whether it is `posted`: it is pushed only when neither the pool nor the chain holds it.
     posted: bool,
-    /// Whether this refresh would have confirmed it by its change output, so a transaction
-    /// still open is not on chain without a kernel lookup.
-    by_output: bool,
     /// The payment this transaction recovers, when it is the outgoing entry of an open
     /// recovery: the push's outcome is the recovery's.
     recovers: Option<TxId>,
@@ -209,20 +324,12 @@ fn due_pushes(
                 tx_id: stored.id,
                 finalized,
                 posted,
-                by_output: confirmed_by_output(&stored.entry),
                 recovers: recovery_of.get(&stored.id).copied(),
                 attempts: post.map(|post| post.attempts),
             });
         }
     }
     Ok(due)
-}
-
-/// The node's pool, read once for every `posted` transaction one refresh pushes again.
-enum Pool {
-    Unread,
-    Read(BTreeSet<Commitment>),
-    Failed,
 }
 
 impl<N, S, V> Wallet<N, S, V>
@@ -233,8 +340,9 @@ where
 {
     /// Pushes again, one after another, every transaction [`due_pushes`] names at `tip`; a
     /// `posted` one only when the node's pool does not hold its kernel and the chain does not
-    /// either. `kernel_missing` names transactions whose kernel this refresh already looked
-    /// up and did not find. Stops at the first push that ends unreachable, so a node that is
+    /// either; a pool the node did not answer for holds nothing. `kernel_missing` names
+    /// transactions whose kernel this refresh already looked up and did not find; one whose
+    /// lookup failed (`skips`) is not pushed. Stops at the first push that ends unreachable, so a node that is
     /// down costs one push; the rest stay due. Nothing here fails the refresh, and nothing
     /// refreshes: a transaction the node refused for spent inputs is ended without one.
     pub(crate) async fn push_due(
@@ -242,6 +350,7 @@ where
         session: &Arc<Session<S::Store>>,
         tip: Height,
         kernel_missing: &BTreeSet<TxId>,
+        skips: &mut Skips,
     ) {
         if self.config().offline {
             return;
@@ -261,10 +370,15 @@ where
                 return;
             }
         };
-        let mut pool = Pool::Unread;
+        let mut pool = None;
         let mut left = due.into_iter();
         while let Some(push) = left.next() {
-            if push.posted && self.held(&push, &mut pool, tip, kernel_missing).await {
+            if skips.contains(push.tx_id)
+                || push.posted
+                    && self
+                        .held(&push, &mut pool, tip, kernel_missing, skips)
+                        .await
+            {
                 continue;
             }
             if !self.push_again(session, &push, tip).await {
@@ -281,43 +395,49 @@ where
     }
 
     /// Whether the node holds the kernel of the posted `push`, or cannot say: in its pool,
-    /// read at most once into `pool`, or on chain. The chain is asked only when this refresh
-    /// knows nothing yet: neither its change output nor `kernel_missing` said it is not mined.
+    /// read at most once into `pool`, or on chain. A pool the node did not answer for is
+    /// unknown and holds nothing ([`Skips::pool`]), since a push of a pooled transaction is
+    /// taken as accepted. The chain is asked only when this refresh did not look its kernel up
+    /// already: `kernel_missing` holds those it did not find. A failed chain lookup leaves
+    /// the push to a later refresh.
     async fn held(
         &self,
         push: &DuePush,
-        pool: &mut Pool,
+        pool: &mut Option<Option<BTreeSet<Commitment>>>,
         tip: Height,
         kernel_missing: &BTreeSet<TxId>,
+        skips: &mut Skips,
     ) -> bool {
         let Some(kernel) = push.finalized.slate.kernel() else {
             return true;
         };
         let node = &self.ports().node;
-        if matches!(pool, Pool::Unread) {
-            *pool = match pool_kernels(node).await {
-                Ok(kernels) => Pool::Read(kernels),
+        let pool = match pool {
+            Some(pool) => pool,
+            None => match skips.pool(pool_kernels(node).await) {
+                Ok(read) => pool.insert(read),
                 Err(error) => {
-                    debug!(error = %ErrorChain(&error), "node pool not read");
-                    Pool::Failed
+                    debug!(error = %ErrorChain(&error), "pushes left: the node pool not read");
+                    return true;
                 }
-            };
-        }
-        let pooled = match pool {
-            Pool::Read(kernels) => kernels.contains(&kernel.excess),
-            Pool::Unread | Pool::Failed => true,
+            },
         };
-        if pooled {
+        if pool
+            .as_ref()
+            .is_some_and(|pool| pool.contains(&kernel.excess))
+        {
+            info!(tx_id = %push.tx_id, "kernel found in the node pool");
             return true;
         }
-        if push.by_output || kernel_missing.contains(&push.tx_id) {
+        if kernel_missing.contains(&push.tx_id) {
             return false;
         }
         let floor = chain::kernel_floor(push.finalized.slate.height(), tip);
-        !matches!(
-            node.get_kernel(&kernel.excess, Some(floor), None).await,
-            Ok(None)
-        )
+        let answer = node
+            .get_kernel(&kernel.excess, Some(floor), None)
+            .await
+            .map_err(RefreshError::from);
+        !matches!(skips.answer([push.tx_id], "kernel", answer), Ok(Some(None)))
     }
 
     /// Pushes `push` again at `tip`, unless it was pushed since it was found due or a finalize
@@ -341,7 +461,7 @@ where
                 posting,
                 &push.finalized,
                 push.tx_id,
-                RETRY_PROPAGATION,
+                self.push_propagation(),
                 Some(tip),
             )
             .await;
@@ -367,8 +487,8 @@ where
                 debug!(error = %ErrorChain(&source), "transaction not pushed again");
                 push_outcome(&source) != NodeOutcome::Unreachable
             }
-            Err(PushFailure::Unminable { spent, .. }) => {
-                self.end_spent(push.tx_id, spent).await;
+            Err(PushFailure::Unminable { .. }) => {
+                self.end_spent(push.tx_id).await;
                 true
             }
             // Never cancelled: the transaction is pushed again until its inputs are back.

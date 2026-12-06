@@ -616,6 +616,8 @@ mod tests {
             &["tx", "show", "7", "--update"],
             &["tx", "cancel", "7"],
             &["tx", "recover", "7"],
+            &["tx", "recover", "7", "--fluff"],
+            &["wallet", "consolidate", "--outputs", "2", "--fluff"],
             &["tx", "post", "7", "--fluff"],
             &["tx", "send", "1", "--to", "a@relay.example"],
             &[

@@ -598,5 +598,7 @@ pub enum TransportState {
     Connected,
     /// Disconnected; the transport retries on its own unless it was stopped.
     Disconnected,
+    /// The app paused the network; the transport connects again at the resume.
+    Paused,
     Stopped,
 }

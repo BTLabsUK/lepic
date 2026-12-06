@@ -893,7 +893,9 @@ enum ByTx {
 /// What a payment's transaction makes of the row `entry` of `sender`. A payer's S1 is done
 /// once the payment is finalized, and owed to nobody once it is cancelled or expired, but held
 /// while its `cancelled` notice may be owed; a payee's answer is done once the payment
-/// confirmed. A message to a contact and a notice are not judged here.
+/// confirmed. A payment the user started spending back is owed to nobody, whoever its row goes
+/// to (see [`spent_back`]). A notice is not judged here, nor is a message to a contact
+/// otherwise.
 fn by_tx(
     repos: &dyn Repositories,
     sender: Option<Sender>,
@@ -911,7 +913,11 @@ fn by_tx(
         // An answer to an in-person invoice is the payer's: its transaction is outgoing.
         Some(Sender::Payee(_)) => (TxDirection::Incoming, &[TxState::Confirmed]),
         Some(Sender::Contact(_) | Sender::ContactOldSalt(_) | Sender::Pairing(_)) | None => {
-            return Ok(ByTx::Owed);
+            return Ok(if spent_back(repos, payment_id)? {
+                ByTx::Ends(OutboxState::Failed)
+            } else {
+                ByTx::Owed
+            });
         }
     };
     let mut state = repos
@@ -932,8 +938,20 @@ fn by_tx(
         Some(TxState::Cancelled | TxState::Expired) => ByTx::Ends(OutboxState::Failed),
         // A payer's row of no transaction has nothing to pay; a payee's is a refusal.
         None if matches!(sender, Some(Sender::Payer(_))) => ByTx::Ends(OutboxState::Failed),
+        _ if spent_back(repos, payment_id)? => ByTx::Ends(OutboxState::Failed),
         _ => ByTx::Owed,
     })
+}
+
+/// Whether the user started spending the payment `payment_id` back: its outgoing transaction
+/// has a recovery. From then on this wallet hands the payment to nobody. A recovery that
+/// failed leaves it so: the payment holds its coins until it expires or a new recovery ends
+/// it, and a recovery that is done cancelled it.
+pub(crate) fn spent_back(repos: &dyn Repositories, payment_id: Uuid) -> Result<bool, StoreError> {
+    let Some(payment) = repos.transaction_by_slate(payment_id, TxDirection::Outgoing)? else {
+        return Ok(false);
+    };
+    Ok(repos.recovery(payment.id)?.is_some())
 }
 
 /// Whether the payment has a transaction, sent or received.

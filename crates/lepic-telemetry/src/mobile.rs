@@ -4,9 +4,11 @@
 //! is the last one before a report leaves the device.
 //!
 //! Records are redacted before they reach the disk, so the ring never holds a value the
-//! redaction drops. A field's value is kept only for the fields in [`KEPT_FIELDS`]; every other
-//! field, including amounts, addresses and the `relay`, `peer_relay` and `node` hosts, is written
-//! as `[redacted]`. Messages, LEPIC's own and a host app's (`dart` target), the kept values and
+//! redaction drops. A field's value is kept only for the fields in [`KEPT_FIELDS`], hosts
+//! (`relay`, `peer_relay`, `node`, `mailbox_host`) and `reason` included; every other field,
+//! amounts among them, is written as `[redacted]`. `loss` (why a session ended) is kept only
+//! when it is a code of lower-case letters and `_` with at most one `:` part, up to 32
+//! characters, else `[redacted]`. Messages, LEPIC's own and a host app's (`dart` target), the kept values and
 //! the `error` text all go through the same text redaction, [`redact_text`]:
 //!
 //! - A slate (JSON with a slate key) becomes `[slate]` from its first `{` on, an armoured
@@ -26,20 +28,16 @@
 //!   becomes `[redacted]`.
 //! - Text quoted with `"` or `` ` `` becomes `[redacted]`: decoder errors quote the input they
 //!   rejected.
-//! - A URL keeps only its scheme, `https://[host]`, losing its user, port, path and query; on
-//!   an onion address it keeps that address's fingerprint, on a loopback host that host and
-//!   port. An email address becomes `[email]`.
-//! - IP addresses and host names become `[ip]` and `[host]`, with the port after them; a name
-//!   of two lower-case labels only with a port or a known or two-letter top-level domain, so
-//!   `state.balance` is kept. Loopback addresses and `localhost`, path segments and file names
-//!   such as `wallet.db` are kept.
+//! - A URL keeps its scheme, host and port, `https://relay.example:443`, and loses its user,
+//!   path, query and fragment, which can carry tokens; an onion address keeps its fingerprint.
+//!   An email address becomes `[email]`. Host names and IP addresses in text are kept.
 //! - Home folders (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`, `/root`) become `~`,
 //!   and the host of a UNC path `[host]`.
-//! - Addresses keep a fingerprint, their first and last 4 characters, so two can be told apart:
-//!   an Epicbox address `esWW…K3oa@[host]`, an onion address `abcd…wxyz.onion`, a slatepack
-//!   address `epic1qpzr…4khc` (its prefix kept), and any other base58 key of 40 or more
-//!   characters. A fingerprint the app wrote with 6 leading characters is cut to 4. A UUID, a
-//!   slate id, keeps its first 8 characters: `0436430c…`.
+//! - Addresses keep a fingerprint, their first 6 and last 4 characters, so two can be told
+//!   apart: an Epicbox address `esWWab…K3oa@epicbox.example.com` (its relay kept), an onion
+//!   address `abcdef…wxyz.onion`, a slatepack address `epic1qpzr45…4khc` (its prefix kept
+//!   too), and any other base58 key of 40 or more characters. A fingerprint the app wrote is
+//!   kept. A UUID, a slate id, keeps its first 8 characters: `0436430c…`.
 //! - 32 or more hex digits become `[hex]`; base64 of 40 or more characters, and any other run of
 //!   64 or more token characters that is not a URL or a path (`/…`, `~/…`), `[redacted]`.
 //!
@@ -58,9 +56,10 @@ use thiserror::Error;
 
 use crate::{LogRecord, LogSink};
 
-/// Fields from the log vocabulary whose values say nothing about keys, amounts, addresses or
-/// hosts. Their values still go through [`redact_text`].
-const KEPT_FIELDS: [&str; 15] = [
+/// Fields from the log vocabulary whose values the ring keeps: no amounts, keys or recovery
+/// words. Hosts are among them. Their values still go through [`redact_text`], and `loss` is
+/// also checked as a code.
+const KEPT_FIELDS: [&str; 39] = [
     "wallet",
     "account",
     "tx_id",
@@ -76,12 +75,38 @@ const KEPT_FIELDS: [&str; 15] = [
     "code",
     "error",
     "tag",
+    "reason",
+    "relay",
+    "peer_relay",
+    "node",
+    "mailbox_host",
+    "loss",
+    "group",
+    "owner",
+    "up_s",
+    "rest_s",
+    "mailboxes",
+    "replaced",
+    "refused",
+    "sockets",
+    "via",
+    "state",
+    "outcome",
+    "count",
+    "status",
+    "lepic_version",
+    "mailbox",
+    "method",
+    "kind",
+    "hold_s",
 ];
+
+const LOSS_FIELD: &str = "loss";
+const MAX_LOSS_BYTES: usize = 32;
 
 const REDACTED: &str = "[redacted]";
 const AMOUNT: &str = "[amount]";
 const HOST: &str = "[host]";
-const IP: &str = "[ip]";
 const EMAIL: &str = "[email]";
 const HEX: &str = "[hex]";
 const WORDS: &str = "[words]";
@@ -344,7 +369,9 @@ fn ring_line(record: &LogRecord, at: Timestamp, max_bytes: usize) -> String {
         line.push(' ');
         push_escaped(&mut line, name);
         line.push('=');
-        if KEPT_FIELDS.contains(name) {
+        if *name == LOSS_FIELD {
+            line.push_str(if is_loss_code(value) { value } else { REDACTED });
+        } else if KEPT_FIELDS.contains(name) {
             push_escaped(&mut line, &redact_bounded(value, max_bytes));
         } else {
             line.push_str(REDACTED);
@@ -356,6 +383,18 @@ fn ring_line(record: &LogRecord, at: Timestamp, max_bytes: usize) -> String {
     }
     line.push('\n');
     line
+}
+
+/// A loss code: lower-case letters and `_`, with at most one `:` and a second such part, up to
+/// 32 bytes (`connect:dns`, `closed_by_server`).
+fn is_loss_code(value: &str) -> bool {
+    let word =
+        |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    value.len() <= MAX_LOSS_BYTES
+        && match value.split_once(':') {
+            Some((head, tail)) => word(head) && word(tail),
+            None => word(value),
+        }
 }
 
 /// `text` through [`redact_text`], of which only the first [`REDACTED_INPUT_LINES`] times
@@ -389,7 +428,6 @@ fn redact_text(text: &str) -> String {
     let text = redact_urls(&text);
     let text = redact_mailboxes(&text);
     let text = redact_home_folders(&text);
-    let text = rewrite_runs(&text, is_host_char, redact_host);
     let text = rewrite_runs(&text, is_token_char, redact_token);
     rewrite_runs(&text, is_long_run_char, redact_long_run)
 }
@@ -975,9 +1013,8 @@ fn glues_number(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '\\' | '…' | '%')
 }
 
-/// Every URL as its scheme and `[host]`, without its user, port, path, query or fragment. A URL
-/// on a loopback host keeps that host and port, and one on an onion address the address's
-/// fingerprint.
+/// Every URL as its scheme, host and port, without its user, path, query or fragment. An onion
+/// address becomes its fingerprint.
 fn redact_urls(text: &str) -> Cow<'_, str> {
     if !text.contains("://") {
         return Cow::Borrowed(text);
@@ -1034,31 +1071,41 @@ fn ends_url(c: char) -> bool {
         )
 }
 
-/// What is kept of the URL `url`, the text after its `://`; `None` when it names no host.
+/// What is kept of the URL `url`, the text after its `://`: its host and port, and an onion
+/// host as its fingerprint. `None` when it names no host.
 fn url_host(url: &str) -> Option<String> {
     let authority = url.split(['/', '?', '#']).next().unwrap_or(url);
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let host = match host_port.strip_prefix('[') {
-        Some(bracketed) => bracketed
-            .split_once(']')
-            .map_or(bracketed, |(host, _)| host),
-        None => host_port.split(':').next().unwrap_or(host_port),
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, tail) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            (host, tail)
+        }
+        None => host_port
+            .find(':')
+            .map_or((host_port, ""), |at| host_port.split_at(at)),
+    };
+    // Only a numeric port follows the host; anything else is dropped.
+    let port = match port.strip_prefix(':') {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => port,
+        _ => "",
     };
     if host.is_empty() {
-        None
-    } else if is_loopback(host) {
-        Some(host_port.to_owned())
-    } else if let Some(key) = onion_key(host) {
-        Some(format!("{}.onion", fingerprint(key)))
-    } else {
-        Some(HOST.to_owned())
+        return None;
     }
+    let host = match onion_key(host) {
+        Some(key) => format!("{}.onion", fingerprint(key)),
+        None if host_port.starts_with('[') => format!("[{host}]"),
+        None => host.to_owned(),
+    };
+    Some(format!("{host}{port}"))
 }
 
 /// Every `name@domain`, with an optional port after it: an Epicbox address keeps its key's
-/// fingerprint and loses its relay, `esWW…K3oa@[host]`, and anything else becomes `[email]`.
+/// fingerprint and keeps its relay, `esWWab…K3oa@epicbox.example.com`, and anything else becomes
+/// `[email]`.
 fn redact_mailboxes(text: &str) -> Cow<'_, str> {
     if !text.contains('@') {
         return Cow::Borrowed(text);
@@ -1092,15 +1139,18 @@ fn redact_mailboxes(text: &str) -> Cow<'_, str> {
             continue;
         }
         out.push_str(head);
+        let relay = after
+            .get(..after.len().saturating_sub(tail.len()))
+            .unwrap_or_default();
         if name.contains('…') {
             // A fingerprint the app already cut the key to.
             out.push_str(name);
             out.push('@');
-            out.push_str(HOST);
+            out.push_str(relay);
         } else if is_base58_key(name) {
             out.push_str(&fingerprint(name));
             out.push('@');
-            out.push_str(HOST);
+            out.push_str(relay);
         } else {
             out.push_str(EMAIL);
         }
@@ -1258,199 +1308,9 @@ fn replace_unc_hosts(text: &str) -> Option<String> {
     Some(out)
 }
 
-fn is_host_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '%' | '[' | ']')
-}
-
-/// A run of host characters with its IP address or host name, and the port after it, as `[ip]`
-/// or `[host]`. A run that follows `/`, `\` (a path segment) or `…` (a fingerprint's tail) is
-/// kept, and so is an onion address without a port, which [`redact_token`] fingerprints.
-fn redact_host(run: &str, before: Option<char>) -> Option<String> {
-    if before.is_some_and(|c| matches!(c, '/' | '\\' | '…')) {
-        return None;
-    }
-    let inner = run.trim_start_matches(['.', '-', '_']);
-    let core = inner.trim_end_matches(['.', '-', '_']);
-    let core = if is_ipv6(core) {
-        core
-    } else {
-        core.trim_end_matches(':')
-    };
-    let marker = host_marker(core)?;
-    let lead = run.strip_suffix(inner).unwrap_or_default();
-    let trail = inner.strip_prefix(core).unwrap_or_default();
-    Some(format!("{lead}{marker}{trail}"))
-}
-
-fn host_marker(core: &str) -> Option<&'static str> {
-    if let Some(bracketed) = core.strip_prefix('[') {
-        let (address, tail) = bracketed.split_once(']')?;
-        let port = tail.is_empty() || tail.strip_prefix(':').is_some_and(is_port);
-        let ip = is_ipv6(address) || (is_ipv4(address) && !is_loopback(address));
-        return (port && ip).then_some(IP);
-    }
-    if is_ipv6(core.split('%').next().unwrap_or(core)) {
-        return Some(IP);
-    }
-    let (host, port) = match core.rsplit_once(':') {
-        Some((host, port)) if is_port(port) && !host.contains(':') => (host, Some(port)),
-        _ => (core, None),
-    };
-    if is_ipv4(host) {
-        return (!is_loopback(host)).then_some(IP);
-    }
-    let onion_address = port.is_none() && onion_key(host).is_some();
-    (is_host_name(host, port.is_some()) && !onion_address).then_some(HOST)
-}
-
-fn is_port(text: &str) -> bool {
-    (1..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || matches!(host, "::1" | "0.0.0.0")
-        || (host.starts_with("127.") && is_ipv4(host))
-}
-
-fn is_ipv4(text: &str) -> bool {
-    let mut parts = 0_usize;
-    let octets = text.split('.').all(|part| {
-        parts = parts.saturating_add(1);
-        (1..=3).contains(&part.len())
-            && part.bytes().all(|b| b.is_ascii_digit())
-            && part.parse::<u8>().is_ok()
-    });
-    octets && parts == 4
-}
-
-/// Whether `text` is an IPv6 address, also one ending in IPv4 form, other than `::1` and `::`.
-/// Without a `::` it needs 5 or more colons and a hex letter, so times such as `12:34:56` stay.
-fn is_ipv6(text: &str) -> bool {
-    let (groups, ipv4_tail) = match text.rsplit_once(':') {
-        Some((head, tail)) if tail.contains('.') => (head, Some(tail)),
-        _ => (text, None),
-    };
-    if ipv4_tail.is_some_and(|tail| !is_ipv4(tail))
-        || !groups.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-        || groups.split(':').any(|group| group.len() > 4)
-    {
-        return false;
-    }
-    let colons = groups
-        .bytes()
-        .filter(|&b| b == b':')
-        .count()
-        .saturating_add(usize::from(ipv4_tail.is_some()));
-    if !(2..=7).contains(&colons) {
-        return false;
-    }
-    if text.contains("::") {
-        text != "::1" && groups.bytes().any(|b| b.is_ascii_hexdigit())
-    } else {
-        colons >= 5
-            && (ipv4_tail.is_some()
-                || groups
-                    .bytes()
-                    .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')))
-    }
-}
-
-/// File name extensions that are no top-level domain, so a name such as `wallet.db` is not taken
-/// for a host.
-const FILE_EXTENSIONS: &[&str] = &[
-    "log", "db", "json", "toml", "txt", "dart", "lock", "yaml", "yml", "sqlite", "tmp", "bak",
-    "wal", "shm",
-];
-
-/// Generic top-level domains a one-dot lower-case name needs, or a country's two letters, to be
-/// taken for a host without a port: `state.balance` and `session.refresh` are code, not hosts.
-const COMMON_TLDS: &[&str] = &[
-    "com",
-    "net",
-    "org",
-    "info",
-    "biz",
-    "io",
-    "app",
-    "dev",
-    "cash",
-    "xyz",
-    "online",
-    "site",
-    "tech",
-    "cloud",
-    "host",
-    "link",
-    "pro",
-    "top",
-    "club",
-    "space",
-    "store",
-    "shop",
-    "live",
-    "network",
-    "digital",
-    "world",
-    "blog",
-    "email",
-    "money",
-    "finance",
-    "exchange",
-    "crypto",
-    "global",
-    "example",
-    "test",
-    "invalid",
-    "local",
-    "localdomain",
-    "lan",
-    "home",
-    "internal",
-    "arpa",
-    "edu",
-    "gov",
-    "mil",
-    "int",
-    "mobi",
-    "asia",
-];
-
-/// Whether `host` is a dotted host name: labels of letters, digits and `-`, the last of 2 to
-/// 24 letters and no file name extension, none in camel case like a type's member. A name of
-/// two lower-case labels needs a `port` after it or a top-level domain of [`COMMON_TLDS`] or of
-/// two letters.
-fn is_host_name(host: &str, port: bool) -> bool {
-    let Some((first, top)) = host.rsplit_once('.') else {
-        return false;
-    };
-    let code_like = !port
-        && !first.contains('.')
-        && !host.bytes().any(|b| b.is_ascii_uppercase())
-        && top.len() != 2
-        && !in_set(COMMON_TLDS, top);
-    !code_like
-        && (2..=24).contains(&top.len())
-        && top.bytes().all(|b| b.is_ascii_alphabetic())
-        && !in_set(FILE_EXTENSIONS, top)
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !is_camel_case(label)
-        })
-}
-
-fn is_camel_case(label: &str) -> bool {
-    label
-        .as_bytes()
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if a.is_ascii_lowercase() && b.is_ascii_uppercase()))
-}
-
-/// Characters an address keeps at each end, so two can be told apart.
-const FINGERPRINT_LEN: usize = 4;
+/// Characters an address keeps at its start and at its end, so two can be told apart.
+const FINGERPRINT_HEAD: usize = 6;
+const FINGERPRINT_TAIL: usize = 4;
 /// Characters a UUID keeps.
 const UUID_KEPT: usize = 8;
 const MIN_HEX_LEN: usize = 32;
@@ -1502,11 +1362,11 @@ fn bech32_parts(word: &str) -> Option<(&str, &str)> {
     valid.then_some((prefix, data))
 }
 
-/// The first and last [`FINGERPRINT_LEN`] characters of an ASCII address.
+/// The first [`FINGERPRINT_HEAD`] and last [`FINGERPRINT_TAIL`] characters of an ASCII address.
 fn fingerprint(address: &str) -> String {
-    let head = address.get(..FINGERPRINT_LEN).unwrap_or(address);
+    let head = address.get(..FINGERPRINT_HEAD).unwrap_or(address);
     let tail = address
-        .get(address.len().saturating_sub(FINGERPRINT_LEN)..)
+        .get(address.len().saturating_sub(FINGERPRINT_TAIL)..)
         .unwrap_or_default();
     format!("{head}…{tail}")
 }
@@ -1516,22 +1376,20 @@ fn is_token_char(c: char) -> bool {
 }
 
 /// A run of letters, digits, `-` and `…`: a UUID keeps its first [`UUID_KEPT`] characters, a
-/// fingerprint the app wrote with 6 leading characters keeps [`FINGERPRINT_LEN`], and each word
-/// in it goes through [`redact_word`].
+/// fingerprint the app wrote stays as it is, and each word in it goes through [`redact_word`].
 fn redact_token(run: &str, _before: Option<char>) -> Option<String> {
     if is_uuid(run) {
         return Some(format!("{}…", run.get(..UUID_KEPT).unwrap_or_default()));
     }
     if let Some((head, tail)) = run.split_once('…') {
         let app_fingerprint = (5..=12).contains(&head.len())
-            && tail.len() == FINGERPRINT_LEN
+            && tail.len() == FINGERPRINT_TAIL
             && head
                 .bytes()
                 .chain(tail.bytes())
                 .all(|b| b.is_ascii_alphanumeric());
         if app_fingerprint {
-            let kept = head.get(..FINGERPRINT_LEN).unwrap_or(head);
-            return Some(format!("{kept}…{tail}"));
+            return None;
         }
     }
     let rewritten = rewrite_runs(
@@ -1920,7 +1778,7 @@ mod tests {
         assert!(line.len() <= 4096);
         assert_eq!(
             redact_urls("x ab:///ab://node.example/v2 y"),
-            "x ab:///ab://[host] y"
+            "x ab:///ab://node.example y"
         );
     }
 
@@ -1997,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn host_fields_are_redacted_but_named() {
+    fn host_fields_are_kept() {
         let line = ring_line(
             &record(
                 "relay connected",
@@ -2012,9 +1870,111 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                ": relay connected relay=[redacted] peer_relay=[redacted] node=[redacted]\n"
+                ": relay connected relay=epicbox.example peer_relay=relay.example:443 \
+                 node=https://node.example:3413\n"
             ),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn hosts_and_reasons_are_kept_in_fields() {
+        let line = ring_line(
+            &record(
+                "mailbox lost",
+                vec![
+                    ("mailbox_host", "mail.example.com:443".to_owned()),
+                    ("reason", "dns lookup of relay.example failed".to_owned()),
+                    ("loss", "connect:dns".to_owned()),
+                    ("group", "3".to_owned()),
+                    ("up_s", "42".to_owned()),
+                    ("lepic_version", "0.6.7".to_owned()),
+                    ("amount", "5".to_owned()),
+                ],
+            ),
+            fixed_clock(),
+            4096,
+        );
+        assert!(
+            line.ends_with(
+                ": mailbox lost mailbox_host=mail.example.com:443 \
+                 reason=dns lookup of relay.example failed loss=connect:dns group=3 up_s=42 \
+                 lepic_version=0.6.7 amount=[redacted]\n"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn node_rejection_and_hold_off_fields_are_kept() {
+        let line = ring_line(
+            &record(
+                "node rejected the call",
+                vec![
+                    ("method", "push_transaction".to_owned()),
+                    ("kind", "internal error".to_owned()),
+                    ("reason", "duplicate".to_owned()),
+                    ("hold_s", "600".to_owned()),
+                    ("text", "Failed to update pool: Low fee".to_owned()),
+                ],
+            ),
+            fixed_clock(),
+            4096,
+        );
+        assert!(
+            line.ends_with(
+                ": node rejected the call method=push_transaction kind=internal error \
+                 reason=duplicate hold_s=600 text=[redacted]\n"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_loss_that_is_no_code_is_redacted() {
+        for (value, kept) in [
+            ("closed_by_server", true),
+            ("connect:refused", true),
+            ("tls", true),
+            (
+                "esWWbPq4mFMqGXZ2nN1P9P2uGFZnTtM4axHwHrrcmVdTbixBK3oa",
+                false,
+            ),
+            ("relay.example", false),
+            ("connect:dns:extra", false),
+            ("Connect:dns", false),
+            ("connect:", false),
+            ("", false),
+            ("abcdefghijklmnopqrstuvwxyz_abcdefg", false),
+        ] {
+            let line = ring_line(
+                &record("lost", vec![("loss", value.to_owned())]),
+                fixed_clock(),
+                4096,
+            );
+            let expected = if kept { value } else { "[redacted]" };
+            assert!(line.ends_with(&format!(" loss={expected}\n")), "{line}");
+        }
+    }
+
+    #[test]
+    fn secrets_stay_redacted_next_to_kept_hosts() {
+        let text = redact_text(
+            "post to https://user:pw@relay.example:443/v2?token=abc failed, password=hunter2, \
+             sent 1.5 EPIC, mail bob@example.com",
+        );
+        assert_eq!(
+            text,
+            "post to https://relay.example:443, password=[redacted], \
+             sent [amount], mail [email]"
+        );
+        let phrase = "abandon ability able about above absent absorb abstract absurd";
+        assert_eq!(redact_text(&format!("restore {phrase}")), "restore [words]");
+        assert_eq!(
+            redact_text(&format!(
+                r#"sent {{"id":"{SLATE_ID}","sta":"S1","participant_data":[]}}"#
+            )),
+            "sent [slate]"
         );
     }
 
@@ -2033,7 +1993,7 @@ mod tests {
             4096,
         );
         assert!(
-            line.ends_with(" slate_id=0f3b2a1c… account=paid [ip] tx_id=17\n"),
+            line.ends_with(" slate_id=0f3b2a1c… account=paid 192.0.2.4 tx_id=17\n"),
             "{line}"
         );
     }
@@ -2061,46 +2021,46 @@ mod tests {
     }
 
     #[test]
-    fn addresses_keep_only_a_fingerprint() {
+    fn addresses_keep_their_start_and_end() {
         assert_eq!(
             redact_text(&format!("send to {ADDRESS} failed")),
-            "send to esWW…K3oa@[host] failed"
+            "send to esWWbP…K3oa@epicbox.example failed"
         );
         assert_eq!(
             redact_text("from esWWbPq4mFMqGXZ2nN1P9P2uGFZnTtM4axHwHrrcmVdTbixBK3oa."),
-            "from esWW…K3oa."
+            "from esWWbP…K3oa."
         );
         assert_eq!(
             redact_text("app wrote esWn9r…K3oa@relay.example"),
-            "app wrote esWn…K3oa@[host]"
+            "app wrote esWn9r…K3oa@relay.example"
         );
         assert_eq!(
             redact_text(&format!("listening on {ONION}.onion")),
-            "listening on abcd…uvwx.onion"
+            "listening on abcdef…uvwx.onion"
         );
         assert_eq!(
             redact_text(&format!("http://{ONION}.onion/v2/foreign")),
-            "http://abcd…uvwx.onion"
+            "http://abcdef…uvwx.onion"
         );
         assert_eq!(
             redact_text(&format!("tor at {ONION}.onion:9050")),
-            "tor at [host]"
+            "tor at abcdef…uvwx.onion:9050"
         );
         assert_eq!(
             redact_text(&format!("pay {SLATEPACK_ADDRESS} now")),
-            "pay epic1qpzr…4khc now"
+            "pay epic1qpzry9…4khc now"
         );
     }
 
     #[test]
-    fn urls_keep_only_their_scheme() {
+    fn urls_keep_scheme_host_and_port() {
         assert_eq!(
             redact_text("GET https://user:pw@node.example:3413/v2/foreign?id=1 failed"),
-            "GET https://[host] failed"
+            "GET https://node.example:3413 failed"
         );
         assert_eq!(
             redact_text("relay wss://[2001:db8::7]:443/ws"),
-            "relay wss://[host]"
+            "relay wss://[2001:db8::7]:443"
         );
         assert_eq!(
             redact_text("node http://127.0.0.1:3413/v2/owner up"),
@@ -2113,22 +2073,22 @@ mod tests {
     }
 
     #[test]
-    fn ip_addresses_and_host_names_are_removed() {
+    fn ip_addresses_and_host_names_are_kept() {
         assert_eq!(
             redact_text("connect to 192.0.2.7:3415 refused"),
-            "connect to [ip] refused"
+            "connect to 192.0.2.7:3415 refused"
         );
         assert_eq!(
             redact_text("address = 192.0.2.5, port = 50322"),
-            "address = [ip], port = [redacted]"
+            "address = 192.0.2.5, port = [redacted]"
         );
         assert_eq!(
             redact_text("peers 2001:db8::1, [2001:db8::2]:443 and ::ffff:192.0.2.9"),
-            "peers [ip], [ip] and [ip]"
+            "peers 2001:db8::1, [2001:db8::2]:443 and ::ffff:192.0.2.9"
         );
         assert_eq!(
             redact_text("lookup of relay.example failed: 'epicbox.example'"),
-            "lookup of [host] failed: '[host]'"
+            "lookup of relay.example failed: 'epicbox.example'"
         );
         for kept in [
             "proxy 127.0.0.1:9050 and localhost:3413",
@@ -2153,7 +2113,7 @@ mod tests {
         }
         assert_eq!(
             redact_text("lookup of relay.example, epic.cash, node.de and state.refresh:3413"),
-            "lookup of [host], [host], [host] and [host]"
+            "lookup of relay.example, epic.cash, node.de and state.refresh:3413"
         );
         // Long runs that are no path, and blobs inside a path, still go.
         assert_eq!(redact_text(&format!("a{}", "Zl0".repeat(30))), "[redacted]");
@@ -2343,7 +2303,7 @@ mod tests {
         let bundle = stored(dir.path());
         assert!(
             bundle.contains(
-                " dart: sent [amount] to esWW…K3oa@[host] via [ip] pin [redacted] tag=send\n"
+                " dart: sent [amount] to esWWbP…K3oa@epicbox.example via 192.0.2.8:443 pin [redacted] tag=send\n"
             ),
             "{bundle}"
         );
@@ -2364,8 +2324,9 @@ mod tests {
 
         let bundle = stored(dir.path());
         assert!(
-            bundle
-                .contains(": node call failed error=node at [ip] refused the wallet in ~/.lepic\n"),
+            bundle.contains(
+                ": node call failed error=node at 192.0.2.10:3413 refused the wallet in ~/.lepic\n"
+            ),
             "{bundle}"
         );
     }

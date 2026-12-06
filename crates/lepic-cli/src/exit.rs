@@ -226,8 +226,9 @@ pub enum CliError {
     /// the chain took the send first. The recovery's two entries are cancelled.
     #[error("the recovery of transaction {tx_id} failed: {error}")]
     RecoveryFailed { tx_id: u32, error: String },
-    /// A cancel of a send the node took: only a recovery spends its inputs again.
-    #[error("transaction {tx_id} is posted, so it is not cancelled")]
+    /// A cancel of a send that left the wallet, pushed to the node or a signed invoice payment:
+    /// only a recovery spends its inputs again.
+    #[error("transaction {tx_id} left the wallet, so it is not cancelled")]
     PostedSend { tx_id: u32 },
     #[error("start height {start} is above the node's tip {tip}")]
     StartAboveTip { start: u64, tip: u64 },
@@ -683,7 +684,9 @@ fn wallet_kind(error: &WalletError) -> ErrorKind {
         | WalletError::ForeignDatabase
         | WalletError::Store(StoreError::SchemaTooNew { .. } | StoreError::DamagedKept { .. })
         | WalletError::RestoreScanRequired => ErrorKind::WalletState,
-        WalletError::Node(_) | WalletError::Implausible(_) => ErrorKind::Node,
+        WalletError::Node(_) | WalletError::Implausible(_) | WalletError::PoolUnread { .. } => {
+            ErrorKind::Node
+        }
         WalletError::UnknownTransaction(_)
         | WalletError::Account(AccountError::UnknownLabel | AccountError::UnknownAccount(_)) => {
             ErrorKind::NotFound
@@ -692,7 +695,7 @@ fn wallet_kind(error: &WalletError) -> ErrorKind {
         | WalletError::WalletSeedFile(_)
         | WalletError::Account(_)
         | WalletError::Transition(_)
-        | WalletError::PartnerPosted { .. }
+        | WalletError::NeedsSpendBack(_)
         | WalletError::OnChain(_)
         | WalletError::InPool(_)
         | WalletError::RecoveryOpen(_)
@@ -988,6 +991,7 @@ mod tests {
             (
                 FinalizeError::NotPosted {
                     tx_id: lepic_store::TxId(1),
+                    needs_spend_back: true,
                     source: NodeError::Timeout,
                 }
                 .into(),
@@ -1193,6 +1197,7 @@ mod tests {
     fn the_chain_lists_each_cause_once() {
         let error = CliError::Finalize(FinalizeError::NotPosted {
             tx_id: lepic_store::TxId(3),
+            needs_spend_back: true,
             source: NodeError::Timeout,
         });
         assert_eq!(

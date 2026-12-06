@@ -964,3 +964,40 @@ async fn a_client_to_other_computers_does_not_reach_a_wallet_on_this_one() {
     assert_eq!(reply.as_text(), Some(S2));
     listener.shutdown().await;
 }
+
+async fn exchange_with(address: std::net::IpAddr, port: u16) -> String {
+    let mut stream = TcpStream::connect((address, port)).await.unwrap();
+    stream
+        .write_all(check_version_request().as_bytes())
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// An internet listener is one dual-stack socket: it answers over IPv6 and over IPv4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internet_listener_answers_over_ipv6_and_ipv4() {
+    let settings = ListenSettings::new(
+        Exposure::Internet,
+        0,
+        lepic_legacy_rpc::testing::listen_limits(),
+    );
+    let listener = listen(settings, handler(None)).await.unwrap();
+    let port = listener.local_addr().port();
+    if listener.local_addr().is_ipv6() {
+        for address in [
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ] {
+            let answer = answer_body(&exchange_with(address, port).await);
+            assert!(answer["result"].is_object(), "{address}: {answer}");
+        }
+    } else {
+        eprintln!("skipped the IPv6 half: this host has no IPv6, the listener fell back to IPv4");
+        let answer = answer_body(&exchange_with(std::net::Ipv4Addr::LOCALHOST.into(), port).await);
+        assert!(answer["result"].is_object(), "{answer}");
+    }
+    listener.shutdown().await;
+}

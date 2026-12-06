@@ -26,11 +26,11 @@ use crate::api::error::{WalletError, WalletErrorKind};
 use crate::api::runtime::LepicRuntime;
 use crate::api::secret_store::AppSecretStore;
 use crate::api::types::{
-    Chain, FeeEstimate, FinalizedTx, InboxReport, KernelLocation, LegacyImport, ListenerEvent,
-    ListingDrain, ListingRef, NodeRoute, NodeTip, Poller, ReceivedSlate, RefreshProgress,
-    RelayCancelOutcome, ScanProgress, SelfSendRequest, SelfSentTx, SendOptions, SentTx, Slate,
-    SlateInfo, SlateWire, TransactionDetails, UrSlateProgress, WalletConfig, WalletEvent,
-    WalletOutput, WalletSummary,
+    CancelOutcome, Chain, FeeEstimate, FinalizedTx, InboxReport, KernelLocation, LegacyImport,
+    ListenerEvent, ListingDrain, ListingRef, NodeRoute, NodeTip, Poller, Propagation,
+    ReceivedSlate, RecoverResult, RefreshProgress, RelayCancelOutcome, ScanProgress,
+    SelfSendRequest, SelfSentTx, SendOptions, SentTx, Slate, SlateInfo, SlateWire,
+    TransactionDetails, UrSlateProgress, WalletConfig, WalletEvent, WalletOutput, WalletSummary,
 };
 use crate::boundary::{Boundary, end_stream, guard, guard_or, spawn_listener};
 use crate::frb_generated::StreamSink;
@@ -885,6 +885,27 @@ impl EpicWallet {
         .await
     }
 
+    /// Sets how the wallet pushes its transactions from now on: the finalizes and pushes the
+    /// app asks for, a send to self, and the pushes the wallet makes on its own (a payment or
+    /// answer it finalizes as it arrives, the push again of one the node does not hold, a spend
+    /// back). [`Propagation::Stem`] when the wallet opens; LEPIC stores nothing, so the app sets
+    /// it again after each open. A push under way keeps its own.
+    #[frb(sync)]
+    pub fn set_push_propagation(&self, propagation: Propagation) {
+        self.boundary().guard_or("set_push_propagation", (), || {
+            self.session.set_push_propagation(propagation.engine());
+        });
+    }
+
+    /// How the wallet pushes its transactions, as [`EpicWallet::set_push_propagation`] set it.
+    #[frb(sync)]
+    pub fn push_propagation(&self) -> Propagation {
+        self.boundary()
+            .guard_or("push_propagation", Propagation::Stem, || {
+                Propagation::from_engine(self.session.push_propagation())
+            })
+    }
+
     /// Every output of the default account, spent ones included, ordered by commitment, from
     /// the store alone. The values of the outputs in each `category` add up to that part of
     /// `summary(refresh: false)`; refresh first for the node's view.
@@ -1034,7 +1055,8 @@ impl EpicWallet {
     }
 
     /// `summary(refresh: true)` as a stream: a first event at 0 percent, then one with
-    /// `summary` set at 100. A failure ends the stream with its [`WalletError`] as the stream's
+    /// `summary` set at 100. Its `skipped_payments` above zero says the refresh was partial:
+    /// node lookups for those payments failed, and a later refresh decides them. A failure ends the stream with its [`WalletError`] as the stream's
     /// error, after the first event.
     pub async fn refresh(&self, progress: StreamSink<RefreshProgress>) {
         let sink = progress.clone();
@@ -1046,9 +1068,14 @@ impl EpicWallet {
                     summary: None,
                 });
                 let summary = session.refresh().await?;
+                let message = if summary.skipped_payments > 0 {
+                    "some payments could not be checked; refresh again"
+                } else {
+                    "up to date"
+                };
                 let _ = progress.add(RefreshProgress {
                     percent: 100,
-                    message: "up to date".to_owned(),
+                    message: message.to_owned(),
                     summary: Some(summary),
                 });
                 Ok(())
@@ -1075,14 +1102,19 @@ impl EpicWallet {
     ///
     /// With `delete_unconfirmed` the scan also runs the repair of `epic-wallet scan
     /// --delete_unconfirmed` and always starts from the beginning of the chain, so
-    /// `start_height` must be `None`. Every output locked by a transaction in progress that is
-    /// found unspent on chain is unlocked, and every output not on chain yet is deleted; the
-    /// transactions they belong to are cancelled as `cancel_transaction` cancels them. That
-    /// includes sends waiting for an answer and payments signed but not yet confirmed: a
-    /// payment already on its way may then fail. If one is still mined, its output is not lost,
-    /// but it stays hidden until the next scan finds it. The repair covers only the outputs
-    /// that were locked or unconfirmed when the scan started; sends and receives made while it
-    /// runs are left alone.
+    /// `start_height` must be `None`. The scan first ends what the chain decides, as a refresh
+    /// does. Each payment still open is then cancelled as `cancel_transaction` cancels it: one
+    /// the node's pool holds stays open, and a posted one the pool no longer holds is spent back
+    /// as `recover_transaction` does. That includes sends waiting for an answer and payments
+    /// signed but not yet confirmed: a payment already on its way may then fail. If one is
+    /// still mined, its output is not lost, but it stays hidden until the next scan finds it.
+    /// The repair covers only the payments that were open when the scan started; sends and
+    /// receives made while it runs are left alone.
+    ///
+    /// A scan from the beginning of the chain, with or without `delete_unconfirmed`, puts a
+    /// `ScanReport` in its last event's `result.report`: the value on chain and each payment
+    /// still open, with what the scan did to it. Without `delete_unconfirmed` the payments are
+    /// only listed.
     ///
     /// Every page of outputs is stored as it is scanned, so a cancelled or failed scan leaves
     /// the wallet consistent, with what it found so far stored. The next scan with the same
@@ -1271,24 +1303,43 @@ impl EpicWallet {
         .await
     }
 
-    /// Cancels a transaction that was not posted and unlocks its outputs. Cancelling an
-    /// invoice this wallet issued withdraws it.
+    /// Cancels a transaction that was not pushed to the node and unlocks its outputs, and says
+    /// how it ended: cancelled now, cancelled already, or closed as cancelled because another
+    /// wallet on the phrase spent an input of it. Cancelling an invoice this wallet issued
+    /// withdraws it. A `Finalized` send never pushed, or refused by the node's pool at every
+    /// push, stays cancellable; its kernel is still watched.
     ///
-    /// Fails with `OnChain` or `InPool` when the node's chain or pool holds the kernel of a
-    /// finalized transaction, and with `NodeUnreachable` when the node cannot be asked.
-    pub async fn cancel_transaction(&self, tx_id: u32) -> Result<(), WalletError> {
+    /// A send pushed to the node may still be mined, so it is not cancelled: a `Posted` send,
+    /// or a `Finalized` one with a push the node took or did not answer (a timeout, an
+    /// unreachable node, an error that is not a pool refusal), fails with `NeedsSpendBack`, and
+    /// `recover_transaction` spends it back. So does a payment of an invoice once this wallet
+    /// signed it, since the issuer can post it without this wallet; an invoice payment not
+    /// yet signed is cancelled. The two entries of a send to this wallet are one
+    /// payment: once pushed, the cancel of either fails with `NeedsSpendBack` naming the
+    /// outgoing entry. `TransactionDetails.needs_spend_back` says so before the call.
+    ///
+    /// Also fails with `OnChain` or `InPool` when the node's chain or pool holds the kernel of
+    /// a finalized transaction, `PoolUnread` when the node did not answer the pool read, and
+    /// `NodeUnreachable` when the node cannot be asked or its tip is below the wallet's last
+    /// refresh. Nothing changes on a failure.
+    pub async fn cancel_transaction(&self, tx_id: u32) -> Result<CancelOutcome, WalletError> {
         self.run("cancel_transaction", |session| async move {
             session.cancel(tx_id).await
         })
         .await
     }
 
-    /// Recovers send `tx_id` once `TransactionDetails.recoverable` says it can: builds a send
-    /// to this wallet that spends the send's own inputs and pushes it, so the send can never be
-    /// mined and its coins come back. Returns the send's details, whose `recovery` the push
-    /// left `Posted`, `Uncertain` (a refresh pushes it again) or `Failed` with its `error`
-    /// when the node refused it. The recovery's two entries are ordinary self-send
-    /// transactions. The send is `Cancelled` once the recovery is `Done`; pay again only then.
+    /// Recovers send `tx_id` once `TransactionDetails.recoverable` says it can: builds a send to
+    /// this wallet that spends the send's own inputs and pushes it, so the send can never be mined
+    /// and its coins come back. Returns how it ended and the send's details, whose `recovery` the
+    /// push left `Posted`, `Uncertain` (a refresh pushes it again) or `Failed` with its `error`
+    /// when the node refused it. When another wallet on the phrase spent an input of the send,
+    /// nothing is pushed: the outcome is `SpentElsewhere` and the send is `Cancelled`. The
+    /// recovery's two entries are ordinary self-send transactions. The send is `Cancelled` once the
+    /// recovery is `Done`; pay again only then. It is the only way back for a send pushed to the
+    /// node or a signed invoice payment, which `cancel_transaction` refuses with `NeedsSpendBack`.
+    /// For a send to this wallet, either entry may be given: the outgoing entry is spent back, and
+    /// both entries are `Cancelled` once the recovery is `Done`.
     ///
     /// The recovery pays the fee of its inputs: 0.004 EPIC for one input, 0.003 for two, 0.002
     /// for three and 0.001 for four or more. Inputs worth less than the fee cannot be
@@ -1296,9 +1347,10 @@ impl EpicWallet {
     ///
     /// Fails, storing nothing, with `InPool` or `OnChain` when the node holds the send's
     /// kernel, `RecoveryOpen` while an earlier recovery of it is open, `NotRecoverable` when it
-    /// is not a recoverable send, `InvalidArgument` for an unknown transaction, and `Offline`
-    /// or `NodeUnreachable` when the node cannot be asked.
-    pub async fn recover_transaction(&self, tx_id: u32) -> Result<TransactionDetails, WalletError> {
+    /// is not a recoverable send, `InvalidArgument` for an unknown transaction, `PoolUnread`
+    /// when the node did not answer the pool read, and `Offline` or `NodeUnreachable` when the
+    /// node cannot be asked or its tip is below the wallet's last refresh.
+    pub async fn recover_transaction(&self, tx_id: u32) -> Result<RecoverResult, WalletError> {
         self.run("recover_transaction", |session| async move {
             session.recover(tx_id).await
         })
@@ -1540,6 +1592,44 @@ impl EpicWallet {
     pub fn drop_node_connections(&self) -> Result<(), WalletError> {
         self.boundary().guard("drop_node_connections", || {
             self.session.drop_node_connections()
+        })
+    }
+
+    /// Closes every relay socket of the wallet and keeps them closed until
+    /// [`EpicWallet::resume_network`]: the mailbox sessions of payments and contacts, and the
+    /// listener's. Call it when the app goes to the background and nothing waits on the relay.
+    /// The sessions, their mailboxes and the listener's subscription stay; the listener reports
+    /// `Paused` and no `Disconnected`, and the delivery loop starts no network work; a tick
+    /// already running finishes. The node
+    /// connections and tor are not paused, and a send still posts. Does nothing when already
+    /// paused or on a locked wallet; a lock ends the pause.
+    #[frb(sync)]
+    pub fn pause_network(&self) -> Result<(), WalletError> {
+        self.boundary().guard("pause_network", || {
+            self.session.pause_network();
+            Ok(())
+        })
+    }
+
+    /// Ends [`EpicWallet::pause_network`]: every relay socket connects at once, with no wait
+    /// from earlier failures, the listener reports `Connected`, and a delivery tick follows.
+    /// Does nothing when not paused or on a locked wallet.
+    #[frb(sync)]
+    pub fn resume_network(&self) -> Result<(), WalletError> {
+        self.boundary().guard("resume_network", || {
+            self.session.resume_network();
+            Ok(())
+        })
+    }
+
+    /// Closes every relay socket and dials it again at once. Call it when the network changes,
+    /// where the system may have cut a socket without a sign of it. Mail is not lost: the
+    /// mailboxes hold it for the next socket. Does nothing while paused or on a locked wallet.
+    #[frb(sync)]
+    pub fn reconnect_network(&self) -> Result<(), WalletError> {
+        self.boundary().guard("reconnect_network", || {
+            self.session.reconnect_network();
+            Ok(())
         })
     }
 

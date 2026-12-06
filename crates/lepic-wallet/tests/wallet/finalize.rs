@@ -998,9 +998,22 @@ fn fee_error_text_carries_no_amounts() {
 /// tip, then refreshed.
 fn mine_the_payment(exchange: &Exchange) {
     exchange.finalize(&exchange.s2).unwrap();
-    let kernel = exchange.sender.harness.node.pushed_transactions()[0].kernels()[0];
+    let pushed = exchange.sender.harness.node.pushed_transactions()[0].clone();
+    let kernel = pushed.kernels()[0];
     exchange.sender.harness.node.update_chain(|chain| {
         chain.tip.height = Height::new(TIP + 3);
+        // The block holds the payment's outputs with its kernel: change missing from it would
+        // read as spent by another wallet on the phrase.
+        for (index, created) in (100..).zip(pushed.outputs()) {
+            chain.outputs.push(lepic_node::mock::ChainOutput {
+                commitment: created.commitment,
+                features: created.features,
+                proof: created.proof.clone(),
+                height: Height::new(TIP + 1),
+                mmr_index: index,
+                spent: false,
+            });
+        }
         chain.kernels.push(lepic_node::LocatedKernel {
             kernel,
             height: Height::new(TIP + 1),

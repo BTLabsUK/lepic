@@ -149,7 +149,7 @@ impl Side {
     }
 
     fn cancel(&self, tx_id: TxId) -> Result<(), WalletError> {
-        self.harness.block_on(self.wallet.cancel(tx_id))
+        self.harness.block_on(self.wallet.cancel(tx_id)).map(drop)
     }
 }
 
@@ -385,9 +385,10 @@ fn a_receiver_cancel_after_answering_is_refused_once_the_chain_holds_the_payment
         matches!(error, WalletError::OnChain(id) if id == payment.receive_tx),
         "{error:?}"
     );
+    // The chain decided: the receive is confirmed, as a refresh would confirm it.
     assert_eq!(
         payment.receiver.state(payment.receive_tx),
-        TxState::Received
+        TxState::Confirmed
     );
 }
 
@@ -481,10 +482,11 @@ fn a_receiver_cancel_posted_after_the_kernel_watch_still_arrives_by_its_output()
 #[test]
 fn a_sender_cancel_of_a_finalized_send_keeps_a_watch_that_restores_its_change() {
     let payment = Payment::answered(None);
-    payment.sender.harness.node.fail_next(
-        "push_transaction",
-        MockFailure::Rejected(RejectionKind::Internal),
-    );
+    payment
+        .sender
+        .harness
+        .node
+        .fail_next("push_transaction", MockFailure::PoolRefused);
     let error = payment
         .sender
         .harness
@@ -505,6 +507,7 @@ fn a_sender_cancel_of_a_finalized_send_keeps_a_watch_that_restores_its_change() 
         .filter(|output| output.status == OutputStatus::Unconfirmed)
         .collect();
     assert_eq!(change_before.len(), 1);
+    // The node refused the push, so the send never left this wallet and is cancelled.
     payment.sender.cancel(payment.send_tx).unwrap();
     assert_eq!(payment.sender.state(payment.send_tx), TxState::Cancelled);
 
@@ -579,10 +582,11 @@ fn a_scan_that_finds_a_late_payment_after_the_kernel_watch_restores_it() {
 #[test]
 fn a_sender_cancel_mined_after_the_kernel_watch_still_restores_its_change() {
     let payment = Payment::answered(None);
-    payment.sender.harness.node.fail_next(
-        "push_transaction",
-        MockFailure::Rejected(RejectionKind::Internal),
-    );
+    payment
+        .sender
+        .harness
+        .node
+        .fail_next("push_transaction", MockFailure::PoolRefused);
     payment
         .sender
         .harness
@@ -599,6 +603,7 @@ fn a_sender_cancel_mined_after_the_kernel_watch_still_restores_its_change() {
         .filter(|output| output.status == OutputStatus::Unconfirmed)
         .collect();
     assert_eq!(change.len(), 1);
+    // The node refused the push, so the send never left this wallet and is cancelled.
     payment.sender.cancel(payment.send_tx).unwrap();
 
     // A week of blocks and more passes; the kernel is no longer looked up.
@@ -659,16 +664,12 @@ fn a_receive_past_its_ttl_is_not_expired_while_the_node_pool_holds_the_payment()
 }
 
 #[test]
-fn a_receive_past_its_ttl_is_not_expired_once_the_chain_holds_its_kernel() {
+fn a_receive_past_its_ttl_whose_kernel_is_on_chain_is_confirmed() {
     let payment = Payment::answered(Some(TTL_BLOCKS)).finalized();
     let posted = payment.posted();
-    // Only the kernel: the output lookup alone would not have seen it yet.
     payment.node().update_chain(|chain| {
-        chain.kernels.push(LocatedKernel {
-            kernel: posted.kernels()[0],
-            height: Height::new(TIP + 1),
-            mmr_index: 9,
-        });
+        chain.pool.push(posted);
+        chain.mine_block();
     });
     payment.chain_reaches(TIP + TTL_BLOCKS);
 
@@ -676,8 +677,11 @@ fn a_receive_past_its_ttl_is_not_expired_once_the_chain_holds_its_kernel() {
 
     assert_eq!(
         payment.receiver.state(payment.receive_tx),
-        TxState::Received
+        TxState::Confirmed
     );
+    let outputs = payment.receiver.outputs();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].status, lepic_store::OutputStatus::Unspent);
 }
 
 fn watch_of(payment: &Payment) -> Option<lepic_store::TxWatch> {

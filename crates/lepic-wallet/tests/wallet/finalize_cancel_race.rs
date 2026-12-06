@@ -25,15 +25,16 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use lepic_crypto::Commitment;
-use lepic_node::mock::{ChainOutput, MockFailure, MockNode};
+use lepic_legacy_slate::v3_json::V3JsonCodec;
+use lepic_node::mock::{ChainOutput, ChainState, MockFailure, MockNode};
 use lepic_node::{
     BlockHeaderInfo, LocatedKernel, NodeApi, NodeClient, NodeError, NodeVersion, OutputLocation,
-    PmmrIndices, PoolTransaction, Propagation, Tip, UnspentOutputs,
+    PmmrIndices, PoolTransaction, Propagation, RejectionKind, Tip, UnspentOutputs,
 };
 use lepic_primitives::amount::{Amount, Height};
 use lepic_primitives::params::Network;
 use lepic_primitives::tx::Transaction;
-use lepic_slate::codec::WireSlate;
+use lepic_slate::codec::{Codec as _, MediaType, WireSlate};
 use lepic_store::{
     OutputStatus, Repositories, SlateStage, StoreError, StoreKey, StoreKeys, TxId, TxState,
     WalletStore,
@@ -41,10 +42,11 @@ use lepic_store::{
 use lepic_transport::file::FILE;
 use lepic_transport::method::Method;
 use lepic_transport::transport::Destination;
-use lepic_wallet::finalize::{FinalizeError, Finalized};
+use lepic_wallet::finalize::{FinalizeError, Finalized, Posted};
+use lepic_wallet::refresh::{CancelOutcome, RefreshOutcome};
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
-use lepic_wallet::{Ports, SharedRng, StoreOpener, Wallet, WalletError};
+use lepic_wallet::{Event, Ports, SharedRng, StoreOpener, Wallet, WalletError};
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 use receive_harness::Receiver;
@@ -150,6 +152,8 @@ enum Held {
     Push,
     /// `get_unconfirmed_transactions` is answered, and the answer handed back once released.
     Pool,
+    /// `get_outputs` is answered, and the answer handed back once released.
+    Outputs,
 }
 
 /// Where a [`GatedNode`] holds the first call of one kind made after [`Gate::arm`].
@@ -226,7 +230,16 @@ impl NodeApi for GatedNode {
         &self,
         commitments: &[Commitment],
     ) -> impl Future<Output = Result<Vec<OutputLocation>, NodeError>> + Send {
-        self.inner.get_outputs(commitments)
+        let hold = self.held == Held::Outputs && self.gate.take();
+        let gate = self.gate.clone();
+        let answer = self.inner.get_outputs(commitments);
+        async move {
+            let answer = answer.await;
+            if hold {
+                gate.hold().await;
+            }
+            answer
+        }
     }
 
     fn get_unspent_outputs(
@@ -450,6 +463,11 @@ impl Drop for Race {
 
 impl Race {
     fn new(held: Held) -> Self {
+        Self::with_ttl(held, None)
+    }
+
+    /// A race on a send whose slate carries `ttl_blocks`.
+    fn with_ttl(held: Held, ttl_blocks: Option<u64>) -> Self {
         let sender = Sender::new();
         let sent = sender
             .harness
@@ -458,6 +476,7 @@ impl Race {
                 SendRequest {
                     minimum_confirmations: 1,
                     strategy: SelectionStrategy::Smallest,
+                    ttl_blocks,
                     ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
                 },
                 Delivery::Deliver {
@@ -538,7 +557,10 @@ impl Race {
     fn cancel_while_finalize_is_held(
         &self,
         until: Until,
-    ) -> (Result<Finalized, FinalizeError>, Result<(), WalletError>) {
+    ) -> (
+        Result<Finalized, FinalizeError>,
+        Result<CancelOutcome, WalletError>,
+    ) {
         self.gate.arm();
         let method = self.sender.harness.method();
         self.sender.harness.block_on(async {
@@ -553,7 +575,10 @@ impl Race {
     /// then lets the cancel go on.
     fn finalize_while_cancel_is_held(
         &self,
-    ) -> (Result<Finalized, FinalizeError>, Result<(), WalletError>) {
+    ) -> (
+        Result<Finalized, FinalizeError>,
+        Result<CancelOutcome, WalletError>,
+    ) {
         self.gate.arm();
         let method = self.sender.harness.method();
         self.sender.harness.block_on(async {
@@ -584,6 +609,18 @@ impl Race {
 
     fn pushed(&self) -> usize {
         self.sender.harness.node.pushed_transactions().len()
+    }
+
+    /// The send's S3 as the wallet stored it.
+    fn stored_s3(&self) -> lepic_slate::model::Slate {
+        let slate_id = self.sender.transactions()[0].entry.slate_id.unwrap();
+        let stored = self
+            .sender
+            .read(|repos| repos.slate(slate_id, SlateStage::Standard3))
+            .unwrap();
+        V3JsonCodec::new(Network::Floonet.params().default_base_fee())
+            .decode(&WireSlate::binary(MediaType::JSON, stored.bytes))
+            .unwrap()
     }
 
     fn has_s3(&self) -> bool {
@@ -663,14 +700,6 @@ impl Race {
     }
 }
 
-fn is_refused_transition(error: &WalletError, from: TxState) -> bool {
-    matches!(
-        error,
-        WalletError::Transition(transition)
-            if transition.from == from && transition.to == TxState::Cancelled
-    )
-}
-
 both_stores!(a_cancel_committed_while_finalize_waits_on_the_tip_keeps_the_send_cancelled);
 fn a_cancel_committed_while_finalize_waits_on_the_tip_keeps_the_send_cancelled() {
     let race = Race::new(Held::Tip);
@@ -698,7 +727,7 @@ fn a_post_while_cancel_waits_on_the_kernel_lookup_waits_and_pushes_nothing() {
     race.sender
         .harness
         .node
-        .fail_next("push_transaction", MockFailure::Unreachable);
+        .fail_next("push_transaction", MockFailure::PoolRefused);
     race.sender
         .harness
         .block_on(
@@ -707,6 +736,7 @@ fn a_post_while_cancel_waits_on_the_kernel_lookup_waits_and_pushes_nothing() {
         )
         .unwrap_err();
     assert_eq!(race.state(), TxState::Finalized);
+    // The node refused the push, so the send is still this wallet's alone to cancel.
 
     let (finalized, cancelled) = race.finalize_while_cancel_is_held();
 
@@ -740,12 +770,12 @@ fn a_cancel_while_finalize_pushes_does_not_release_inputs_the_node_took() {
                 matches!(
                     error,
                     WalletError::ChangedDuringCancel(_) | WalletError::InPool(_)
-                ) || is_refused_transition(&error, TxState::Posted),
+                ) || matches!(error, WalletError::NeedsSpendBack(id) if id == race.tx_id),
                 "{error:?}"
             );
             race.assert_posted(1);
         }
-        (Err(_), Ok(())) => race.assert_cancelled(),
+        (Err(_), Ok(_)) => race.assert_cancelled(),
         (finalized, cancelled) => panic!(
             "both or neither won: finalize {finalized:?}, cancel {cancelled:?}, state {:?}, \
              pushed {}, input {:?}",
@@ -789,6 +819,49 @@ fn a_post_while_a_refresh_reads_the_pool_is_not_pushed_again_by_the_refresh() {
     race.assert_posted(2);
 }
 
+both_stores!(a_post_just_before_the_cutoff_while_a_refresh_reads_the_pool_is_not_expired);
+fn a_post_just_before_the_cutoff_while_a_refresh_reads_the_pool_is_not_expired() {
+    const TTL: u64 = 20;
+    let race = Race::with_ttl(Held::Pool, Some(TTL));
+    race.fund_on_chain();
+    let harness = &race.sender.harness;
+    let cutoff = TIP + TTL;
+    harness
+        .node
+        .fail_next("push_transaction", MockFailure::Unreachable);
+    harness
+        .block_on(
+            race.wallet
+                .finalize(&harness.method(), &race.s2, Propagation::Stem),
+        )
+        .unwrap_err();
+    assert_eq!(race.state(), TxState::Finalized);
+    // The unanswered push no longer holds the send when the refresh at the cutoff reads it.
+    harness.pass_stem_window();
+    harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(cutoff));
+
+    // The refresh at the cutoff found the send in neither the pool nor the chain; meanwhile a
+    // post that read the tip a block before the cutoff takes the turn and pushes it, so the
+    // node holds it in its unlisted stempool.
+    race.gate.arm();
+    let (refreshed, posted) = harness.block_on(async {
+        let mut refresh = pin!(race.wallet.refresh());
+        until_reached(refresh.as_mut(), race.gate.reached.notified()).await;
+        harness
+            .node
+            .update_chain(|chain| chain.tip.height = Height::new(cutoff - 1));
+        let posted = race.wallet.post(race.tx_id, Propagation::Stem).await;
+        race.gate.release.notify_one();
+        (refresh.await, posted)
+    });
+
+    refreshed.unwrap();
+    assert_eq!(posted.unwrap(), Posted::Accepted);
+    race.assert_posted(1);
+}
+
 both_stores!(a_refresh_while_a_finalize_stores_its_send_leaves_the_first_push_to_the_finalize);
 fn a_refresh_while_a_finalize_stores_its_send_leaves_the_first_push_to_the_finalize() {
     let race = Race::new(Held::Push);
@@ -828,6 +901,11 @@ fn a_finalize_storing_one_send_does_not_stop_a_refresh_pushing_another() {
     });
     assert_eq!(race.state_of(race.tx_id), TxState::Finalized);
     assert_eq!(race.pushed(), 0);
+    // The push stamped before it went out holds the first send for one block, as a push the
+    // node may have taken.
+    harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(TIP + 1));
 
     // A second send from other funds, answered by another receiver.
     race.sender.fund(1, SPARE);
@@ -910,4 +988,379 @@ fn a_refresh_while_a_recover_stores_its_recovery_leaves_one_push() {
     refreshed.unwrap();
     recovered.unwrap();
     assert_eq!(race.pushed(), pushed + 1);
+}
+
+both_stores!(a_recovery_stored_while_a_refresh_ends_the_spent_payment_keeps_it_to_the_recovery);
+fn a_recovery_stored_while_a_refresh_ends_the_spent_payment_keeps_it_to_the_recovery() {
+    let race = Race::new(Held::Kernel);
+    race.fund_on_chain();
+    let harness = &race.sender.harness;
+    let method = harness.method();
+
+    // The payment the node refused, which the recover spends back.
+    harness
+        .node
+        .fail_next("push_transaction", MockFailure::PoolRefused);
+    let error = harness
+        .block_on(race.wallet.finalize(&method, &race.s2, Propagation::Stem))
+        .unwrap_err();
+    assert!(
+        matches!(error, FinalizeError::NotPosted { .. }),
+        "{error:?}"
+    );
+    let spend_input = |spent: bool| {
+        harness.node.update_chain(|chain| {
+            for output in &mut chain.outputs {
+                output.spent = spent;
+            }
+        });
+    };
+
+    // The refresh has applied the outputs, with the input still unspent, and looks up the
+    // kernels waiting to confirm when another wallet spends the input.
+    race.gate.arm();
+    let (recovered, refreshed) = harness.block_on(async {
+        let mut refresh = pin!(race.wallet.refresh());
+        until_reached(refresh.as_mut(), race.gate.reached.notified()).await;
+        spend_input(true);
+        // It finds the input gone and looks the kernel up before it ends the payment, while
+        // the input is back and the recover stores its recovery. The input is gone again when
+        // the refresh goes on.
+        race.gate.arm();
+        race.gate.release.notify_one();
+        until_reached(refresh.as_mut(), race.gate.reached.notified()).await;
+        spend_input(false);
+        let recovered = race.wallet.recover(race.tx_id).await;
+        spend_input(true);
+        race.gate.release.notify_one();
+        (recovered, refresh.await)
+    });
+
+    recovered.unwrap();
+    refreshed.unwrap();
+    let tx_id = race.tx_id;
+    let recoveries = race.sender.read(|repos| repos.recoveries());
+    assert!(
+        recoveries.iter().any(|recovery| recovery.tx_id == tx_id),
+        "{recoveries:?}"
+    );
+    // The recovery settles the payment; the refresh did not end it as spent elsewhere.
+    assert_ne!(race.state_of(tx_id), TxState::Cancelled);
+}
+
+/// What confirms a send outside a refresh, while the refresh waits between its output lookup
+/// and its output write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirm {
+    /// A cancel of the finalized send, which the node answers "on chain".
+    Cancel,
+    /// A re-post of the posted send, which the node answers "already on chain".
+    Repost,
+}
+
+/// What the node shows at the confirm's height once the node is back at the tip the racing
+/// refresh read and a refresh then reads the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    /// The block that mined the send, as the confirm saw it.
+    Kept,
+    /// Another block in its place, without the send's kernel or change.
+    Replaced,
+}
+
+/// A send confirmed at `TIP + 1` outside a refresh, as [`confirmed_while_a_refresh_waits`]
+/// leaves it.
+struct Raced {
+    race: Race,
+    /// The send's change.
+    change: Amount,
+    change_commitment: Commitment,
+    /// The sender's transactions after the finalize.
+    transactions: usize,
+    /// The node's chain at `TIP`, before the block that mined the send.
+    before: ChainState,
+    /// The node's chain at `TIP + 1`, with that block.
+    mined: ChainState,
+}
+
+impl Raced {
+    /// The send confirmed, its change counted and nothing else recorded.
+    fn assert_confirmed(&self) {
+        let race = &self.race;
+        assert_eq!(race.state(), TxState::Confirmed);
+        assert_eq!(race.input_status(), OutputStatus::Spent);
+        assert_eq!(race.created_outputs(), vec![OutputStatus::Unspent]);
+        assert!(
+            race.sender
+                .read(|repos| repos.other_wallet_spends())
+                .is_empty()
+        );
+        assert_eq!(race.sender.transactions().len(), self.transactions);
+        let balance = race.wallet.balance(ACCOUNT).unwrap();
+        assert_eq!(balance.total, self.change, "{balance:?}");
+        assert_eq!(
+            balance.spendable.checked_add(balance.awaiting_confirmation),
+            Ok(self.change),
+            "{balance:?}"
+        );
+        assert_eq!(balance.locked, Amount::ZERO, "{balance:?}");
+    }
+
+    /// Puts `chain` on the node and refreshes once.
+    fn refresh_on(&self, chain: &ChainState) {
+        let harness = &self.race.sender.harness;
+        harness.node.update_chain(|node| *node = chain.clone());
+        let refreshed = harness.block_on(self.race.wallet.refresh());
+        assert!(
+            matches!(refreshed, Ok(RefreshOutcome::Refreshed(_))),
+            "{refreshed:?}"
+        );
+    }
+}
+
+/// A send mined and confirmed outside a refresh, while that refresh holds its own lookup of
+/// the outputs from before the block: the refresh leaves what the confirm wrote to the next
+/// refresh. It reopens nothing, records no spend by another wallet, claims no output or
+/// payment it did not see, and the balance holds the change. The node is left at `TIP + 1`.
+fn confirmed_while_a_refresh_waits(confirm: Confirm) -> Raced {
+    let race = Race::new(Held::Outputs);
+    race.fund_on_chain();
+    let harness = &race.sender.harness;
+    if confirm == Confirm::Cancel {
+        // Unanswered, so the send stays finalized and the cancel asks the chain first.
+        harness
+            .node
+            .fail_next("push_transaction", MockFailure::Unreachable);
+    }
+    let finalized = harness.block_on(race.wallet.finalize(
+        &harness.method(),
+        &race.s2,
+        Propagation::Stem,
+    ));
+    assert_eq!(
+        finalized.is_ok(),
+        confirm == Confirm::Repost,
+        "{finalized:?}"
+    );
+    let slate = race.stored_s3();
+    let tx_id = race.tx_id;
+    let change = race
+        .sender
+        .read(|repos| repos.outputs_of_transaction(tx_id))
+        .into_iter()
+        .find(|output| output.status == OutputStatus::Unconfirmed)
+        .unwrap();
+    let transactions = race.sender.transactions().len();
+    let mut before = None;
+    harness
+        .node
+        .update_chain(|chain| before = Some(chain.clone()));
+    let before = before.unwrap();
+    let mut mined = None;
+
+    race.gate.arm();
+    let refreshed = harness.block_on(async {
+        let mut refresh = pin!(race.wallet.refresh());
+        until_reached(refresh.as_mut(), race.gate.reached.notified()).await;
+        harness.node.update_chain(|chain| {
+            support::mine_slate(chain, &slate, Height::new(TIP + 1));
+            for output in &mut chain.outputs {
+                output.spent |= slate
+                    .inputs()
+                    .iter()
+                    .any(|input| input.commitment == output.commitment);
+            }
+            chain.tip.height = Height::new(TIP + 1);
+            mined = Some(chain.clone());
+        });
+        match confirm {
+            Confirm::Cancel => {
+                let error = race.wallet.cancel(tx_id).await.unwrap_err();
+                assert!(
+                    matches!(error, WalletError::OnChain(id) if id == tx_id),
+                    "{error:?}"
+                );
+            }
+            Confirm::Repost => {
+                harness.node.fail_next(
+                    "push_transaction",
+                    MockFailure::Rejected(RejectionKind::Internal),
+                );
+                let posted = race.wallet.post(tx_id, Propagation::Stem).await.unwrap();
+                assert!(
+                    matches!(posted, Posted::AlreadyOnChain { .. }),
+                    "{posted:?}"
+                );
+            }
+        }
+        race.gate.release.notify_one();
+        refresh.await
+    });
+    let mined = mined.unwrap();
+
+    let Ok(RefreshOutcome::Refreshed(summary)) = refreshed else {
+        panic!("{refreshed:?}");
+    };
+    assert_eq!(
+        (
+            summary.confirmed_outputs,
+            summary.spent_outputs,
+            summary.confirmed_transactions
+        ),
+        (0, 0, 0),
+        "{summary:?}"
+    );
+    let raced = Raced {
+        change: change.amount,
+        change_commitment: change.id.commitment,
+        transactions,
+        before,
+        mined,
+        race,
+    };
+    raced.assert_confirmed();
+    assert_eq!(
+        raced.race.wallet.last_confirmed_height().unwrap(),
+        Some(Height::new(TIP))
+    );
+    raced
+}
+
+/// After [`confirmed_while_a_refresh_waits`], a refresh against the node back at the tip the
+/// racing refresh read, below the block, leaves it all as it is. The first refresh whose tip
+/// reaches the block judges the payment and its change by what the node holds there: the change
+/// once the block is `Kept`, or the payment reopened once it was `Replaced`.
+fn a_confirm_while_a_refresh_waits_on_its_output_lookup(confirm: Confirm, block: Block) {
+    let raced = confirmed_while_a_refresh_waits(confirm);
+    let race = &raced.race;
+
+    // The node is back at the tip the racing refresh read: it does not hold the block yet.
+    let mut events = race.wallet.subscribe();
+    raced.refresh_on(&raced.before);
+    raced.assert_confirmed();
+    for event in std::iter::from_fn(|| events.try_recv().ok()) {
+        match event {
+            Event::Transaction(_) => panic!("{event:?}"),
+            Event::Balance(balance) => assert_eq!(balance.total, raced.change, "{balance:?}"),
+            _ => {}
+        }
+    }
+
+    let reached = match block {
+        Block::Kept => raced.mined.clone(),
+        Block::Replaced => {
+            let mut replaced = raced.before.clone();
+            replaced.tip.height = Height::new(TIP + 1);
+            replaced
+        }
+    };
+    raced.refresh_on(&reached);
+    match block {
+        Block::Kept => {
+            raced.assert_confirmed();
+            assert_eq!(
+                race.wallet.last_confirmed_height().unwrap(),
+                Some(Height::new(TIP + 1))
+            );
+        }
+        Block::Replaced => {
+            assert_eq!(race.state(), TxState::Posted);
+            assert_eq!(race.input_status(), OutputStatus::Locked);
+            assert_eq!(race.created_outputs(), vec![OutputStatus::Unconfirmed]);
+            assert!(
+                race.sender
+                    .read(|repos| repos.other_wallet_spends())
+                    .is_empty()
+            );
+        }
+    }
+}
+
+// The change stored at the confirm's height is not judged by a node whose tip is below it.
+both_stores!(a_cancel_answered_on_chain_while_a_refresh_waits_keeps_the_change_below_its_block);
+fn a_cancel_answered_on_chain_while_a_refresh_waits_keeps_the_change_below_its_block() {
+    a_confirm_while_a_refresh_waits_on_its_output_lookup(Confirm::Cancel, Block::Kept);
+}
+
+both_stores!(a_repost_answered_on_chain_while_a_refresh_waits_keeps_the_change_below_its_block);
+fn a_repost_answered_on_chain_while_a_refresh_waits_keeps_the_change_below_its_block() {
+    a_confirm_while_a_refresh_waits_on_its_output_lookup(Confirm::Repost, Block::Kept);
+}
+
+// The payment is confirmed above the tip of the racing refresh and of the one after it, where
+// their kernel lookups cannot reach: neither takes it for a payment a reorganisation undid. The
+// first refresh whose tip reaches its height, with another block there, reopens it.
+both_stores!(
+    a_cancel_answered_on_chain_while_a_refresh_waits_is_reopened_once_its_block_is_replaced
+);
+fn a_cancel_answered_on_chain_while_a_refresh_waits_is_reopened_once_its_block_is_replaced() {
+    a_confirm_while_a_refresh_waits_on_its_output_lookup(Confirm::Cancel, Block::Replaced);
+}
+
+both_stores!(
+    a_repost_answered_on_chain_while_a_refresh_waits_is_reopened_once_its_block_is_replaced
+);
+fn a_repost_answered_on_chain_while_a_refresh_waits_is_reopened_once_its_block_is_replaced() {
+    a_confirm_while_a_refresh_waits_on_its_output_lookup(Confirm::Repost, Block::Replaced);
+}
+
+// A second send spends the change the confirm stored at its block's height, and is posted. A
+// refresh against the node back below that block does not take the change for gone: the second
+// send waits as it was, with no mark of inputs a reorganisation took, and so it is once the
+// node reaches the block again.
+both_stores!(a_send_of_the_change_a_cancel_confirmed_while_a_refresh_waits_waits_below_its_block);
+fn a_send_of_the_change_a_cancel_confirmed_while_a_refresh_waits_waits_below_its_block() {
+    let raced = confirmed_while_a_refresh_waits(Confirm::Cancel);
+    let race = &raced.race;
+    let harness = &race.sender.harness;
+    let other = harness
+        .block_on(race.sender.wallet.send(
+            &race.delivers,
+            SendRequest {
+                minimum_confirmations: 1,
+                strategy: SelectionStrategy::Smallest,
+                ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
+            },
+            Delivery::Deliver {
+                to: Destination::new(PEER.to_owned()),
+            },
+        ))
+        .unwrap();
+    let (s1, _) = race.sender.received().unwrap();
+    let s2 = Receiver::new(OTHER_RECEIVER_MNEMONIC, TIP + 1)
+        .receive(FILE, s1.as_text().unwrap(), None)
+        .unwrap()
+        .reply;
+    let finalized = harness
+        .block_on(
+            race.wallet
+                .finalize(&harness.method(), &s2, Propagation::Stem),
+        )
+        .unwrap();
+    assert!(finalized.pushed);
+    let waits = || {
+        assert_eq!(race.state_of(race.tx_id), TxState::Confirmed);
+        assert_eq!(race.state_of(other.tx_id), TxState::Posted);
+        let change = race
+            .sender
+            .read(|repos| repos.output(raced.change_commitment.as_bytes()))
+            .unwrap();
+        assert_eq!(change.status, OutputStatus::Locked);
+        assert!(
+            race.sender
+                .read(|repos| repos.other_wallet_spends())
+                .is_empty()
+        );
+        assert_eq!(
+            race.sender
+                .read(|repos| repos.settings_with_prefix("send.inputs_reorged.")),
+            Vec::new()
+        );
+    };
+    waits();
+
+    raced.refresh_on(&raced.before);
+    waits();
+    raced.refresh_on(&raced.mined);
+    waits();
 }

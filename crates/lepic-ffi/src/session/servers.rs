@@ -252,7 +252,7 @@ impl Session {
                 .pushed()
                 .set_contacts(slot.current().pushed().contacts());
             let old = slot.replace(transport.clone());
-            old.pushed().clear();
+            old.pushed().close();
             old.detach();
             self.pushed
                 .epoch
@@ -284,8 +284,8 @@ impl Session {
                     &self.runtime,
                     (config, &self.tuning),
                     self.network,
-                    &self.relay_tor,
-                    &self.onion_routes,
+                    (&self.relay_tor, &self.onion_routes),
+                    &self.net_pause,
                 )?
                 .ok_or_else(|| invalid("epicbox domain is empty"))?;
                 Ok(Some((slot, transport)))

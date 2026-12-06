@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use lepic_keychain::proof::create_output;
 use lepic_keychain::{Identifier, Keychain, ProofBuilder, SwitchCommitment};
-use lepic_node::mock::{ChainOutput, ChainState, MockNode};
+use lepic_node::mock::{ChainOutput, ChainState, MockFailure, MockNode};
 use lepic_node::{
     CallPolicy, LocatedKernel, NodeError, NodeVersion, RetryPolicy, RpcTransport, Tip,
 };
 use lepic_primitives::amount::Height;
 use lepic_primitives::hash::Hash;
 use lepic_primitives::params::Network;
+use lepic_wallet::selection::Commitment;
 
 use crate::api::error::{WalletError, WalletErrorKind};
 
@@ -130,7 +131,7 @@ impl MockBackend {
         reply
     }
 
-    pub(crate) fn node_label(&self) -> &str {
+    pub(crate) fn node_label(&self) -> std::borrow::Cow<'_, str> {
         self.node.node_label()
     }
 
@@ -165,6 +166,72 @@ impl MockBackend {
 
     pub(crate) fn lose_next_post_reply(&self) {
         self.lose_post_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Mines `count` blocks above the tip, each taking what the pool holds that the chain can
+    /// spend; a stem push is fluffed first.
+    pub(crate) fn mine(&self, count: u64) {
+        self.node.update_chain(|chain| {
+            chain.mine_blocks(count);
+        });
+    }
+
+    /// The next push gets `failure` instead of the node's answer.
+    pub(crate) fn fail_next_push(&self, failure: MockFailure) {
+        self.node.fail_next("push_transaction", failure);
+    }
+
+    /// Every push gets `failure` instead of the node's answer, until `None`.
+    pub(crate) fn fail_pushes(&self, failure: Option<MockFailure>) {
+        match failure {
+            Some(failure) => self.node.fail_every("push_transaction", failure),
+            None => self.node.stop_failing("push_transaction"),
+        }
+    }
+
+    /// Every kernel lookup fails with an HTTP 500, as a node that cannot answer one, until
+    /// `failing` is false.
+    pub(crate) fn set_kernel_lookups_failing(&self, failing: bool) {
+        if failing {
+            self.node
+                .fail_every("get_kernel", MockFailure::HttpStatus(500));
+        } else {
+            self.node.stop_failing("get_kernel");
+        }
+    }
+
+    /// Pushes the chain refuses as invalid are answered as before, but dropping the mock no
+    /// longer panics on them.
+    pub(crate) fn expect_invalid_pushes(&self) {
+        self.node.expect_invalid_pushes();
+    }
+
+    /// Marks the chain's output `commitment` spent, as another wallet on the same phrase does.
+    /// The node then refuses a push that spends it, which the test expects.
+    pub(crate) fn spend_output(&self, commitment: &Commitment) -> Result<(), WalletError> {
+        let mut found = false;
+        self.node.update_chain(|chain| {
+            for output in &mut chain.outputs {
+                if output.commitment == *commitment {
+                    output.spent = true;
+                    found = true;
+                }
+            }
+        });
+        if !found {
+            return Err(invalid("output: the chain does not hold it"));
+        }
+        self.node.expect_invalid_pushes();
+        Ok(())
+    }
+
+    /// Whether a push the node takes waits in its pool, and a stem push in its stempool until
+    /// the next block, as a real node; off, a push changes nothing until it is mined by hand.
+    pub(crate) fn set_node_pools(&self, on: bool) {
+        self.node.update_chain(|chain| {
+            chain.pool_pushes = on;
+            chain.stem_pushes = on;
+        });
     }
 
     pub(crate) fn height(&self) -> u64 {

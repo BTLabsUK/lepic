@@ -59,6 +59,10 @@ pub const CALL_PATIENCE: Duration = Duration::from_secs(120);
 /// 10 EPIC.
 pub const FUNDING: u64 = 1_000_000_000;
 
+/// Past the wallet's stem window: for 300 s after a push that was not refused, the wallet counts
+/// the transaction as held by the node's stempool, so a cancel or spend back answers `in_pool`.
+pub const PAST_STEM_WINDOW: Duration = Duration::from_secs(301);
+
 /// The mailboxes `lepic-config.toml` ships, as `mailbox list` names them.
 pub const SHIPPED_MAILBOXES: [&str; 3] = [
     "epicbox.btlabs.uk",
@@ -247,7 +251,7 @@ impl RpcTransport for GatedNode {
         self.node.post(endpoint, body).await
     }
 
-    fn node_label(&self) -> &str {
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
         self.node.node_label()
     }
 }

@@ -37,15 +37,16 @@ lepic-telemetry = { path = "crates/lepic-telemetry" }
 # The secp256k1-zkp wrapper is a vendored copy with upstream backports and build fixes,
 # recorded in third_party/epic_secp256k1zkp/PATCHES.md (ADR 0010).
 epic_secp256k1zkp = { path = "third_party/epic_secp256k1zkp", default-features = false, features = ["bullet-proof-sizing"] }
+socket2 = { version = "0.6", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
-rustls = { version = "0.23.45", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
-hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "http1", "tls12"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
 http-body-util = { version = "0.1.5", default-features = false }
 webpki-roots = { version = "1.0.9", default-features = false }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 futures-util = { version = "0.3.34", default-features = false }
 tower-service = { version = "0.3.3", default-features = false }
 serde = { version = "1.0.229", default-features = false }

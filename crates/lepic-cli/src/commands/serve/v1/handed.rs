@@ -40,6 +40,9 @@ struct Handed {
     expect: Vec<String>,
     #[serde(default)]
     message: Option<String>,
+    /// A payment this finishes is pushed by Fluff.
+    #[serde(default)]
+    fluff: bool,
 }
 
 /// How the item came in, so an answer goes back the same way.
@@ -495,10 +498,10 @@ pub(super) async fn open<H: Host>(
         Some(Stage::S1) => receive(service, read, form, body.message).await,
         Some(Stage::I1) => park(service, read, text).await,
         // The answer to our own invoice moves no coin of ours; finishing a send does.
-        Some(Stage::I2) => finish(service, read).await,
+        Some(Stage::I2) => finish(service, read, body.fluff).await,
         Some(Stage::S2) => {
             request.require(Role::Full)?;
-            finish(service, read).await
+            finish(service, read, body.fluff).await
         }
         Some(Stage::S3 | Stage::I3) => Err(Problem::conflict(
             "nothing_to_open",
@@ -645,8 +648,9 @@ async fn park<H: Host>(service: &Service<'_, H>, read: Read, text: String) -> Re
     })
 }
 
-/// Finishes one of this wallet's payments with the answer it was handed, and posts it.
-async fn finish<H: Host>(service: &Service<'_, H>, read: Read) -> Reply {
+/// Finishes one of this wallet's payments with the answer it was handed, and posts it by Fluff
+/// when `fluff` is set, else by the wallet's propagation.
+async fn finish<H: Host>(service: &Service<'_, H>, read: Read, fluff: bool) -> Reply {
     let id = read.slate.as_ref().map(|slate| slate.id().to_string());
     let before = match &id {
         Some(id) => payments::object(service, id).await?,
@@ -665,7 +669,7 @@ async fn finish<H: Host>(service: &Service<'_, H>, read: Read) -> Reply {
     let report = Box::pin(crate::commands::finalize_slate(
         &service.held,
         &read.wire,
-        false,
+        fluff,
     ))
     .await
     .map_err(Problem::from)?;

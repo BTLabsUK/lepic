@@ -320,6 +320,13 @@ pub enum WalletErrorKind {
     /// mined again. Nothing was spent elsewhere. `repost_transaction` tries now, and a cancel
     /// gives up.
     InputsReorged,
+    /// The transaction left the wallet, posted or a paid invoice, and the node's pool does not hold
+    /// it, so the chain may still mine it: a cancel cannot end it. `recover_transaction` spends its
+    /// inputs back to this wallet; the send ends once that is mined.
+    NeedsSpendBack,
+    /// The node did not answer the read of its transaction pool, so a transaction it may hold
+    /// is not cancelled. Nothing changed; try again once the node answers.
+    PoolUnread,
 }
 
 impl WalletErrorKind {
@@ -445,6 +452,8 @@ impl WalletErrorKind {
             Self::DamagedKept => 124,
             Self::EarlierEpic1Address => 125,
             Self::InputsReorged => 126,
+            Self::NeedsSpendBack => 127,
+            Self::PoolUnread => 128,
         }
     }
 }
@@ -584,8 +593,7 @@ fn engine_kind(error: &lepic_wallet::WalletError) -> WalletErrorKind {
         | E::Account(_)
         | E::UnknownTransaction(_)
         | E::Transition(_)
-        | E::MinimumConfirmationsOutOfRange { .. }
-        | E::PartnerPosted { .. } => WalletErrorKind::InvalidArgument,
+        | E::MinimumConfirmationsOutOfRange { .. } => WalletErrorKind::InvalidArgument,
         E::WalletExists => WalletErrorKind::WalletAlreadyExists,
         E::NoWallet => WalletErrorKind::WalletNotFound,
         E::WrongPassword => WalletErrorKind::WrongPassword,
@@ -603,6 +611,8 @@ fn engine_kind(error: &lepic_wallet::WalletError) -> WalletErrorKind {
         E::SecretVault(_) | E::SecretStore(_) => WalletErrorKind::SecretStore,
         // The node reported a chain position the wallet does not believe.
         E::Implausible(_) | E::Node(_) => WalletErrorKind::NodeUnreachable,
+        E::PoolUnread { .. } => WalletErrorKind::PoolUnread,
+        E::NeedsSpendBack(_) => WalletErrorKind::NeedsSpendBack,
         E::RestoreScanRequired => WalletErrorKind::RestoreScanRequired,
         E::ChangedDuringCancel(_) => WalletErrorKind::ChangedDuringCancel,
         E::OnChain(_) => WalletErrorKind::OnChain,
@@ -1143,6 +1153,8 @@ mod tests {
             (K::DamagedKept, 124),
             (K::EarlierEpic1Address, 125),
             (K::InputsReorged, 126),
+            (K::NeedsSpendBack, 127),
+            (K::PoolUnread, 128),
         ];
         for (kind, code) in expected {
             assert_eq!(kind.code(), code, "{kind:?}");
@@ -1244,6 +1256,14 @@ mod tests {
             (E::InPool(tx), WalletErrorKind::InPool),
             (E::RecoveryOpen(tx), WalletErrorKind::RecoveryOpen),
             (E::NotRecoverable(tx), WalletErrorKind::NotRecoverable),
+            (E::NeedsSpendBack(tx), WalletErrorKind::NeedsSpendBack),
+            (
+                E::PoolUnread {
+                    tx_id: tx,
+                    error: lepic_node::NodeError::Timeout,
+                },
+                WalletErrorKind::PoolUnread,
+            ),
             (
                 E::Node(lepic_node::NodeError::Timeout),
                 WalletErrorKind::NodeUnreachable,
@@ -1265,6 +1285,7 @@ mod tests {
             (
                 FinalizeError::NotPosted {
                     tx_id,
+                    needs_spend_back: true,
                     source: source(),
                 },
                 WalletErrorKind::NotPosted,

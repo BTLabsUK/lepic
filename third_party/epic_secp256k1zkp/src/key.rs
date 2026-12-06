@@ -16,7 +16,7 @@
 //! # Public and secret keys
 
 use arrayvec::ArrayVec;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::marker;
 
@@ -399,8 +399,8 @@ mod test {
     use super::super::{ContextFlag, Secp256k1};
     use super::{PublicKey, SecretKey};
 
-    use self::rand_core::impls;
-    use rand::{RngCore, rng};
+    use self::rand_core::{Infallible, TryRng, utils};
+    use rand::rng;
 
     use crate::key::ONE_KEY;
     use std::slice::from_raw_parts;
@@ -624,17 +624,18 @@ mod test {
     #[test]
     fn test_out_of_range() {
         struct BadRng(u8);
-        impl RngCore for BadRng {
-            fn next_u32(&mut self) -> u32 {
+        impl TryRng for BadRng {
+            type Error = Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Infallible> {
                 unimplemented!()
             }
-            fn next_u64(&mut self) -> u64 {
+            fn try_next_u64(&mut self) -> Result<u64, Infallible> {
                 unimplemented!()
             }
             // This will set a secret key to a little over the
             // group order, then decrement with repeated calls
             // until it returns a valid key
-            fn fill_bytes(&mut self, data: &mut [u8]) {
+            fn try_fill_bytes(&mut self, data: &mut [u8]) -> Result<(), Infallible> {
                 let group_order: [u8; 32] = [
                     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                     0xff, 0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2,
@@ -644,10 +645,8 @@ mod test {
                 data.copy_from_slice(&group_order[..]);
                 data[31] = self.0;
                 self.0 -= 1;
+                Ok(())
             }
-            /*fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Error> {
-                Ok(self.fill_bytes(dest))
-            }*/
         }
 
         let s = Secp256k1::new();
@@ -689,18 +688,18 @@ mod test {
     #[test]
     fn test_debug_output() {
         struct DumbRng(u32);
-        impl RngCore for DumbRng {
-            fn next_u32(&mut self) -> u32 {
+        impl TryRng for DumbRng {
+            type Error = Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Infallible> {
                 self.0 = self.0.wrapping_add(1);
-                self.0
+                Ok(self.0)
             }
-            fn next_u64(&mut self) -> u64 {
-                self.next_u32() as u64
+            fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+                self.try_next_u32().map(u64::from)
             }
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
-                impls::fill_bytes_via_next(self, dest)
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+                utils::fill_bytes_via_next_word(dest, || self.try_next_u64())
             }
-            //fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), Error> { unimplemented!() }
         }
 
         let s = Secp256k1::new();
@@ -715,18 +714,18 @@ mod test {
     #[test]
     fn test_pubkey_serialize() {
         struct DumbRng(u32);
-        impl RngCore for DumbRng {
-            fn next_u32(&mut self) -> u32 {
+        impl TryRng for DumbRng {
+            type Error = Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Infallible> {
                 self.0 = self.0.wrapping_add(1);
-                self.0
+                Ok(self.0)
             }
-            fn next_u64(&mut self) -> u64 {
-                self.next_u32() as u64
+            fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+                self.try_next_u32().map(u64::from)
             }
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
-                impls::fill_bytes_via_next(self, dest)
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+                utils::fill_bytes_via_next_word(dest, || self.try_next_u64())
             }
-            //fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), Error> { unimplemented!() }
         }
 
         let s = Secp256k1::new();

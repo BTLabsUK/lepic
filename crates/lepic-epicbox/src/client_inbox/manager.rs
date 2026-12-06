@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::client::{CancelToken, ClientContext, ClientError};
 use crate::frame::{EpicboxTxId, RelayMessageId};
+use crate::pause::{PauseWatch, Switch};
 use crate::session::{Connection, Greeting};
 
 use super::inbox::Shared;
@@ -44,6 +45,17 @@ impl Command {
 pub(super) enum End {
     Stopped,
     Drained,
+    /// A listener's session closed for the app's network switch; the connect loop holds or
+    /// dials again.
+    Switched,
+}
+
+/// How a wait without a connection ended.
+enum Waited {
+    Due,
+    /// The app paused, resumed or asked for a reconnect.
+    Switched,
+    Stopped,
 }
 
 pub(super) struct Manager {
@@ -72,14 +84,15 @@ impl Manager {
             command.fail(ClientError::Ended);
         }
         let state = match &outcome {
-            Ok(End::Stopped) => ConnectionState::Stopped,
+            // `connect_loop` dials again after a switch, so it never ends with one.
+            Ok(End::Stopped | End::Switched) => ConnectionState::Stopped,
             Ok(End::Drained) => ConnectionState::Drained,
             Err(_) => ConnectionState::Failed,
         };
         self.shared.update(|inbox| inbox.expecting = false);
         self.shared.set_state(state);
         match outcome {
-            Ok(End::Stopped) => {
+            Ok(End::Stopped | End::Switched) => {
                 info!("epicbox stopped");
                 Ok(())
             }
@@ -96,7 +109,16 @@ impl Manager {
 
     pub(super) async fn connect_loop(&mut self) -> Result<End, ClientError> {
         let mut attempt: u32 = 0;
+        // Only a listener follows the switch: a drain is one short pass the app asked for.
+        let mut pause = self.context.settings.pause.watch();
+        let listening = self.mode == Mode::Listen;
         loop {
+            if listening && pause.look() == Switch::Paused {
+                if self.hold(&mut pause).await {
+                    return Ok(End::Stopped);
+                }
+                attempt = 0;
+            }
             attempt = attempt.saturating_add(1);
             info!(
                 attempt,
@@ -109,12 +131,20 @@ impl Manager {
             let opened = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(End::Stopped),
-                opened = self.open() => opened,
+                opened = self.open(&mut pause) => opened,
             };
             let failure = match opened {
-                Ok((connection, greeting)) => {
+                Ok(None) => {
+                    attempt = 0;
+                    continue;
+                }
+                Ok(Some((connection, greeting))) => {
                     let session = Session::new(self, connection, greeting);
-                    match session.run(&mut attempt).await {
+                    match session.run(&mut attempt, &mut pause).await {
+                        Ok(End::Switched) => {
+                            attempt = 0;
+                            continue;
+                        }
                         Ok(end) => return Ok(end),
                         Err(error) => error,
                     }
@@ -143,40 +173,80 @@ impl Manager {
             });
             self.shared
                 .set_state(ConnectionState::Waiting { attempt, delay });
-            if self.wait(delay).await {
-                return Ok(End::Stopped);
+            match self.wait(delay, &mut pause).await {
+                Waited::Due => {}
+                Waited::Switched => attempt = 0,
+                Waited::Stopped => return Ok(End::Stopped),
             }
         }
     }
 
-    pub(super) async fn open(&mut self) -> Result<(Connection, Greeting), ClientError> {
+    /// Opens a connection and greets the relay. `None` when a listener saw the app's network
+    /// switch first; a connection already open is closed.
+    async fn open(
+        &mut self,
+        pause: &mut PauseWatch,
+    ) -> Result<Option<(Connection, Greeting)>, ClientError> {
         if let Some(handed) = self.carry.as_mut().and_then(|carry| carry.incoming.take()) {
             self.shared
                 .update(|inbox| inbox.relay_version = handed.greeting.version);
-            return Ok((handed.connection, handed.greeting));
+            return Ok(Some((handed.connection, handed.greeting)));
         }
+        let listening = self.mode == Mode::Listen;
         let settings = &self.context.settings;
-        let mut connection = Connection::open(
-            self.context.connector.as_ref(),
-            &settings.endpoint,
-            settings.connect_timeout,
-        )
-        .await?;
-        let greeting = connection.greet(self.mode.wallet_mode(), settings).await?;
+        let mut connection = tokio::select! {
+            biased;
+            () = pause.switched(), if listening => return Ok(None),
+            opened = Connection::open(
+                self.context.connector.as_ref(),
+                &settings.endpoint,
+                settings.connect_timeout,
+            ) => opened?,
+        };
+        let greeting = tokio::select! {
+            biased;
+            () = pause.switched(), if listening => {
+                connection.close().await;
+                return Ok(None);
+            }
+            greeted = connection.greet(self.mode.wallet_mode(), settings) => greeted?,
+        };
         self.shared
             .update(|inbox| inbox.relay_version = greeting.version);
-        Ok((connection, greeting))
+        Ok(Some((connection, greeting)))
     }
 
-    /// Sleeps for `delay` while refusing acknowledgements, which need a connection. Returns
-    /// whether the subscription was stopped.
-    pub(super) async fn wait(&mut self, delay: Duration) -> bool {
+    /// Sleeps for `delay` while refusing acknowledgements, which need a connection. The app's
+    /// network switch ends a listener's wait.
+    async fn wait(&mut self, delay: Duration, pause: &mut PauseWatch) -> Waited {
         let mut nap = pin!(sleep(delay));
+        let listening = self.mode == Mode::Listen;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Waited::Stopped,
+                () = pause.switched(), if listening => return Waited::Switched,
+                () = &mut nap => return Waited::Due,
+                Some(command) = self.commands.recv() => command.fail(ClientError::NotConnected),
+            }
+        }
+    }
+
+    /// Holds without a connection while the network is paused, refusing acknowledgements.
+    /// Returns whether the subscription was stopped.
+    async fn hold(&mut self, pause: &mut PauseWatch) -> bool {
+        self.shared.update(|inbox| inbox.expecting = false);
+        *self
+            .shared
+            .disconnect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.set_state(ConnectionState::Paused);
         loop {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return true,
-                () = &mut nap => return false,
+                () = pause.resumed() => return false,
                 Some(command) = self.commands.recv() => command.fail(ClientError::NotConnected),
             }
         }

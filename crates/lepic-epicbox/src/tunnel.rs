@@ -519,7 +519,7 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio::sync::mpsc;
     use tokio_rustls::rustls::RootCertStore;
-    use tokio_rustls::rustls::crypto::ring;
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
 
     use super::*;
 
@@ -600,7 +600,7 @@ mod tests {
 
     fn tls() -> Arc<ClientConfig> {
         Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_root_certificates(RootCertStore::empty())

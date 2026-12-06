@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use lepic_contact::{Capabilities, ContactCard, Content, MessageType, Purpose};
-use lepic_node::{NodeApi, Propagation};
+use lepic_node::NodeApi;
 use lepic_primitives::amount::Amount;
 use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_slate::model::SlateId;
@@ -811,7 +811,7 @@ where
         use lepic_epicbox::Handled;
         match self
             .wallet
-            .finalize(&file_method(), wire, Propagation::Stem)
+            .finalize(&file_method(), wire, self.wallet.push_propagation())
             .await
         {
             Ok(finalized) => {
@@ -828,7 +828,7 @@ where
             // and the message stays so the next collect finalizes it again from the stored
             // slate and posts it again, as the Epicbox inbox does.
             Err(
-                lepic_wallet::finalize::FinalizeError::NotPosted { tx_id, source }
+                lepic_wallet::finalize::FinalizeError::NotPosted { tx_id, source, .. }
                 | lepic_wallet::finalize::FinalizeError::InputsReorged { tx_id, source },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "answer from a contact finalized but not posted");
@@ -872,7 +872,7 @@ where
         use lepic_epicbox::Handled;
         match self
             .wallet
-            .finalize_invoice(&file_method(), wire, Propagation::Stem)
+            .finalize_invoice(&file_method(), wire, self.wallet.push_propagation())
             .await
         {
             Ok(finalized) => {
@@ -885,7 +885,7 @@ where
                 Ok(Handled::Stored)
             }
             Err(
-                InvoiceError::NotPosted { tx_id, source }
+                InvoiceError::NotPosted { tx_id, source, .. }
                 | InvoiceError::InputsReorged { tx_id, source },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "payment from a contact finalized but not posted");

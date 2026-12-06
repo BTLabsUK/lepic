@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use jiff::Timestamp;
 use lepic_epicbox::tunnel::OnionRoutes;
 use lepic_epicbox::{
-    ClientSettings, Domain, EpicboxAddress, Network as RelayNetwork, RelayEndpoint, Security,
-    TRANSPORT_ID,
+    ClientSettings, Domain, EpicboxAddress, Network as RelayNetwork, NetworkPause, RelayEndpoint,
+    Security, TRANSPORT_ID,
 };
 use lepic_keychain::vault::SecretName;
 use lepic_keychain::{SecretStore as _, Seed, Vault};
@@ -38,10 +38,14 @@ use lepic_wallet::legacy_history::{
 };
 use lepic_wallet::lifecycle::PhraseCheck;
 use lepic_wallet::method::{Method, MethodLookup};
-use lepic_wallet::refresh::{BalanceCategory, OutputDetails, RefreshOutcome};
+use lepic_wallet::refresh::{
+    BalanceCategory, CancelOutcome as EngineCancelOutcome, OutputDetails,
+    RecoverOutcome as EngineRecoverOutcome, RefreshOutcome,
+};
 use lepic_wallet::relay_cancel::RelayCancelResult;
 use lepic_wallet::scan::{
-    FoundDuring as EngineFoundDuring, ScanCancel, ScanOptions, ScanStart, ScanSummary,
+    FoundDuring as EngineFoundDuring, ScanCancel, ScanConflict as EngineScanConflict, ScanOptions,
+    ScanReport as EngineScanReport, ScanStart, ScanSummary,
 };
 use lepic_wallet::selection::Commitment;
 use lepic_wallet::selection::{
@@ -69,15 +73,16 @@ use crate::api::policy::Policy;
 use crate::api::runtime::{ClaimHolder, ClaimedStores, RuntimeInner};
 use crate::api::secret_store::AppSecretStore;
 use crate::api::types::{
-    CancelledReason, ChainReplaced, DeliveryState, DeliveryView, ExpiredReason, FeeEstimate,
-    FinalizedTx, FoundDuring, ImportedTx, InboxReport, KernelLocation, LegacyImport,
-    LegacyImportStatus, ListenVia, ListenerEvent, ListenerEventKind, ListingDrain, ListingRef,
-    NodePostOutcome, NodePostView, NodeRoute, NodeTip, OutputCategory, OutputStatus, ReceiptCap,
-    ReceivedSlate, RecoveryState, RelayCancelOutcome, ScanFound, ScanProgress, ScanResult,
-    SelfInputs, SelfOutputs, SelfSendRequest, SelfSentTx, SendOptions, SentTx, Slate, SlateMessage,
-    SlateStage, SlateWire, TransactionDetails, TransactionRecovery, TransportConnection,
-    TransportState, TxOrigin, TxStatus, WalletConfig, WalletEvent, WalletEventKind, WalletOutput,
-    WalletSummary,
+    CancelOutcome, CancelledReason, ChainReplaced, ConflictAction, DeliveryState, DeliveryView,
+    ExpiredReason, FeeEstimate, FinalizedTx, FoundDuring, ImportedTx, InboxReport, KernelLocation,
+    LegacyImport, LegacyImportStatus, ListenVia, ListenerEvent, ListenerEventKind, ListingDrain,
+    ListingRef, NodePostAnswer, NodePostOutcome, NodePostView, NodeRoute, NodeTip, OutputCategory,
+    OutputStatus, ReceiptCap, ReceivedSlate, RecoverOutcome, RecoverResult, RecoveryState,
+    RelayCancelOutcome, ScanConflict, ScanFound, ScanKeptReason, ScanProgress, ScanReport,
+    ScanResult, SelfInputs, SelfOutputs, SelfSendRequest, SelfSentTx, SendOptions, SentTx, Slate,
+    SlateMessage, SlateStage, SlateWire, TransactionDetails, TransactionRecovery,
+    TransportConnection, TransportState, TxOrigin, TxStatus, WalletConfig, WalletEvent,
+    WalletEventKind, WalletOutput, WalletSummary,
 };
 use crate::boundary::InFlight;
 use crate::frb_generated::StreamSink;
@@ -108,6 +113,7 @@ pub(crate) use tor::TorReport;
 pub(crate) mod in_person;
 mod invoice;
 mod mailboxes;
+mod network;
 mod pushed;
 mod servers;
 
@@ -234,6 +240,8 @@ pub(crate) struct Session {
     pub(crate) pushed: pushed::Choices,
     /// The delivery loop and the relay mode the app set for it.
     delivery: delivery::DeliveryLoop,
+    /// The app's pause of the relay sockets, which every relay client of the session carries.
+    net_pause: NetworkPause,
     /// Held by a listener while it is subscribed, so a server switch can wait for its end.
     listen_run: tokio::sync::Mutex<()>,
     /// Held for reading by every wallet call and for writing by a server switch.
@@ -432,20 +440,22 @@ fn relay_endpoint(config: &WalletConfig) -> Result<RelayEndpoint, WalletError> {
     ))
 }
 
+/// The relay transport of `config`, `None` without a relay. Its clients carry `pause`.
 fn epicbox_transport(
     runtime: &RuntimeInner,
     (config, tuning): (&WalletConfig, &Tuning),
     network: Network,
-    relay_tor: &Arc<RelayTor>,
-    onion_routes: &Arc<OnionRoutes>,
+    (relay_tor, onion_routes): (&Arc<RelayTor>, &Arc<OnionRoutes>),
+    pause: &NetworkPause,
 ) -> Result<Option<Epicbox>, WalletError> {
     if config.epicbox_domain.is_empty() {
         return Ok(None);
     }
-    let endpoint = relay_endpoint(config)?;
+    let mut settings = ClientSettings::new(relay_endpoint(config)?, tuning.relay);
+    settings.pause = pause.clone();
     if config.offline {
         return Ok(Some(Epicbox::new(
-            ClientSettings::new(endpoint, tuning.relay),
+            settings,
             relay_network(network),
             Arc::new(OfflineRelay),
         )));
@@ -453,7 +463,7 @@ fn epicbox_transport(
     #[cfg(feature = "mock")]
     if let Some(relay) = &runtime.relay {
         return Ok(Some(Epicbox::new(
-            ClientSettings::new(endpoint, tuning.relay),
+            settings,
             relay_network(network),
             Arc::clone(relay),
         )));
@@ -475,7 +485,7 @@ fn epicbox_transport(
         Arc::new(lepic_epicbox::TcpConnector::new(tls))
     };
     Ok(Some(Epicbox::new(
-        ClientSettings::new(endpoint, tuning.relay),
+        settings,
         relay_network(network),
         connector,
     )))
@@ -639,12 +649,13 @@ impl Session {
             runtime
                 .nodes
                 .client((config, &tuning), node_secret, &node_tor, &onion_routes)?;
+        let net_pause = NetworkPause::new();
         let epicbox = epicbox_transport(
             runtime,
             (config, &tuning),
             network,
-            &relay_tor,
-            &onion_routes,
+            (&relay_tor, &onion_routes),
+            &net_pause,
         )?
         .map(EpicboxSlot::new);
         let transports = session_transports(epicbox.as_ref(), &tuning, &send_tor, config.offline)?;
@@ -673,6 +684,7 @@ impl Session {
             relisten: Mutex::default(),
             pushed: pushed::Choices::default(),
             delivery: delivery::DeliveryLoop::default(),
+            net_pause,
             listen_run: tokio::sync::Mutex::default(),
             servers: tokio::sync::RwLock::default(),
             http: transports.http,
@@ -753,9 +765,11 @@ impl Session {
         self.stop_delivery();
         if let Some(epicbox) = &self.epicbox {
             // The sessions hold the relay identity, so they end with the lock.
-            epicbox.current().pushed().clear();
+            epicbox.current().pushed().close();
             epicbox.current().detach();
         }
+        // A lock ends a pause, after the sessions end so that none dials on the resume.
+        self.net_pause.resume();
         // Tor stops before the listeners it forwards to.
         self.stop_tor_for_lock();
         self.stop_http_listener();
@@ -1055,12 +1069,15 @@ impl Session {
             warn!(error = %error, "update scan after a refresh failed");
         }
         match refreshed {
-            RefreshOutcome::Refreshed(_) => {
+            RefreshOutcome::Refreshed(refreshed) => {
                 // Read from the store after the update scan, which may have stored the change
                 // of a spend made elsewhere.
                 let balance = self.engine.balance(DEFAULT_ACCOUNT)?;
                 *lock(&self.balance) = Some(balance);
-                Ok(summary(&balance, true))
+                Ok(WalletSummary {
+                    skipped_payments: refreshed.skipped_payments,
+                    ..summary(&balance, true)
+                })
             }
             RefreshOutcome::NodeBehind { .. } => self.cached().ok_or_else(|| {
                 WalletError::new(
@@ -1089,6 +1106,14 @@ impl Session {
 
     pub(crate) fn minimum_confirmations(&self) -> Result<u64, WalletError> {
         Ok(self.engine.minimum_confirmations()?)
+    }
+
+    pub(crate) fn set_push_propagation(&self, propagation: Propagation) {
+        self.engine.set_push_propagation(propagation);
+    }
+
+    pub(crate) fn push_propagation(&self) -> Propagation {
+        self.engine.push_propagation()
     }
 
     pub(crate) fn set_minimum_confirmations(&self, count: u64) -> Result<(), WalletError> {
@@ -1172,15 +1197,14 @@ impl Session {
             .iter()
             .map(|details| {
                 let entry = &details.transaction.entry;
-                let pushing = matches!(entry.state, TxState::Finalized | TxState::Posted);
-                (details.transaction.id, entry.slate_id, pushing)
+                (details.transaction.id, entry.slate_id, entry.state)
             })
             .collect();
         tokio::task::spawn_blocking(move || {
             session.store.read(|repos| {
                 wanted
                     .into_iter()
-                    .map(|(tx_id, slate_id, pushing)| {
+                    .map(|(tx_id, slate_id, state)| {
                         let delivery = match slate_id {
                             Some(payment_id) => repos.payment_delivery(payment_id)?,
                             None => None,
@@ -1188,7 +1212,7 @@ impl Session {
                         let post = repos.node_post(tx_id)?;
                         Ok::<_, lepic_wallet::WalletError>((
                             delivery.as_ref().and_then(delivery_view),
-                            post.map(|record| node_post_view(&record, pushing)),
+                            post.map(|record| node_post_view(&record, state)),
                         ))
                     })
                     .collect()
@@ -1280,7 +1304,7 @@ impl Session {
             .send_to_self(
                 self.self_send_options(minimum_confirmations),
                 request,
-                Propagation::Fluff,
+                self.engine.push_propagation(),
             )
             .await?;
         self_sent_tx(&sent)
@@ -1344,6 +1368,9 @@ impl Session {
         delete_unconfirmed: bool,
         progress: impl Fn(ScanProgress),
     ) -> Result<(), WalletError> {
+        // A scan that deletes what the chain lacks must read the whole chain, and the engine
+        // forces such a scan to start at genesis: a start height would be ignored, so it is
+        // refused rather than silently dropped.
         if delete_unconfirmed && start_height.is_some() {
             return Err(invalid(
                 "a scan with delete_unconfirmed starts from the beginning of the chain",
@@ -1373,7 +1400,7 @@ impl Session {
             options.page_size = size;
         }
         let mut events = self.engine.subscribe();
-        let scan = self.engine.scan(options, &cancel);
+        let scan = self.engine.scan_with_report(options, &cancel);
         tokio::pin!(scan);
         let result = loop {
             tokio::select! {
@@ -1387,7 +1414,7 @@ impl Session {
                 },
             }
         };
-        let summary = result?;
+        let (summary, report) = result?;
         info!(height = %summary.end_height, "scan reported");
         let mut last = scan_progress(summary.end_height.value(), summary.end_height.value(), true);
         // The engine skips a start above the tip without scanning or storing anything.
@@ -1395,7 +1422,7 @@ impl Session {
             last.message = "scan skipped: the start height is above the chain tip".to_owned();
         }
         progress(ScanProgress {
-            result: Some(scan_result(&summary)),
+            result: Some(scan_result(&summary, report.as_ref())),
             ..last
         });
         Ok(())
@@ -1543,7 +1570,7 @@ impl Session {
     /// carries `tx_id` for the caller to cancel.
     pub(crate) async fn give_up_send(&self, tx_id: TxId, mut error: WalletError) -> WalletError {
         match self.engine.cancel(tx_id).await {
-            Ok(()) => {
+            Ok(_) => {
                 info!(tx_id = %tx_id, "send cancelled, its slate was not handed over");
                 error.tx_id = None;
                 error
@@ -1610,11 +1637,11 @@ impl Session {
     async fn finalize_wire(&self, wire: &WireSlate) -> Result<FinalizedTx, WalletError> {
         let finalized = if self.is_invoice_payment(wire) {
             self.engine
-                .finalize_invoice(&self.file, wire, Propagation::Fluff)
+                .finalize_invoice(&self.file, wire, self.engine.push_propagation())
                 .await?
         } else {
             self.engine
-                .finalize(&self.file, wire, Propagation::Fluff)
+                .finalize(&self.file, wire, self.engine.push_propagation())
                 .await?
         };
         Ok(FinalizedTx {
@@ -1669,7 +1696,9 @@ impl Session {
     }
 
     pub(crate) async fn repost(&self, tx_id: u32) -> Result<(), WalletError> {
-        self.engine.post(TxId(tx_id), Propagation::Fluff).await?;
+        self.engine
+            .post(TxId(tx_id), self.engine.push_propagation())
+            .await?;
         Ok(())
     }
 
@@ -1690,9 +1719,9 @@ impl Session {
         }))
     }
 
-    pub(crate) async fn cancel(&self, tx_id: u32) -> Result<(), WalletError> {
+    pub(crate) async fn cancel(&self, tx_id: u32) -> Result<CancelOutcome, WalletError> {
         self.attach_for_notices()?;
-        Ok(self.engine.cancel(TxId(tx_id)).await?)
+        Ok(cancel_outcome(self.engine.cancel(TxId(tx_id)).await?))
     }
 
     pub(crate) async fn relay_cancel(&self, tx_id: u32) -> Result<RelayCancelOutcome, WalletError> {
@@ -1718,13 +1747,19 @@ impl Session {
         Ok(())
     }
 
-    /// Recovers the send `tx_id` and answers its details, with the recovery as its push left
-    /// it.
-    pub(crate) async fn recover(&self, tx_id: u32) -> Result<TransactionDetails, WalletError> {
+    /// Recovers the send `tx_id` and answers how it ended and its details, with the recovery
+    /// as its push left it.
+    pub(crate) async fn recover(&self, tx_id: u32) -> Result<RecoverResult, WalletError> {
         // Only a transaction of the account the binding shows is recovered.
         self.transaction(tx_id).await?;
-        self.engine.recover(TxId(tx_id)).await?;
-        self.transaction(tx_id).await
+        let outcome = match self.engine.recover(TxId(tx_id)).await? {
+            EngineRecoverOutcome::SpentElsewhere => RecoverOutcome::SpentElsewhere,
+            _ => RecoverOutcome::Recovering,
+        };
+        Ok(RecoverResult {
+            outcome,
+            transaction: self.transaction(tx_id).await?,
+        })
     }
 
     /// The transport of the relay in use.
@@ -1983,6 +2018,7 @@ impl Session {
         let epicbox = self.epicbox()?;
         let mut events = self.engine.subscribe();
         let via = lock(&self.pushed.listen_via).clone();
+        let log = pushed::ListenerLog::new(&epicbox, via.as_ref());
         // Boxed: the two futures nest the wallet's generics deeply enough to overflow the
         // compiler's layout query when held in this loop.
         let mut listen: BoxFuture<'_, Result<InboxSummary, InboxError>> = match &via {
@@ -1997,6 +2033,7 @@ impl Session {
                 event = events.recv() => match event {
                     Ok(event) => {
                         if let Some(event) = listener_event(&event) {
+                            log.note(&epicbox, &event);
                             report(event);
                         }
                     }
@@ -2079,6 +2116,7 @@ fn summary(balance: &Balance, validated_with_node: bool) -> WalletSummary {
         immature: balance.immature.value(),
         locked: balance.locked.value(),
         validated_with_node,
+        skipped_payments: 0,
     }
 }
 
@@ -2103,7 +2141,7 @@ fn scan_progress(height: u64, target_height: u64, finished: bool) -> ScanProgres
     }
 }
 
-const fn scan_result(summary: &ScanSummary) -> ScanResult {
+fn scan_result(summary: &ScanSummary, report: Option<&EngineScanReport>) -> ScanResult {
     ScanResult {
         start_height: summary.start_height.value(),
         end_height: summary.end_height.value(),
@@ -2113,6 +2151,74 @@ const fn scan_result(summary: &ScanSummary) -> ScanResult {
         revived: summary.revived,
         unlocked: summary.unlocked,
         deleted: summary.deleted,
+        report: report.map(scan_report),
+    }
+}
+
+/// The report of a scan from the start of the chain, with the default account's total.
+fn scan_report(report: &EngineScanReport) -> ScanReport {
+    ScanReport {
+        decided: report.decided,
+        on_chain: report
+            .on_chain
+            .iter()
+            .find(|total| total.account == DEFAULT_ACCOUNT)
+            .map_or(0, |total| total.amount.value()),
+        conflicts: report.conflicts.iter().map(scan_conflict).collect(),
+    }
+}
+
+fn scan_conflict(conflict: &EngineScanConflict) -> ScanConflict {
+    use lepic_wallet::scan::ConflictAction as A;
+    let (action, cancelled, recovery, kept) = match conflict.action {
+        A::Listed => (ConflictAction::Listed, None, None, None),
+        A::Cancelled(outcome) => (
+            ConflictAction::Cancelled,
+            Some(cancel_outcome(outcome)),
+            None,
+            None,
+        ),
+        A::Confirmed => (ConflictAction::Confirmed, None, None, None),
+        A::SpendingBack(state) => (
+            ConflictAction::SpendingBack,
+            None,
+            Some(recovery_state(state)),
+            None,
+        ),
+        A::Kept(reason) => (ConflictAction::Kept, None, None, Some(kept_reason(reason))),
+        // A later engine's action reads as kept open: the scan did not end the payment.
+        _ => (ConflictAction::Kept, None, None, None),
+    };
+    ScanConflict {
+        tx_id: conflict.tx_id.0,
+        status: conflict.state.into(),
+        change: conflict.change.value(),
+        locked: conflict.locked.value(),
+        action,
+        cancelled,
+        recovery,
+        kept,
+    }
+}
+
+fn kept_reason(reason: lepic_wallet::scan::KeptOpen) -> ScanKeptReason {
+    use lepic_wallet::scan::KeptOpen as K;
+    match reason {
+        K::InPool => ScanKeptReason::InPool,
+        K::PoolUnread => ScanKeptReason::PoolUnread,
+        K::NodeUnread => ScanKeptReason::NodeUnread,
+        K::RecoveryOpen => ScanKeptReason::RecoveryOpen,
+        K::SpendBackRefused => ScanKeptReason::SpendBackRefused,
+        K::SpendBackFailed => ScanKeptReason::SpendBackFailed,
+        _ => ScanKeptReason::Changed,
+    }
+}
+
+fn cancel_outcome(outcome: EngineCancelOutcome) -> CancelOutcome {
+    match outcome {
+        EngineCancelOutcome::AlreadyCancelled => CancelOutcome::AlreadyCancelled,
+        EngineCancelOutcome::SpentElsewhere => CancelOutcome::SpentElsewhere,
+        _ => CancelOutcome::Cancelled,
     }
 }
 
@@ -2258,6 +2364,9 @@ fn transaction_details(
         expired_reason: details.expired_reason.and_then(expired_reason),
         cancelled_reason: details.cancelled_reason.and_then(|reason| match reason {
             lepic_wallet::details::CancelledReason::Recovered => Some(CancelledReason::Recovered),
+            lepic_wallet::details::CancelledReason::SpentElsewhere => {
+                Some(CancelledReason::SpentElsewhere)
+            }
             _ => None,
         }),
         recovery: details
@@ -2274,6 +2383,7 @@ fn transaction_details(
             }),
         recovery_of: details.recovery_of.map(|tx_id| tx_id.0),
         recoverable: details.recoverable,
+        needs_spend_back: details.needs_spend_back,
         delivery: delivery.or_else(|| unanswered_delivery(details)),
         post,
         received_at_epic1: details.epic1_index.is_some(),
@@ -2348,16 +2458,26 @@ fn delivery_state(state: lepic_store::OutboxState) -> DeliveryState {
     }
 }
 
-/// The view of a transaction's pushes to the node. The next push is given only while the
-/// wallet still pushes it, `pushing`. The node's text is passed on as [`node_text`] makes it
-/// plain.
-fn node_post_view(record: &lepic_store::NodePost, pushing: bool) -> NodePostView {
+/// The view of a transaction's pushes to the node, for the transaction now in `state`. The next
+/// push is given only while the wallet still pushes it, in `Finalized` or `Posted`. The node's
+/// text is passed on as [`node_text`] makes it plain.
+fn node_post_view(record: &lepic_store::NodePost, state: TxState) -> NodePostView {
+    let pushing = matches!(state, TxState::Finalized | TxState::Posted);
     NodePostView {
         attempts: record.attempts,
         last_outcome: match record.last_outcome {
             lepic_store::NodeOutcome::Accepted => NodePostOutcome::Accepted,
             lepic_store::NodeOutcome::Refused => NodePostOutcome::Refused,
             lepic_store::NodeOutcome::Unreachable => NodePostOutcome::Unreachable,
+        },
+        answer: match lepic_wallet::PostAnswer::of(record, state) {
+            lepic_wallet::PostAnswer::Accepted => NodePostAnswer::Accepted,
+            lepic_wallet::PostAnswer::AlreadyOnChain => NodePostAnswer::AlreadyOnChain,
+            lepic_wallet::PostAnswer::SpentInputs => NodePostAnswer::SpentInputs,
+            lepic_wallet::PostAnswer::OverCapacity => NodePostAnswer::OverCapacity,
+            lepic_wallet::PostAnswer::ChainUnread => NodePostAnswer::ChainUnread,
+            lepic_wallet::PostAnswer::Refused => NodePostAnswer::Refused,
+            lepic_wallet::PostAnswer::Unreachable => NodePostAnswer::Unreachable,
         },
         last_error: record.last_error.as_deref().map(node_text),
         last_attempt_at_ms: record.last_at.as_millisecond(),
@@ -2445,6 +2565,7 @@ const fn transport_state(state: EngineTransportState) -> TransportState {
         EngineTransportState::Connecting => TransportState::Connecting,
         EngineTransportState::Connected => TransportState::Connected,
         EngineTransportState::Disconnected => TransportState::Disconnected,
+        EngineTransportState::Paused => TransportState::Paused,
         _ => TransportState::Stopped,
     }
 }
@@ -2695,6 +2816,7 @@ fn listener_event(event: &Event) -> Option<ListenerEvent> {
         {
             match transport_state(status.state) {
                 TransportState::Connected => (ListenerEventKind::Connected, None),
+                TransportState::Paused => (ListenerEventKind::Paused, None),
                 TransportState::Connecting
                 | TransportState::Disconnected
                 | TransportState::Stopped => return None,
@@ -3300,6 +3422,7 @@ mod tests {
             }),
             recovery_of: Some(TxId(9)),
             recoverable: true,
+            needs_spend_back: true,
             chain_replaced: Some(lepic_wallet::details::ChainReplaced::Reopened),
         };
 
@@ -3362,6 +3485,7 @@ mod tests {
                 }),
                 recovery_of: Some(9),
                 recoverable: true,
+                needs_spend_back: true,
                 delivery: Some(DeliveryView {
                     state: DeliveryState::Uncertain,
                     updated_at_ms: 1_790_000_000_123,
@@ -3497,12 +3621,13 @@ mod tests {
             accepted_once: false,
             unreachable_once: true,
         };
-        let pushing = node_post_view(&record, true);
+        let pushing = node_post_view(&record, TxState::Posted);
         assert_eq!(
             pushing,
             NodePostView {
                 attempts: 2,
                 last_outcome: NodePostOutcome::Refused,
+                answer: NodePostAnswer::Refused,
                 last_error: Some("double spend".to_owned()),
                 last_attempt_at_ms: 1_700_000_000_000,
                 // The second refused push waits two blocks.
@@ -3510,7 +3635,7 @@ mod tests {
                 accepted_once: false,
             }
         );
-        let ended = node_post_view(&record, false);
+        let ended = node_post_view(&record, TxState::Expired);
         assert_eq!(ended.next_attempt_height, None);
         assert_eq!(ended.last_error.as_deref(), Some("double spend"));
         let accepted = node_post_view(
@@ -3520,11 +3645,67 @@ mod tests {
                 accepted_once: true,
                 ..record
             },
-            true,
+            TxState::Posted,
         );
         assert_eq!(accepted.last_outcome, NodePostOutcome::Accepted);
         assert!(accepted.accepted_once);
         assert_eq!(accepted.next_attempt_height, Some(110));
+        assert_eq!(accepted.answer, NodePostAnswer::Accepted);
+        // A refusal reads by the state it left, an unanswered push by the node's text.
+        for (outcome, text, state, answer) in [
+            (
+                "refused",
+                "",
+                TxState::Confirmed,
+                NodePostAnswer::AlreadyOnChain,
+            ),
+            (
+                "refused",
+                "",
+                TxState::Cancelled,
+                NodePostAnswer::SpentInputs,
+            ),
+            ("refused", "", TxState::Expired, NodePostAnswer::Refused),
+            (
+                "unreachable",
+                "Failed to update pool: Over capacity",
+                TxState::Posted,
+                NodePostAnswer::OverCapacity,
+            ),
+            (
+                "unreachable",
+                "Failed to get chain head: store",
+                TxState::Posted,
+                NodePostAnswer::ChainUnread,
+            ),
+            (
+                "unreachable",
+                "Failed to update pool: Dandelion error",
+                TxState::Posted,
+                NodePostAnswer::Unreachable,
+            ),
+            (
+                "unreachable",
+                "node did not answer within the request timeout",
+                TxState::Finalized,
+                NodePostAnswer::Unreachable,
+            ),
+        ] {
+            let record = lepic_store::NodePost {
+                last_outcome: if outcome == "refused" {
+                    lepic_store::NodeOutcome::Refused
+                } else {
+                    lepic_store::NodeOutcome::Unreachable
+                },
+                last_error: Some(text.to_owned()),
+                ..record.clone()
+            };
+            assert_eq!(
+                node_post_view(&record, state).answer,
+                answer,
+                "{text} {state:?}"
+            );
+        }
     }
 
     #[test]
@@ -3544,7 +3725,7 @@ mod tests {
                 accepted_once: false,
                 unreachable_once: false,
             },
-            true,
+            TxState::Posted,
         );
         assert_eq!(post.last_error.as_deref(), Some(shown));
         let delivery = delivery_view(&lepic_store::PaymentDelivery {
@@ -3575,7 +3756,7 @@ mod tests {
                 accepted_once: false,
                 unreachable_once: false,
             },
-            false,
+            TxState::Expired,
         );
         assert_eq!(
             long.last_error.map(|text| text.chars().count()),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The payer's side of an invoice once it has answered with an I2: the issuer can still post
-//! the payment, so a cancel asks the node first and keeps the payment watched. And the payer
-//! refuses an invoice whose kernel the chain could not take yet.
+//! the payment, so a cancel asks the node first and then refuses it, and only a spend back
+//! ends it. And the payer refuses an invoice whose kernel the chain could not take yet.
 
 // Tests may unwrap, index and panic (docs/rules.md), including in helpers that clippy does not
 // treat as test code.
@@ -163,19 +163,34 @@ impl Invoice {
 }
 
 #[test]
-fn a_payer_cancel_after_the_i2_keeps_a_watch_that_restores_a_payment_the_issuer_posts_later() {
+fn a_payer_cancel_after_the_i2_needs_a_spend_back_and_the_issuers_post_confirms_it() {
     let invoice = Invoice::issued();
     let i2 = invoice.payer.pay(&invoice.i1, request()).unwrap().reply;
     let (tx_id, _) = invoice.payment().unwrap();
     let change_before = invoice.change();
     assert_eq!(change_before.len(), 1);
+    let outputs = invoice.outputs();
+    let details = invoice
+        .payer
+        .block_on(invoice.payer.wallet.transaction_details(tx_id))
+        .unwrap();
+    assert!(details.needs_spend_back);
+    assert!(details.recoverable);
 
-    invoice
+    let error = invoice
         .payer
         .block_on(invoice.payer.wallet.cancel(tx_id))
-        .unwrap();
-    assert_eq!(invoice.payment(), Some((tx_id, TxState::Cancelled)));
-    assert!(invoice.change().is_empty(), "the cancel drops the change");
+        .unwrap_err();
+    assert!(
+        matches!(error, WalletError::NeedsSpendBack(id) if id == tx_id),
+        "{error:?}"
+    );
+    assert_eq!(invoice.payment(), Some((tx_id, TxState::Sent)));
+    assert_eq!(
+        invoice.outputs(),
+        outputs,
+        "the refused cancel changes nothing"
+    );
 
     // The issuer still holds the I2, finalizes it, and the chain mines the I3.
     invoice.issuer.finalize(&i2).unwrap();
@@ -336,7 +351,7 @@ fn pays_an_invoice_created_above_a_lagging_node_tip_at_its_own_height() {
 }
 
 #[test]
-fn a_payment_stored_with_a_height_above_the_tip_can_be_cancelled() {
+fn a_payment_stored_with_a_height_above_the_tip_is_looked_up_and_needs_a_spend_back() {
     let invoice = Invoice::issued();
     invoice.payer.pay(&invoice.i1, request()).unwrap();
     let (tx_id, _) = invoice.payment().unwrap();
@@ -366,13 +381,72 @@ fn a_payment_stored_with_a_height_above_the_tip_can_be_cancelled() {
         })
         .unwrap();
 
-    invoice
+    let error = invoice
         .payer
         .block_on(invoice.payer.wallet.cancel(copy))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, WalletError::NeedsSpendBack(id) if id == copy),
+        "{error:?}"
+    );
+    let state = invoice.payer.read(|repos| repos.transaction(copy));
+    assert_eq!(state.unwrap().state, TxState::Sent);
+}
+
+#[test]
+fn a_payment_with_no_i2_stored_is_cancelled() {
+    let invoice = Invoice::issued();
+    invoice.payer.pay(&invoice.i1, request()).unwrap();
+    let (tx_id, _) = invoice.payment().unwrap();
+    // The payment's entry without the I2 that carries this wallet's signature.
+    let unsigned = invoice
+        .payer
+        .store()
+        .write(|repos| {
+            let mut entry = repos.transaction(tx_id)?.unwrap();
+            entry.slate_id = Some(Uuid::from_u128(8));
+            repos.insert_transaction(&entry)
+        })
         .unwrap();
 
-    let state = invoice.payer.read(|repos| repos.transaction(copy));
+    invoice
+        .payer
+        .block_on(invoice.payer.wallet.cancel(unsigned))
+        .unwrap();
+
+    let state = invoice.payer.read(|repos| repos.transaction(unsigned));
     assert_eq!(state.unwrap().state, TxState::Cancelled);
+}
+
+#[test]
+fn the_issuer_cancels_its_invoice_and_the_payer_of_it_needs_a_spend_back() {
+    // `issued` stores no cutoff on the invoice.
+    let invoice = Invoice::issued();
+    invoice.payer.pay(&invoice.i1, request()).unwrap();
+    let (paid, _) = invoice.payment().unwrap();
+    let issued = invoice
+        .issuer
+        .read(|repos| repos.transaction_by_slate(invoice.slate_id, TxDirection::Incoming))
+        .unwrap()
+        .id;
+
+    invoice
+        .issuer
+        .block_on(invoice.issuer.wallet.cancel(issued))
+        .unwrap();
+    let error = invoice
+        .payer
+        .block_on(invoice.payer.wallet.cancel(paid))
+        .unwrap_err();
+
+    let state = invoice.issuer.read(|repos| repos.transaction(issued));
+    assert_eq!(state.unwrap().state, TxState::Cancelled);
+    assert!(
+        matches!(error, WalletError::NeedsSpendBack(id) if id == paid),
+        "{error:?}"
+    );
+    assert_eq!(invoice.payment(), Some((paid, TxState::Sent)));
 }
 
 /// Longer than the issuer's margin, so the issuer finalizes at `TIP`.
@@ -640,15 +714,15 @@ fn a_payment_with_the_payers_earlier_ttl_is_released_the_margin_past_that_cutoff
 }
 
 #[test]
-fn a_cancelled_payment_of_an_invoice_is_recovered_to_the_count() {
+fn a_paid_invoice_is_spent_back_to_the_count() {
     let invoice = Invoice::issued_to_fresh_payer();
     invoice.payer.pay(&invoice.i1, request()).unwrap();
     let (tx_id, _) = invoice.payment().unwrap();
     let wallet = &invoice.payer.wallet;
-    invoice.payer.block_on(wallet.cancel(tx_id)).unwrap();
-    assert_eq!(funding(&invoice.payer).status, OutputStatus::Unspent);
+    assert_eq!(funding(&invoice.payer).status, OutputStatus::Locked);
 
-    let recovery = invoice.payer.block_on(wallet.recover(tx_id)).unwrap();
+    let recovery =
+        crate::recover::recovering(invoice.payer.block_on(wallet.recover(tx_id)).unwrap());
 
     assert_eq!(recovery.state, RecoveryState::Posted);
     let funding_output = funding(&invoice.payer);

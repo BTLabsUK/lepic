@@ -233,3 +233,22 @@ fn malformed_response_errors_carry_none_of_the_node_text() {
     assert!(!text.contains("xxx"), "{text:?}");
     assert!(text.len() < 256, "{text:?}");
 }
+
+#[test]
+fn an_output_answered_as_spent_is_dropped_not_fatal() {
+    let commitments = listed_commitments();
+    let requested: BTreeSet<Commitment> = commitments.iter().copied().collect();
+    let output = |commit: &Commitment, spent: bool| {
+        json!({
+            "output_type": "Transaction", "commit": commit.to_hex(), "spent": spent,
+            "proof": null, "proof_hash": "", "block_height": 5, "merkle_proof": null,
+            "mmr_index": 9
+        })
+    };
+    let body = json!({"id": 1, "jsonrpc": "2.0", "result": {"Ok": [
+        output(&commitments[0], true), output(&commitments[1], false)
+    ]}});
+    let located = decode::outputs(&serde_json::to_vec(&body).unwrap(), &requested).unwrap();
+    assert_eq!(located.len(), 1);
+    assert_eq!(located[0].commitment, commitments[1]);
+}

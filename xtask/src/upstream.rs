@@ -799,7 +799,7 @@ mod tests {
         }
     }
 
-    /// Each module records the current pin (node `v4.1.2`, ADRs 0038 and 0059; wallet `v4.1.0`,
+    /// Each module records the current pin (node `v4.1.3`, ADRs 0038, 0059 and 0073; wallet `v4.1.0`,
     /// ADR 0020) or, while its upstream drift since an earlier pin awaits review, that older pin.
     #[test]
     fn repository_manifest_parses_with_reviewed_commits() {
@@ -811,7 +811,7 @@ mod tests {
             let expected: [&str; 2] = match module.upstream.repo.as_str() {
                 "https://github.com/EpicCash/epic" => [
                     "82fa7e813dc3b9bf137b9dd523d847f4210f5ba4",
-                    "bd3a8c8c5e957e57574364326dfb17051d0096ae",
+                    "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344",
                 ],
                 "https://github.com/EpicCash/epic-wallet" => [
                     "465d499f01aad7e570b6cc220d52c6bfcf6a9a44",

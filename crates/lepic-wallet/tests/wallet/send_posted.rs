@@ -25,9 +25,10 @@ use lepic_slate::model::SlateId;
 use lepic_store::{CONTACT_ID_LEN, ContactId, TxDirection, TxId, TxState, WalletStore};
 use lepic_transport::transport::Destination;
 use lepic_wallet::inbox::InboxSummary;
+use lepic_wallet::refresh::CancelOutcome;
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest, SentSlate};
-use lepic_wallet::{Clock, Event};
+use lepic_wallet::{Clock, Event, WalletError};
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 use world::{ACCOUNT, AMOUNT, Party, PortsMethods, World};
@@ -196,4 +197,54 @@ fn a_report_from_a_contact_is_shown_by_a_wallet_without_methods_in_its_ports() {
     report(&world, tx_id, world.issuer.clock.now());
 
     assert!(report_shown(&world, tx_id).is_some());
+}
+
+fn state(world: &World, tx_id: TxId) -> TxState {
+    world
+        .issuer
+        .read(|repos| repos.transaction(tx_id))
+        .unwrap()
+        .state
+}
+
+/// R9: a peer's `posted` report is its word only. The receiver's cancel asks the chain, finds
+/// nothing, and cancels the payment as if no report had come.
+#[test]
+fn r9_a_reported_post_does_not_block_cancelling_the_received_payment() {
+    let world = World::new();
+    let tx_id = received(&world);
+    report(&world, tx_id, world.issuer.clock.now());
+
+    let cancelled = world.block_on(world.issuer.wallet.cancel(tx_id)).unwrap();
+
+    assert_eq!(cancelled, CancelOutcome::Cancelled);
+    assert_eq!(state(&world, tx_id), TxState::Cancelled);
+    assert_eq!(report_shown(&world, tx_id), None);
+}
+
+/// R9: once the chain holds the kernel, the chain decides: the received payment is confirmed
+/// and the report is no longer shown.
+#[test]
+fn r9_a_reported_post_gives_way_to_the_chain() {
+    let world = World::new();
+    let tx_id = received(&world);
+    report(&world, tx_id, world.issuer.clock.now());
+    assert_eq!(drain(&world, &world.payer).finalized, 1);
+    // The mock node keeps pushes out of its pool; this one reaches it and the next block.
+    let pushed = world.node.pushed_transactions();
+    world
+        .node
+        .update_chain(|chain| chain.pool.extend(pushed.iter().cloned()));
+    world.node.mine_block().unwrap();
+
+    let error = world
+        .block_on(world.issuer.wallet.cancel(tx_id))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, WalletError::OnChain(id) if id == tx_id),
+        "{error:?}"
+    );
+    assert_eq!(state(&world, tx_id), TxState::Confirmed);
+    assert_eq!(report_shown(&world, tx_id), None);
 }

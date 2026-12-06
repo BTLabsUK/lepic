@@ -330,6 +330,20 @@ fn a_link_paid_is_answered_through_the_reply_mailbox_and_finalized() {
     );
 }
 
+/// The payer pushes the payment it finalizes as the answer arrives as it chose.
+#[test]
+fn an_answer_to_a_link_paid_is_pushed_as_the_payer_chose() {
+    let world = World::new();
+    world.payer.wallet.set_push_propagation(Propagation::Fluff);
+    let issued = world.issue_link(&world.issuer);
+    world.pay_epic1(&issued.link, send()).unwrap();
+    assert_eq!(world.taken(&world.issuer), 1);
+
+    world.collect(&world.payer);
+
+    assert_eq!(world.node.pushed_propagations(), [Propagation::Fluff]);
+}
+
 /// A payment is stored with its send in one write. Whichever write of the paying call fails,
 /// the call fails with no send stored and nothing locked, or the payment is stored with its
 /// post.

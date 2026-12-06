@@ -156,6 +156,10 @@ impl Transport for Carrier {
             }
         }
         if reach != Reach::Claim {
+            // An open or a pull ends the rest of a relay that could not be reached, then reads.
+            for part in &parts {
+                part.session.wake();
+            }
             join_all(parts.iter().map(|part| part.session.retry_now())).await;
         }
         Ok(report)

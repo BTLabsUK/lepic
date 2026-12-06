@@ -921,6 +921,10 @@ async fn a_switch_moves_the_contacts_push_setting_to_the_new_relay() {
     let after = bob.epicbox().unwrap();
     let kept = after.pushed().contacts().expect("moved");
     assert_eq!(kept.group, "main");
-    assert_eq!(kept.options, lepic_epicbox::MuxOptions::default());
+    // The contacts' sessions rest a mailbox that cannot be reached.
+    assert_eq!(
+        kept.options,
+        lepic_epicbox::MuxOptions::default().with_rest_unreachable(true)
+    );
     assert_eq!(before.pushed().contacts(), None);
 }

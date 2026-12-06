@@ -30,6 +30,17 @@ fn send(socket: &std::path::Path, method: &str, path: &str, body: &Value) -> sup
     )
 }
 
+/// Asserts that the cancel of payment `id` is refused with `use_recover`, naming `id`.
+fn cancel_answers_use_recover(socket: &std::path::Path, id: &str) {
+    let cancel = format!("/payments/{id}/cancel");
+    let refused = problem(
+        &send(socket, "POST", &cancel, &json!({})),
+        409,
+        "use_recover",
+    );
+    assert_eq!(refused["payment_id"], id, "{refused}");
+}
+
 #[test]
 fn the_wallet_and_its_accounts_are_read() {
     let (host, wallet) = funded();
@@ -714,6 +725,9 @@ fn outputs_are_consolidated_once_per_id_and_a_dry_run_stores_nothing() {
             409,
             "idempotency_mismatch",
         );
+
+        // A send to this wallet the node took is spent back, never cancelled.
+        cancel_answers_use_recover(socket, id);
     });
 }
 
@@ -746,5 +760,12 @@ fn a_consolidation_whose_push_failed_answers_its_payment_and_its_repeat_too() {
         assert_eq!(repeated.json()["id"], id, "{repeated:?}");
         assert_eq!(payments(socket), before + 1);
         assert!(client.node.pushed_transactions().is_empty());
+
+        // An unanswered push may still have reached the node: the payment is spent back.
+        let payment = get(socket, &format!("/payments/{id}")).ok();
+        assert_eq!(payment["state"], "finalized", "{payment}");
+        let actions = payment["actions"].as_array().unwrap();
+        assert!(!actions.contains(&json!("cancel")), "{payment}");
+        cancel_answers_use_recover(socket, id);
     });
 }

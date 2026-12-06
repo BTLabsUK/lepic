@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use lepic_keychain::{Seed, WalletSeedError, WalletSeedFile};
-use lepic_node::NodeApi;
+use lepic_node::{NodeApi, Propagation};
 use lepic_primitives::amount::Height;
 use lepic_slate::model::SlateId;
 use lepic_store::{TxId, WalletStore};
@@ -41,6 +41,7 @@ pub struct Wallet<N, S: StoreOpener, V> {
     pool_posted: Mutex<BTreeSet<TxId>>,
     boosts: crate::boost::Boosts,
     pub(crate) payment_check: RwLock<Option<Arc<dyn crate::payment_check::PaymentCheck>>>,
+    push_propagation: RwLock<Propagation>,
 }
 
 impl<N, S, V> Wallet<N, S, V>
@@ -67,6 +68,7 @@ where
             pool_posted: Mutex::new(BTreeSet::new()),
             boosts: crate::boost::Boosts::default(),
             payment_check: RwLock::new(None),
+            push_propagation: RwLock::new(Propagation::Stem),
         })
     }
 
@@ -109,6 +111,28 @@ where
 
     pub(crate) fn contact_notices(&self) -> Option<Arc<dyn ContactNotices<N, S, V>>> {
         self.contact_notices.get().cloned()
+    }
+
+    /// How the wallet pushes a transaction on its own: the push of an answer or a payment it
+    /// finalizes as it arrives, the push again of one the node does not hold, and a spend back,
+    /// [`Self::recover`] among them. A call that takes a [`Propagation`] ([`Self::finalize`],
+    /// [`Self::post`], [`Self::send_to_self_as`], [`Self::recover_as`]) pushes by the one it is
+    /// given; hosts pass this one there when the user chose none. [`Propagation::Stem`] until
+    /// [`Self::set_push_propagation`] changes it.
+    pub fn push_propagation(&self) -> Propagation {
+        *self
+            .push_propagation
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets [`Self::push_propagation`] for the pushes from now on; a push under way keeps its
+    /// own. Not stored: a new handle starts at [`Propagation::Stem`].
+    pub fn set_push_propagation(&self, propagation: Propagation) {
+        *self
+            .push_propagation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = propagation;
     }
 
     /// Events from now on. See [`crate::event`] for what a slow subscriber misses.

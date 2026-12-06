@@ -417,7 +417,7 @@ impl Session {
         let finalized = self
             .engine
             .contact_book()
-            .in_person_finalize(id, answer, lepic_node::Propagation::Fluff)
+            .in_person_finalize(id, answer, self.engine.push_propagation())
             .await
             .map_err(in_person_error)?;
         Ok(FinalizedTx {

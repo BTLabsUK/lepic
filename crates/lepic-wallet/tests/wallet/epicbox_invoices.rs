@@ -16,18 +16,15 @@ use crate::epicbox_world as world;
 
 use std::time::Duration;
 
-use lepic_node::Propagation;
 use lepic_primitives::amount::Amount;
 use lepic_slate::codec::WireSlate;
 use lepic_store::{OutputStatus, SlateStage, TxState};
-use lepic_wallet::Event;
 use lepic_wallet::epicbox_invoice::InvoiceExpiry;
 use lepic_wallet::inbox::InboxSummary;
 use lepic_wallet::invoice::{InvoiceRequest, IssuedInvoice};
-use lepic_wallet::selection::{
-    SelectionOptions, SelectionStrategy, SelfInputs, SelfOutputs, SelfSendRequest,
-};
+use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
+use lepic_wallet::{Event, WalletError};
 use uuid::Uuid;
 use world::{ACCOUNT, AMOUNT, FUNDING, World, pay_request};
 
@@ -222,9 +219,9 @@ fn a_paid_invoice_over_epicbox_is_dropped_and_the_invoice_expires() {
 }
 
 #[test]
-fn a_cancelled_payment_has_exactly_its_inputs_spent_to_the_payer_itself() {
+fn a_paid_invoice_is_spent_back_with_exactly_its_inputs() {
     let world = World::new();
-    // A second output the payer holds, which the self-send must leave alone.
+    // A second output the payer holds, which the spend back must leave alone.
     world.payer.fund(9, 2 * FUNDING);
     let (_, i1) = issue_by_file(&world, None);
     let paid = world
@@ -246,35 +243,34 @@ fn a_cancelled_payment_has_exactly_its_inputs_spent_to_the_payer_itself() {
     };
     let inputs = locked(&world);
     assert_eq!(inputs.len(), 1);
-    world
+
+    // The issuer may still get the signed I2, so a cancel is refused and only spending its
+    // inputs back voids it.
+    let error = world
         .block_on(world.payer.wallet.cancel(paid.tx_id))
+        .unwrap_err();
+    assert!(
+        matches!(error, WalletError::NeedsSpendBack(id) if id == paid.tx_id),
+        "{error:?}"
+    );
+    assert_eq!(locked(&world), inputs);
+    let recovery = world
+        .block_on(world.payer.wallet.recover(paid.tx_id))
         .unwrap();
-    assert!(locked(&world).is_empty());
+    crate::recover::recovering(recovery);
 
-    // The issuer may still get the signed I2; spending its inputs elsewhere voids it.
-    let sent = world
-        .block_on(world.payer.wallet.send_to_self(
-            SelectionOptions {
-                minimum_confirmations: 1,
-                ..SelectionOptions::new(ACCOUNT)
-            },
-            SelfSendRequest {
-                inputs: SelfInputs::Named(inputs.clone()),
-                outputs: SelfOutputs::Count(1),
-            },
-            Propagation::Fluff,
-        ))
-        .unwrap();
-
-    let spent: Vec<_> = sent
-        .selection
-        .inputs
-        .iter()
-        .map(|input| input.id.commitment)
-        .collect();
-    assert_eq!(spent, inputs);
-    assert!(sent.selection.change.is_empty());
     assert_eq!(locked(&world), inputs, "the other output stays unspent");
+    // The signed I2 is not handed out again.
+    assert!(matches!(
+        world.block_on(world.payer.wallet.resend(
+            &world.payer.method,
+            paid.tx_id,
+            Delivery::Deliver {
+                to: lepic_transport::transport::Destination::new(world.issuer.address.to_string()),
+            },
+        )),
+        Err(lepic_wallet::send::SendError::NotResendable { tx_id }) if tx_id == paid.tx_id
+    ));
     let pushed = world.node.pushed_transactions();
     assert_eq!(pushed.len(), 1);
     let pushed_inputs: Vec<_> = pushed[0]

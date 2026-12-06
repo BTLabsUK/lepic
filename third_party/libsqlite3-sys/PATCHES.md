@@ -9,15 +9,14 @@ in place of SQLite's, so every wallet database can be sealed page by page.
 - Rust bindings: crates.io `libsqlite3-sys` 0.38.2 (rusqlite 0.40.2's), MIT. Kept as published:
   `LICENSE`, `src/error.rs`, `sqlite3/bindgen_bundled_version.rs` and `_ext.rs` (generated for
   SQLite 3.53.2).
-- C source: crates.io `sqlite3mc-src` 206.1.0+sqlite3mc-2.6.1-sqlite-3.54.0, a byte-for-byte copy
-  of the SQLite3MC 2.6.1 release amalgamation. The `.c`, `.h` and `sqlite3ext.h` files match the
-  release archive `sqlite3mc-2.6.1-sqlite-3.54.0-amalgamation.zip` (sha256
-  `3f25af603566a23c821d8e581778b5ece2a541d2435776de57b8d845c176815a`):
-  - `sqlite3mc_amalgamation.c` `9b129d1ceb2c7d5dbf374b833eb29a640ecfa8e4a5af6d48508b429019c707b0`
-  - `sqlite3mc_amalgamation.h` `99b3e6997aa5fc604d9ea2352e6ae89dfd4d0af8d5bd7cbfe7293d959779e6eb`
+- C source: crates.io `sqlite3mc-src` 207.1.0+sqlite3mc-2.7.1-sqlite-3.54.1, a copy of the
+  SQLite3MC 2.7.1 release amalgamation. `build.rs` patches one line of it (below). The crate's
+  files:
+  - `sqlite3mc_amalgamation.c` `065561274c387230cb32443e830b2da0bb91f3c92f495b39308e416464488a4d`
+  - `sqlite3mc_amalgamation.h` `9404d6d1974fc29fdb67089dc396ae84f89e5e85cd5ba07e94cae459a51c872b`
   - `sqlite3ext.h` `48963abfefb41ac329ef9d706acb5eadba952a99a748285c9ded6b5e0942721b`
 
-The 3.53.2 bindings serve SQLite 3.54.0: SQLite only adds to its C API, and rusqlite checks at run
+The 3.53.2 bindings serve SQLite 3.54.1: SQLite only adds to its C API, and rusqlite checks at run
 time that the library is not older than its bindings.
 
 ## Changes against libsqlite3-sys 0.38.2
@@ -30,8 +29,29 @@ time that the library is not older than its bindings.
   - `SQLITE3MC_SECURE_MEMORY=1`: compiles SQLite3MC's secure memory, which wipes every freed
     allocation once a connection sets `PRAGMA memory_security = fill` (LEPIC's keyed connections
     do). Memory locking stays off, as SQLite3MC builds it.
+  - `__STDC_NO_ATOMICS__=1`: clang refuses SQLite3MC 2.7.1's C11 atomics on a plain `int` in secure
+    memory (upstream issue 321); its `__atomic` builtins do the same. Drop it with SQLite3MC 2.8.0.
   It refuses the features that would link or build anything else (system SQLite, SQLCipher,
   bindgen, loadable extensions, sessions).
+- `build.rs` copies the amalgamation to `OUT_DIR` and compiles the copy with one change, in
+  `chacha20_xor`: the condition
+  `n >= CHACHA20_THRESHOLD && sqlite3mcChaCha20HwAccelerated() && !chacha20_counter_wraps(counter, n)`
+  loses its last test. The build fails if that text is not found exactly once.
+  - Why: SQLite3MC 2.6.1 encrypted a page of at least 512 bytes with libsodium's ChaCha20 when the
+    CPU has SSSE3, AVX2, AVX-512 or NEON. When a page's random nonce puts its 32-bit block counter
+    within a page of the wrap (about one page write in 70 million), libsodium and SQLite3MC's
+    portable ChaCha20 give different key streams after the wrap. 2.7.1 takes the portable code for
+    such a call, so it would read a page 2.6.1 wrote that way as corrupt. Without the test, 2.7.1
+    takes libsodium for every call of at least 1024 bytes, which gives the same key stream as 2.6.1
+    at every counter. This holds for pages of 1024 bytes or more: a 512-byte page that 2.6.1 sealed
+    on a wrapping counter still reads as corrupt. LEPIC sets 4096-byte pages, so its databases hold
+    no such page.
+  - New pages are not affected: 2.7.1 draws a new nonce until the counter does not wrap.
+  - Proof: `testdata/store-encrypted/sqlite3mc-2.6.1`, a database 2.6.1 wrote with every page
+    sealed on a wrapping counter. Stock 2.7.1 reads it as "database disk image is malformed";
+    the patched build opens it (`crates/lepic-store/tests/store/encrypted.rs`).
+  - Drop the patch only when every database 2.6.1 wrote has been rewritten, or when SQLite3MC
+    reads such pages itself.
 - `Cargo.toml` is rewritten: the same feature names (rusqlite refers to all of them), build
   dependencies `cc` and `sqlite3mc-src` only. No OpenSSL, no bindgen.
 - `src/lib.rs`: the `openssl-sys` link is removed, and `sqlite3_key_v2` and `sqlite3_rekey_v2`
@@ -42,4 +62,5 @@ time that the library is not older than its bindings.
 ## Upgrading
 
 Move rusqlite, then take the matching libsqlite3-sys release, re-apply the changes above, and pin
-the newest `sqlite3mc-src` whose SQLite is not older than the bindings' version.
+the newest `sqlite3mc-src` whose SQLite is not older than the bindings' version. Check that the
+ChaCha20 patch still applies and that the 2.6.1 fixture test passes.

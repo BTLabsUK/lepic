@@ -1,6 +1,6 @@
 # ADR 0059: Conformance and vectors on epic v4.1.2
 
-Status: accepted
+Status: accepted; node pin superseded by ADR 0073
 Date: 2026-11-14
 
 ## Context

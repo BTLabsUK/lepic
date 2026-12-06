@@ -577,7 +577,7 @@ where
                 &mailboxes,
                 unsettled,
                 started,
-                &mut unreachable,
+                (relays, &mut unreachable),
                 report,
             )
             .await?;
@@ -596,14 +596,14 @@ where
     /// whose mailbox was read to the end, and the wait of contacts that stay unheard. Counts
     /// what was not read to the end, but for the rows another socket reads, concludes nothing
     /// for the rows in `unsettled`, and adds each relay none of whose sockets answered to
-    /// `unreachable`.
+    /// `unreachable`, warning once per spell through the sessions of `relays`.
     async fn conclude_reads(
         &self,
         reads: &[PartRead<'_>],
         mailboxes: &Mailboxes,
         unsettled: Unsettled<'_>,
         started: Timestamp,
-        unreachable: &mut Vec<String>,
+        (relays, unreachable): (&ContactRelays, &mut Vec<String>),
         report: &mut CollectReport,
     ) -> Result<(), ContactError> {
         let mut pairings: Vec<PairingId> = Vec::new();
@@ -687,8 +687,13 @@ where
                 Some(Err(error)) => Some(error),
                 _ => None,
             });
+            // Told once when the relay stops answering, until a socket attaches to it again.
             if let Some(error) = error {
-                warn!(peer_relay = %host, error = %ErrorChain(error), "home relay not answering");
+                if relays.epicbox.pushed().first_to_tell_unreachable(host) {
+                    warn!(peer_relay = %host, error = %ErrorChain(error), "home relay not answering");
+                } else {
+                    debug!(peer_relay = %host, error = %ErrorChain(error), "home relay not answering");
+                }
             }
             if !unreachable.iter().any(|known| known == host) {
                 unreachable.push(host.to_owned());

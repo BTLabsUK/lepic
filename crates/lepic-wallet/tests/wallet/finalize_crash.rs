@@ -178,18 +178,16 @@ fn assert_survives_the_stop(world: &World, pusher: &Party, tx_id: TxId, pushed: 
 }
 
 /// A cancel of a transaction the node holds is refused: as in the pool, or, once a refresh has
-/// found it there and recorded it as posted, as a posted transaction.
-fn assert_cancel_refused(cancelled: &Result<(), lepic_wallet::WalletError>, tx_id: TxId) {
+/// found it there and recorded it as posted, as a posted transaction that needs a spend back.
+fn assert_cancel_refused(
+    cancelled: &Result<lepic_wallet::refresh::CancelOutcome, lepic_wallet::WalletError>,
+    tx_id: TxId,
+) {
     assert!(
         matches!(cancelled, Err(lepic_wallet::WalletError::InPool(id)) if *id == tx_id)
             || matches!(
                 cancelled,
-                Err(lepic_wallet::WalletError::Transition(
-                    lepic_wallet::state::InvalidTransition {
-                        from: TxState::Posted,
-                        to: TxState::Cancelled
-                    }
-                ))
+                Err(lepic_wallet::WalletError::NeedsSpendBack(id)) if *id == tx_id
             ),
         "cancel of a transaction the node holds: {cancelled:?}"
     );
@@ -229,6 +227,42 @@ fn a_stop_after_the_node_took_a_send_keeps_its_inputs_locked() {
         stopped_after_push > 0,
         "a write after the push failed the finalize"
     );
+}
+
+/// A write of the sender's finalize fails after the node took the push into its stempool,
+/// which the pool listing does not show: the push is stamped in the store before it goes out,
+/// so whichever write failed, a cancel after a reopen is held by the stem window and the
+/// inputs stay locked.
+#[test]
+fn a_stop_after_the_node_took_a_send_into_its_stempool_holds_a_cancel() {
+    let probe = World::new();
+    probe.confirm_tips();
+    let mut start = 0;
+    send_and_finalize(&probe, |payer| start = payer.writes());
+    let writes = probe.payer.writes() - start;
+
+    let mut stopped_after_push = 0;
+    for succeeding in 0..writes {
+        let world = World::new();
+        world.confirm_tips();
+        let stop = send_and_finalize(&world, |payer| payer.fail_write_after(succeeding));
+        let Some(pushed) = stop.pushed else {
+            continue;
+        };
+        if stop.failed {
+            stopped_after_push += 1;
+        }
+        let reopened = world
+            .payer
+            .reopened(&world.node, &world.relay, &world.runtime);
+
+        let cancelled = world.block_on(reopened.wallet.cancel(stop.tx_id));
+
+        assert_cancel_refused(&cancelled, stop.tx_id);
+        let when = format!("write {succeeding} failed, cancel in the stem window");
+        assert_inputs_locked(&reopened, &pushed, &when);
+    }
+    assert!(stopped_after_push > 0, "no write after the push failed");
 }
 
 /// As for a send, for the issuer's finalize of a paid invoice: the payer's inputs stay locked,

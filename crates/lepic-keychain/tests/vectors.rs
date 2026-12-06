@@ -31,7 +31,7 @@ use lepic_primitives::params::Network;
 use serde_json::Value;
 
 const NODE_REPO: &str = "https://github.com/EpicCash/epic";
-const NODE_COMMIT: &str = "bd3a8c8c5e957e57574364326dfb17051d0096ae";
+const NODE_COMMIT: &str = "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344";
 const WALLET_REPO: &str = "https://github.com/EpicCash/epic-wallet";
 const WALLET_COMMIT: &str = "845b3fcf4df12ed0139929c62157015447a9d063";
 

@@ -48,9 +48,15 @@ service (ADR 0018).
   listener also serves a mining node's `build_coinbase` when the host sets
   `ListenSettings::coinbase` (ADR 0046, ADR 0048); by default that method answers as unknown.
 - It binds `127.0.0.1` (`Exposure::LocalOnly`) unless the user picks "From the internet"
-  (`Exposure::Internet`, `0.0.0.0`, IPv4 only: a dual-stack socket needs a socket option that
-  neither Tokio nor the standard library sets). On Unix a listener can also bind a socket path
-  (`listen_unix`).
+  (`Exposure::Internet`): one dual-stack socket on `[::]`, opened with `socket2` and
+  `IPV6_V6ONLY` set off explicitly (Windows defaults it on), then handed to Tokio. IPv6-only and
+  IPv4 callers reach the same listener. A host that cannot open or bind an IPv6 socket gets
+  `0.0.0.0` instead, logged once at info. IPv4 callers arrive as IPv4-mapped addresses
+  (`::ffff:a.b.c.d`); every use of a peer address (the per-address connection limit, the loopback
+  check for `build_coinbase`, logs) canonicalises it first, so `127.0.0.1` and
+  `::ffff:127.0.0.1` are one address and `::1` is loopback. The per-address limit counts an IPv6
+  caller by its /64, since one host usually holds a whole /64. On Unix a listener can also bind a
+  socket path (`listen_unix`).
 - Every caller is untrusted and its cost is bounded per listener: connections at once and from
   one remote address (kept in memory only), time for the headers, the body and the whole
   request, time for the caller to take the answer (a connection ends after the three together),

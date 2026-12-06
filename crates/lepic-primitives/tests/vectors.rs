@@ -27,7 +27,7 @@ use serde_json::Value;
 const V1: ProtocolVersion = ProtocolVersion::V1;
 const V2: ProtocolVersion = ProtocolVersion::V2;
 const UPSTREAM_REPO: &str = "https://github.com/EpicCash/epic";
-const UPSTREAM_COMMIT: &str = "bd3a8c8c5e957e57574364326dfb17051d0096ae";
+const UPSTREAM_COMMIT: &str = "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344";
 
 // Helpers carry `cfg(test)` so the clippy test allowances (clippy.toml) cover them as they cover
 // the `#[test]` functions that call them.

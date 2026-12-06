@@ -25,7 +25,7 @@ LEPIC records each of these steps as its own state.
 | outgoing `finalized` | `TxSentCreated`, with the transaction stored | false | finalizing S3 |
 | outgoing `posted` | `TxSentCreated`, or `TxSentMempool` once seen in the mempool | false | posting to the node |
 | outgoing `confirmed` | `TxSent` | true | a refresh finding one of its outputs on chain, or the kernel of a watched transaction (below) |
-| outgoing `cancelled` | `TxSentCancelled` | false | the owner's cancel; a recovery once it is done; a post or refresh that finds an input of a finalized or posted send gone from the chain while neither the node's pool nor its chain holds its kernel |
+| outgoing `cancelled` | `TxSentCancelled` | false | the owner's cancel; a recovery once it is done; a post, refresh, cancel, recover or scan from height 0 that finds an input of an open send gone from the chain while neither the node's pool nor its chain holds its kernel |
 | outgoing `expired` | `TxSentCancelled` | false | a refresh at or past the TTL cutoff height, or the send's wallet-local cutoff when that is earlier, or 10 blocks past the cutoff for an invoice payment, once the node holds no kernel the peer could have completed |
 | incoming `received` | `TxReceived` | false | receiving S1 (S2 returned), or issuing an invoice (I1) |
 | incoming `finalized` | `TxReceived`, with the transaction stored | false | the invoice issuer finalizing I3 |
@@ -82,12 +82,22 @@ LEPIC differs as follows:
   `confirmed transaction no longer on chain` is logged. A transaction whose kernel the wallet does
   not know (a coinbase, a scan's find, another wallet's spend) and the entries of an open recovery
   are not checked. Older confirmations cost no lookup.
-- A finalized or posted send never expires, because either may still be mined after the TTL
-  cutoff, with two exceptions, each at the cutoff from which the wallet no longer posts it: an
-  invoice this wallet issued and finalized, and a finalized send whose every push the node's pool
-  refused, with none the node took or that found it unreachable. Their kernel stays watched.
+- Every open payment expires at its cutoff, finalized and posted sends, a paid invoice and the
+  incoming entry of a send to the wallet itself included, once neither the node's pool nor its
+  chain holds its kernel and no push of it is within its stem window. Its kernel stays watched,
+  so a payment mined later is confirmed.
 - The owner may cancel a finalized transaction unless the node's chain or pool holds its kernel.
-  The owner's cancel refuses a `posted` transaction.
+  The owner's cancel refuses a send that left the wallet (`NeedsSpendBack`): a `posted` send, or
+  a `finalized` one with a push the node did not refuse, accepted, unanswered or still in
+  flight. Only a recovery spends its inputs again. A `finalized` send never pushed, or refused
+  at every push, is cancelled, its kernel watched.
+- A cancel and a recovery first ask the chain, as a refresh does for that payment. A kernel on
+  chain confirms the payment and the call fails with `OnChain`. An input another wallet on the
+  phrase spent closes the payment as `cancelled`, and the call succeeds with `SpentElsewhere`.
+- A scan from height 0 ends with a refresh, so it confirms a mined payment and closes one that
+  can never be mined. It reports each payment still open that holds coins. With
+  `delete_unconfirmed` it cancels each of them, or spends one back where only a recovery can;
+  a payment the pool holds, or one the node could not answer for, stays open.
 - A posted send ends by confirmation, by a recovery, or, like a finalized one, when an
   input it spends is gone from the chain and neither the node's pool nor its chain holds its
   kernel. It can never be mined then, and its kernel stays watched.
@@ -100,8 +110,11 @@ LEPIC differs as follows:
   wallet first saw it waiting ends `expired` with reason `InputsReorged`, and its coins go back
   to the transactions that made them, `unconfirmed` (a reward's coin to the reward). The post
   cutoff still ends it earlier; the reason is `InputsReorged` then too.
-- The two entries of a send to the wallet itself end together. The cancel of either refuses while
-  the other is posted (`PartnerPosted`).
+- The two entries of a send to the wallet itself are one payment and end together. Once the
+  outgoing entry was pushed to the node, the cancel of either entry refuses with
+  `NeedsSpendBack` naming the outgoing entry. The recovery of either entry spends the outgoing
+  entry's inputs back and ends both. A scan lists both entries with the action taken on the
+  pair.
 
 ### Wallet-local cutoff
 
@@ -113,8 +126,8 @@ V2 shape becomes the local cutoff (the earlier of the two when both are given) a
 the slate.
 
 Once the tip reaches the earlier of the slate TTL and the local cutoff, this wallet neither
-finalizes the send nor posts it, also not again after a failed post. A refresh expires the send if
-it is still `sent`. A finalized or posted send is not expired.
+finalizes the send nor posts it, also not again after a failed post. A refresh expires the send
+there, a finalized or posted one once the node holds no kernel of it.
 
 ### Sends an earlier version released
 

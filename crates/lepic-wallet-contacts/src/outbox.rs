@@ -548,7 +548,8 @@ where
     ///
     /// Fails with [`ContactError::UnknownTransaction`] for an id that is no message to a
     /// contact, or whose transaction no longer waits for the contact (finalized, posted,
-    /// confirmed, cancelled or expired), with [`ContactError::Offline`], and with
+    /// confirmed, cancelled or expired, or a payment the user started spending back with
+    /// [`lepic_wallet::Wallet::recover`]), with [`ContactError::Offline`], and with
     /// [`ContactError::Relay`] when the relay fails.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
     pub async fn contact_outbox_resend(
@@ -584,7 +585,8 @@ where
                         return Ok(None);
                     }
                     // A slate goes again only while its transaction still waits for the
-                    // contact; messages of no transaction, such as contact updates, always may.
+                    // contact and is not being spent back; messages of no transaction, such as
+                    // contact updates, always may.
                     for direction in [TxDirection::Outgoing, TxDirection::Incoming] {
                         if let Some(tx) =
                             repos.transaction_by_slate(stored.entry.payment_id, direction)?
@@ -592,6 +594,9 @@ where
                         {
                             return Ok(None);
                         }
+                    }
+                    if outbox::spent_back(repos, stored.entry.payment_id)? {
+                        return Ok(None);
                     }
                     let entry = &mut stored.entry;
                     entry.route_value = route.to_owned();

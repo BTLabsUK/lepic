@@ -35,7 +35,13 @@ fn scan(instance: &Instance, host: &TestHost, options: &[&str]) -> serde_json::V
     let mut args = vec!["wallet", "scan"];
     args.extend_from_slice(options);
     let report = instance.run(host, &args).ok().json();
-    assert_eq!(keys(&report), SCAN_FIELDS, "{report}");
+    // A scan from height 0 also reports the payments the chain's answer left open; a reset of
+    // the chain position does not.
+    let mut fields = SCAN_FIELDS.to_vec();
+    if report["start_height"] == 0 && !options.contains(&"--reset-chain") {
+        fields.insert(3, "report");
+    }
+    assert_eq!(keys(&report), fields, "{report}");
     report
 }
 
@@ -282,10 +288,13 @@ fn delete_unconfirmed_releases_what_an_unfinished_send_held() {
             "",
         )
         .ok();
+    // A scan from height 0 ends with its report of the payments still open.
     assert!(
-        human
-            .stdout
-            .ends_with("0 revived, 0 unlocked, 0 deleted.\n"),
+        human.stdout.contains("0 revived, 0 unlocked, 0 deleted.\n"),
+        "{human:?}"
+    );
+    assert!(
+        human.stdout.ends_with("No payment is left open.\n"),
         "{human:?}"
     );
 }

@@ -240,6 +240,8 @@
             "Ok": {
               "blocks_to_next_halving": 480951,
               "connections": 0,
+              "connections_inbound": 0,
+              "connections_outbound": 0,
               "max_supply": 21000000,
               "protocol_version": 2,
               "supply": 144,
@@ -255,7 +257,7 @@
                   "randomx": 10
                 }
               },
-              "user_agent": "MW/Epic 4.1.2"
+              "user_agent": "MW/Epic 4.1.3"
             }
           }
         },

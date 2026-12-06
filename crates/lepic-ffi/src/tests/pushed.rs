@@ -216,7 +216,11 @@ async fn the_contacts_setting_is_kept_until_it_is_stopped() {
     // Without tor or a listener, the contacts share the wallet's group.
     let kept = kept.expect("set");
     assert_eq!(kept.group, "main");
-    assert_eq!(kept.options, lepic_epicbox::MuxOptions::default());
+    // The contacts' sessions rest a mailbox that cannot be reached.
+    assert_eq!(
+        kept.options,
+        lepic_epicbox::MuxOptions::default().with_rest_unreachable(true)
+    );
     assert_eq!(pushed.session.epicbox().unwrap().pushed().contacts(), None);
 }
 

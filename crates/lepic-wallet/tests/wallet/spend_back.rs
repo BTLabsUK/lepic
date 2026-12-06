@@ -23,7 +23,7 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use lepic_crypto::Commitment;
 use lepic_node::mock::{ChainOutput, MockFailure};
-use lepic_node::{LocatedKernel, Propagation, RejectionKind};
+use lepic_node::{LocatedKernel, Propagation};
 use lepic_primitives::amount::{Amount, Height};
 use lepic_primitives::output::OutputFeatures;
 use lepic_primitives::tx::{Transaction, TransactionBody};
@@ -109,10 +109,10 @@ impl Wallet {
             .receive(FILE, s1.as_text().unwrap(), None)
             .unwrap()
             .reply;
-        self.sender.harness.node.fail_next(
-            "push_transaction",
-            MockFailure::Rejected(RejectionKind::Internal),
-        );
+        self.sender
+            .harness
+            .node
+            .fail_next("push_transaction", MockFailure::PoolRefused);
         let error = self
             .sender
             .harness
@@ -367,8 +367,9 @@ fn a_move_back_the_node_never_took_ends_once_the_cancelled_payment_is_mined() {
     );
 }
 
-/// A posted move back whose input is still unspent, or whose kernel the node's pool holds, is on
-/// its way to the chain and is never ended.
+/// A posted move back whose input is still unspent, whether or not the node's pool lists its
+/// kernel, is on its way to the chain and is never ended. A pool never holds a transaction whose
+/// input is spent, so one with an input gone is decided by the chain alone.
 #[test]
 fn a_posted_move_back_on_its_way_to_the_chain_is_not_ended() {
     let wallet = Wallet::new();
@@ -386,10 +387,11 @@ fn a_posted_move_back_on_its_way_to_the_chain_is_not_ended() {
     assert_eq!(wallet.state(sent.tx_id), TxState::Posted);
 
     let pushed = wallet.sender.harness.node.pushed_transactions()[0].clone();
-    wallet.sender.harness.node.update_chain(|chain| {
-        chain.pool.push(pushed);
-        chain.outputs.clear();
-    });
+    wallet
+        .sender
+        .harness
+        .node
+        .update_chain(|chain| chain.pool.push(pushed));
     wallet.refresh();
 
     assert_eq!(wallet.state(sent.tx_id), TxState::Posted);

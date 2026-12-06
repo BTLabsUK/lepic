@@ -29,15 +29,14 @@ use lepic_primitives::params::Network;
 use lepic_slate::registry::CodecRegistry;
 use lepic_store::{
     AccountIndex, AccountRecord, CommitmentBytes, KeyId, OutputRecord, OutputStatus, Recovery,
-    Repositories, ScanFoundRecord, StoreError, StoredTransaction, TransactionEntry, TxDirection,
-    TxId, TxState, WalletStore,
+    Repositories, ScanFoundRecord, StoreError, TransactionEntry, TxDirection, TxId, TxState,
+    WalletStore,
 };
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, instrument, warn};
 
 use crate::account::{FIRST_HARDENED, OWN_KEY_WINDOW, key_counter_start, move_past_found_keys};
-use crate::cancel::{drop_holdings, self_send_partner};
 use crate::chain::{self, ChainPosition, ImplausibleNodeData};
 use crate::codecs;
 use crate::error::WalletError;
@@ -47,9 +46,8 @@ use crate::lifecycle::{self, Session};
 use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::recover::open_recovery;
-use crate::refresh::{KernelAt, final_kernel, pending_kernel};
-use crate::release::record_watch;
-use crate::state::{StateChange, apply_transition, is_final};
+use crate::refresh::RecoverOutcome;
+use crate::state::{StateChange, is_final};
 use crate::wallet::Wallet;
 
 /// Outputs asked for per `get_unspent_outputs` request, as `epic-wallet` asks.
@@ -119,8 +117,11 @@ pub enum ScanStart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanOptions {
     pub start: ScanStart,
-    /// Also unlock locked outputs found on chain and delete unconfirmed outputs not found,
-    /// cancelling their transactions: the repair `epic-wallet scan --delete_unconfirmed` runs.
+    /// Also end each payment open when the scan started by the rules of
+    /// [`Wallet::cancel`](crate::Wallet::cancel), with its spend back where cancel names one,
+    /// then unlock the locked outputs found on chain and delete the unconfirmed outputs not
+    /// found: the repair `epic-wallet scan --delete_unconfirmed` runs. A payment the pool holds
+    /// or whose spend back fails stays open and is listed in the [`ScanReport`].
     /// It applies to the outputs that were locked or unconfirmed when the scan started, and
     /// such a scan always starts from genesis, whatever `start` says, since an output mined
     /// below the start would not be found. A scan resumes an interrupted one only when this
@@ -297,6 +298,95 @@ pub struct ScanSummary {
     pub deleted: u64,
 }
 
+/// What a full scan (from height zero) found the chain to hold, after it ended what the chain
+/// decides as a refresh does: the outputs on chain, and the payments still open. A scan from
+/// any other height reports nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScanReport {
+    /// Whether the refresh the scan ran read every payment. When it failed, the node was
+    /// behind or a payment's lookup failed, the conflicts may still hold payments the next
+    /// refresh confirms or closes.
+    pub decided: bool,
+    /// One entry per account: what a fresh restore of the phrase would find.
+    pub on_chain: Vec<OnChainTotal>,
+    /// The payments still open after the decision, in id order.
+    pub conflicts: Vec<ScanConflict>,
+}
+
+/// The value of an account's stored unspent and locked outputs: the part of
+/// [`crate::event::Balance::total`] the chain holds, without the change of open payments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnChainTotal {
+    pub account: AccountIndex,
+    pub amount: Amount,
+}
+
+/// A payment a full scan found open after the chain's decision, and what the scan did to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanConflict {
+    pub tx_id: TxId,
+    /// Its state after the chain's decision, before any cancel.
+    pub state: TxState,
+    /// The value of its unconfirmed outputs the balance counts.
+    pub change: Amount,
+    /// The value of the inputs it locks.
+    pub locked: Amount,
+    pub action: ConflictAction,
+}
+
+/// What a full scan did to an open payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConflictAction {
+    /// Nothing: the scan ran without `delete_unconfirmed`.
+    Listed,
+    /// [`Wallet::cancel`] ended it so.
+    Cancelled(crate::refresh::CancelOutcome),
+    /// The chain holds its kernel: the cancel confirmed it instead.
+    Confirmed,
+    /// It was posted, so [`Wallet::recover`] pushed its spend back, as the push left it:
+    /// [`lepic_store::RecoveryState::Posted`] or [`lepic_store::RecoveryState::Uncertain`].
+    SpendingBack(lepic_store::RecoveryState),
+    /// It stays open, and why.
+    Kept(KeptOpen),
+}
+
+/// Why a full scan with `delete_unconfirmed` left a payment open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeptOpen {
+    /// The node's pool holds its kernel: a block may still mine it.
+    InPool,
+    /// The node did not answer the pool read: a pooled payment is never cancelled on a guess.
+    PoolUnread,
+    /// The node could not be asked about it, or gave an implausible answer.
+    NodeUnread,
+    /// A spend back of it, or of the payment it spends back, is open.
+    RecoveryOpen,
+    /// The node refused its spend back; the error is on the recovery.
+    SpendBackRefused,
+    /// Its spend back could not be built.
+    SpendBackFailed,
+    /// Another operation moved it on during the cancel.
+    Changed,
+}
+
+impl KeptOpen {
+    /// Why `error` from [`Wallet::cancel`] or [`Wallet::recover`] left the payment open, `None`
+    /// for an error that stops the scan: a locked wallet or a failing store.
+    fn of(error: &WalletError) -> Option<Self> {
+        match error {
+            WalletError::Locked | WalletError::Store(_) => None,
+            WalletError::InPool(_) => Some(Self::InPool),
+            WalletError::PoolUnread { .. } => Some(Self::PoolUnread),
+            WalletError::Node(_) | WalletError::Implausible(_) => Some(Self::NodeUnread),
+            WalletError::RecoveryOpen(_) => Some(Self::RecoveryOpen),
+            WalletError::ChangedDuringCancel(_) => Some(Self::Changed),
+            _ => Some(Self::SpendBackFailed),
+        }
+    }
+}
+
 pub use lepic_store::FoundDuring;
 
 /// How a scan stored an entry for an output it found with no record.
@@ -370,11 +460,9 @@ struct Page {
     update: Option<Height>,
 }
 
-/// When a scan ends the open transactions whose inputs the chain holds unspent again.
+/// The time and the codecs a stored page and the end of a scan use.
 struct Ending<'a> {
     now: Timestamp,
-    /// The tip the scan runs to, from which the kernel of an ended transaction stays watched.
-    tip: Height,
     codecs: &'a CodecRegistry,
 }
 
@@ -412,8 +500,8 @@ where
 {
     /// Scans the chain from `options.start` to the node's tip for this wallet's outputs and
     /// reconciles the store with what it finds: missing outputs are restored with a confirmed
-    /// incoming transaction each, outputs stored as spent but still unspent are revived and their
-    /// transactions cancelled. A missing output that a cancelled or expired transaction dropped
+    /// incoming transaction each, outputs stored as spent but still unspent are revived, locked
+    /// while an open payment spends them. A missing output that a cancelled or expired transaction dropped
     /// and a refresh still watches for confirms that transaction instead, as
     /// [`Wallet::refresh`] does when it finds it, and is stored as its own. Emits
     /// [`Event::Sync`] after each page and [`Event::Transaction`] for every cancelled or
@@ -427,12 +515,31 @@ where
     /// from the same start resumes after the last stored page. Fails with
     /// [`ScanError::Cancelled`], [`ScanError::Node`], [`ScanError::Implausible`], or
     /// [`WalletError::Locked`] inside [`ScanError::Wallet`].
-    #[instrument(skip_all, fields(wallet = %self.config().name))]
+    ///
+    /// A full scan, from height zero, ends as [`Wallet::scan_with_report`] describes.
     pub async fn scan(
         &self,
         options: ScanOptions,
         cancel: &ScanCancel,
     ) -> Result<ScanSummary, ScanError> {
+        Ok(self.scan_with_report(options, cancel).await?.0)
+    }
+
+    /// Scans as [`Wallet::scan`] does. A full scan, from height zero, then decides every
+    /// payment as [`Wallet::refresh`] does, so a mined payment is confirmed and one that can
+    /// never be mined closed, and returns a [`ScanReport`]: the outputs on chain per account and
+    /// the payments still open, the conflicts. With `delete_unconfirmed` each of them goes
+    /// through [`Wallet::cancel`], and a posted one, which needs its spend back, through
+    /// [`Wallet::recover`]; one the node's pool holds, one whose pool the node did not read and
+    /// one whose spend back failed stay open, each listed with the reason
+    /// ([`ConflictAction`]). Without it nothing is cancelled. A scan from another height
+    /// returns no report.
+    #[instrument(skip_all, fields(wallet = %self.config().name))]
+    pub async fn scan_with_report(
+        &self,
+        options: ScanOptions,
+        cancel: &ScanCancel,
+    ) -> Result<(ScanSummary, Option<ScanReport>), ScanError> {
         let session = self.session()?;
         let node = &self.ports().node;
         let tip = until_cancelled(cancel, node.get_tip()).await?;
@@ -449,7 +556,7 @@ where
         };
         if start_height > tip.height {
             debug!(height = %tip.height, "scan skipped");
-            return Ok(summary);
+            return Ok((summary, None));
         }
         let indices = until_cancelled(
             cancel,
@@ -519,18 +626,171 @@ where
             start_pmmr_index: indices.first_index,
             last_pmmr_index: next_index.saturating_sub(1),
         };
-        let outcome = self
-            .finish_scan(&session, repair, start_height, block)
+        let report = self
+            .end_scan(&session, repair, start_height, block, &mut summary)
             .await?;
-        summary.add(&outcome);
-        self.emit_changes(outcome.changes);
-        self.emit_changes(self.check_rewards(&session, tip.height).await?);
         self.emit(Event::Sync(SyncProgress {
             height: tip.height,
             target: tip.height,
         }));
         info!(height = %tip.height, "scan completed");
-        Ok(summary)
+        Ok((summary, report))
+    }
+
+    /// Stores the end of the scan and checks the rewards; a full scan then settles the open
+    /// payments and returns its report.
+    async fn end_scan(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        repair: Option<Arc<Repair>>,
+        start_height: Height,
+        block: ScannedBlock,
+        summary: &mut ScanSummary,
+    ) -> Result<Option<ScanReport>, ScanError> {
+        let tip = block.height;
+        let outcome = self
+            .finish_scan(session, repair.clone(), start_height, block)
+            .await?;
+        summary.add(&outcome);
+        self.emit_changes(outcome.changes);
+        self.emit_changes(self.check_rewards(session, tip).await?);
+        if start_height != Height::ZERO {
+            return Ok(None);
+        }
+        let report = self
+            .settle_open(session, repair.as_deref(), summary)
+            .await?;
+        Ok(Some(report))
+    }
+
+    /// Ends a full scan: decides every payment as a refresh does, then lists the payments left
+    /// open. A `delete_unconfirmed` scan (`repair`) cancels each that was open when it started,
+    /// spending back a posted one, and counts in `summary` the outputs it started with that the
+    /// cancels unlocked or deleted.
+    async fn settle_open(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        repair: Option<&Repair>,
+        summary: &mut ScanSummary,
+    ) -> Result<ScanReport, ScanError> {
+        let read_open = || {
+            let session = Arc::clone(session);
+            self.blocking(move |_, _| Ok(session.store.read(open_payments)))
+        };
+        // With no payment open there is nothing to decide. The scan itself is stored; a
+        // refresh that fails or holds back leaves the payments as they were, listed, for the
+        // next refresh.
+        let decided = if read_open().await??.is_empty() {
+            true
+        } else {
+            match self.refresh().await.map_err(crate::refresh::wallet_error) {
+                Ok(crate::refresh::RefreshOutcome::Refreshed(summary)) => !summary.is_partial(),
+                Ok(crate::refresh::RefreshOutcome::NodeBehind { .. }) => false,
+                Err(error @ (WalletError::Locked | WalletError::Store(_))) => {
+                    return Err(ScanError::Wallet(error));
+                }
+                Err(error) => {
+                    warn!(error = %ErrorChain(&error), "scan left the payments undecided");
+                    false
+                }
+            }
+        };
+        let open = read_open().await??;
+        let mut conflicts = Vec::with_capacity(open.len());
+        // The two entries of a send to the wallet itself are one payment: the second is listed
+        // by what ending the first did to both.
+        let mut ended: BTreeMap<TxId, ConflictAction> = BTreeMap::new();
+        for found in open {
+            let action = match repair {
+                Some(repair) if repair.open.contains(&found.tx_id) => {
+                    let pair = found
+                        .partner
+                        .and_then(|partner| ended.get(&partner).copied());
+                    let action = match pair {
+                        Some(action) => action,
+                        None => self.end_open(found.tx_id).await?,
+                    };
+                    ended.insert(found.tx_id, action);
+                    action
+                }
+                _ => ConflictAction::Listed,
+            };
+            info!(tx_id = %found.tx_id, state = crate::state::state_name(found.state), "scan found the payment open");
+            conflicts.push(ScanConflict {
+                tx_id: found.tx_id,
+                state: found.state,
+                change: found.change,
+                locked: found.locked,
+                action,
+            });
+        }
+        let session = Arc::clone(session);
+        let (on_chain, statuses) = self
+            .blocking(move |_, _| {
+                Ok(session.store.read(|repos| {
+                    Ok::<_, StoreError>((on_chain_totals(repos)?, output_statuses(repos)?))
+                }))
+            })
+            .await??;
+        if let Some(repair) = repair {
+            let status = |commitment| statuses.get(commitment).copied();
+            let unlocked = repair
+                .locked
+                .iter()
+                .filter(|commitment| status(*commitment) == Some(OutputStatus::Unspent))
+                .count();
+            let deleted = repair
+                .unconfirmed
+                .iter()
+                .filter(|commitment| status(*commitment).is_none())
+                .count();
+            summary.unlocked = summary
+                .unlocked
+                .saturating_add(u64::try_from(unlocked).unwrap_or(u64::MAX));
+            summary.deleted = summary
+                .deleted
+                .saturating_add(u64::try_from(deleted).unwrap_or(u64::MAX));
+        }
+        Ok(ScanReport {
+            decided,
+            on_chain,
+            conflicts,
+        })
+    }
+
+    /// Cancels the open payment `tx_id` as [`Wallet::cancel`] does, and spends a posted one back
+    /// as [`Wallet::recover`] does.
+    async fn end_open(&self, tx_id: TxId) -> Result<ConflictAction, ScanError> {
+        let kept = |error: WalletError| KeptOpen::of(&error).map(ConflictAction::Kept).ok_or(error);
+        match self.cancel(tx_id).await {
+            Ok(outcome) => return Ok(ConflictAction::Cancelled(outcome)),
+            Err(WalletError::OnChain(_)) => return Ok(ConflictAction::Confirmed),
+            Err(WalletError::NeedsSpendBack(_)) => {}
+            Err(error) => return Ok(kept(error)?),
+        }
+        Ok(match self.recover(tx_id).await {
+            Ok(RecoverOutcome::Recovering(recovery))
+                if recovery.state == lepic_store::RecoveryState::Failed =>
+            {
+                ConflictAction::Kept(KeptOpen::SpendBackRefused)
+            }
+            Ok(RecoverOutcome::Recovering(recovery)) => {
+                ConflictAction::SpendingBack(recovery.state)
+            }
+            Ok(RecoverOutcome::SpentElsewhere) => {
+                ConflictAction::Cancelled(crate::refresh::CancelOutcome::SpentElsewhere)
+            }
+            Err(crate::self_send::SelfSendError::Send(crate::send::SendError::Wallet(error))) => {
+                match error {
+                    WalletError::OnChain(_) => ConflictAction::Confirmed,
+                    error => kept(error)?,
+                }
+            }
+            Err(error) => {
+                debug!(tx_id = %tx_id, error = %ErrorChain(&error), "spend back not built");
+                ConflictAction::Kept(KeptOpen::SpendBackFailed)
+            }
+        })
     }
 
     /// What a scan to `tip` with `options` starts from: the stored scan state, checked against
@@ -618,7 +878,6 @@ where
                 let codecs = codecs::legacy(config.network.params().default_base_fee());
                 let ending = Ending {
                     now,
-                    tip: block.height,
                     codecs: &codecs,
                 };
                 Ok(session
@@ -639,9 +898,11 @@ where
     }
 
     /// Looks up the kernel of each block reward [`crate::coinbase::rewards_to_check`] names and
-    /// expires those the chain no longer holds ([`crate::coinbase::orphan`]). A lookup that fails
-    /// or that the node refuses leaves the reward as it is, logged, and does not fail the scan,
-    /// which is stored by then. Returns the changes.
+    /// expires those the chain no longer holds ([`crate::coinbase::orphan`]): missing from two
+    /// answers, asked for again after the node's tip was read at or above `tip`, as a refresh
+    /// requires before it ends a transaction. A lookup that fails or that the node refuses, or a
+    /// node behind `tip`, leaves the reward as it is, logged, and does not fail the scan, which
+    /// is stored by then. Returns the changes.
     async fn check_rewards(
         &self,
         session: &Arc<Session<S::Store>>,
@@ -657,16 +918,31 @@ where
             .await??
         };
         let node = &self.ports().node;
-        let mut gone = Vec::new();
+        let mut missing = Vec::new();
         for check in checks {
-            let floor = chain::kernel_floor(check.confirmed, tip);
-            // The scan is stored already; a lookup that fails leaves the reward for the next one.
-            match node.get_kernel(&check.excess, Some(floor), Some(tip)).await {
-                Ok(None) => gone.push(check.tx_id),
-                Ok(Some(_)) => {}
-                Err(error) => {
-                    warn!(tx_id = %check.tx_id, error = %ErrorChain(&error), "reward kernel lookup failed");
-                }
+            if reward_kernel_missing(node, &check, tip).await {
+                missing.push(check);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A node behind the scan may not hold a kernel the chain holds.
+        match node.get_tip().await {
+            Ok(now) if now.height >= tip => {}
+            Ok(now) => {
+                info!(height = %now.height, count = missing.len(), "node behind the scan, rewards kept");
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                warn!(error = %ErrorChain(&error), "tip unread, rewards kept");
+                return Ok(Vec::new());
+            }
+        }
+        let mut gone = Vec::new();
+        for check in missing {
+            if reward_kernel_missing(node, &check, tip).await {
+                gone.push(check.tx_id);
             }
         }
         if gone.is_empty() {
@@ -784,7 +1060,6 @@ where
             let codecs = codecs::legacy(config.network.params().default_base_fee());
             let ending = Ending {
                 now,
-                tip,
                 codecs: &codecs,
             };
             Ok(session.store.write(|repos| {
@@ -879,11 +1154,13 @@ struct ScanState {
 
 /// The outputs a `delete_unconfirmed` scan repairs: those locked or unconfirmed when it
 /// started, as `epic-wallet` reads them before it scans. Outputs a send or receive makes while
-/// the scan runs are left alone.
+/// the scan runs are left alone, and so are payments it opens: only those open at the start
+/// are cancelled.
 #[derive(Debug, Default)]
 struct Repair {
     locked: BTreeSet<CommitmentBytes>,
     unconfirmed: BTreeSet<CommitmentBytes>,
+    open: BTreeSet<TxId>,
 }
 
 fn repair_set(repos: &dyn Repositories) -> Result<Repair, StoreError> {
@@ -894,6 +1171,11 @@ fn repair_set(repos: &dyn Repositories) -> Result<Repair, StoreError> {
         }
         for output in repos.outputs(account.index, Some(OutputStatus::Unconfirmed))? {
             repair.unconfirmed.insert(*output.commitment());
+        }
+        for stored in repos.transactions(account.index)? {
+            if !is_final(stored.entry.state) {
+                repair.open.insert(stored.id);
+            }
         }
     }
     Ok(repair)
@@ -1139,8 +1421,9 @@ fn reconcile(
     let repaired = |set: fn(&Repair) -> &BTreeSet<CommitmentBytes>| {
         repair.is_some_and(|repair| set(repair).contains(stored.commitment()))
     };
-    // The output is stored before its transaction is cancelled, which then leaves it alone.
-    let cancel = match stored.status {
+    // An input of an open payment stays locked: the decision at the end of a full scan, and
+    // a cancel under `delete_unconfirmed`, end that payment by the rules of a refresh.
+    let unlock = match stored.status {
         OutputStatus::Spent if !revivable => {
             debug!(height = %found.height, "output revival not confirmed");
             false
@@ -1149,11 +1432,16 @@ fn reconcile(
             outcome.revived = outcome.revived.saturating_add(1);
             debug!(height = %found.height, "output revived");
             other_wallet::revived(repos, &stored)?;
-            true
+            stored.status = if open_payment(repos, stored.tx)? {
+                OutputStatus::Locked
+            } else {
+                OutputStatus::Unspent
+            };
+            repos.put_output(&stored)?;
+            return Ok(());
         }
         OutputStatus::Locked if repaired(|repair| &repair.locked) => {
-            outcome.unlocked = outcome.unlocked.saturating_add(1);
-            true
+            !open_payment(repos, stored.tx)?
         }
         // A block reward a reorganisation orphaned, which the chain holds again.
         OutputStatus::Unconfirmed if crate::coinbase::is_orphaned(&stored) => {
@@ -1189,10 +1477,10 @@ fn reconcile(
         }
         OutputStatus::Unconfirmed | OutputStatus::Unspent | OutputStatus::Locked => false,
     };
-    if cancel {
+    if unlock {
+        outcome.unlocked = outcome.unlocked.saturating_add(1);
         stored.status = OutputStatus::Unspent;
         repos.put_output(&stored)?;
-        cancel_open(repos, stored.tx, ending, outcome)?;
     } else if changed {
         repos.put_output(&stored)?;
     }
@@ -1233,18 +1521,21 @@ fn restore_missing(
     let tx = match linked {
         Some(linked) => linked,
         None => {
-            let tx = repos.insert_transaction(&TransactionEntry {
-                account: output.account,
-                direction: TxDirection::Incoming,
-                state: TxState::Confirmed,
-                slate_id: None,
-                transport: None,
-                amount_credited: output.amount,
-                amount_debited: Amount::ZERO,
-                fee: None,
-                created_at,
-                updated_at: created_at,
-            })?;
+            let tx = crate::state::insert_entry(
+                repos,
+                &TransactionEntry {
+                    account: output.account,
+                    direction: TxDirection::Incoming,
+                    state: TxState::Confirmed,
+                    slate_id: None,
+                    transport: None,
+                    amount_credited: output.amount,
+                    amount_debited: Amount::ZERO,
+                    fee: None,
+                    created_at,
+                    updated_at: created_at,
+                },
+            )?;
             repos.set_confirmed_height(tx, output.height)?;
             // An update scan over recent blocks finds what another wallet on the phrase
             // received; a restore or a scan from genesis finds what no record explains, and so
@@ -1336,88 +1627,91 @@ fn in_open_recovery(repos: &dyn Repositories, tx: Option<TxId>) -> Result<bool, 
     }
 }
 
-/// Cancels the open transaction an output belongs to as a cancel by the user does: its
-/// unconfirmed outputs are deleted, the inputs it locked unlocked, and its private context and
-/// pending deliveries dropped. Either entry of a send to the wallet itself takes the other
-/// along. A confirmed, cancelled or expired one is left alone, as `epic-wallet` leaves every
-/// type but the open ones.
-fn cancel_open(
-    repos: &mut dyn Repositories,
-    tx: Option<TxId>,
-    ending: &Ending<'_>,
-    outcome: &mut PageOutcome,
-) -> Result<(), ScanError> {
-    let Some(tx_id) = tx else {
-        return Ok(());
-    };
-    let Some(entry) = repos.transaction(tx_id)? else {
-        return Ok(());
-    };
-    if is_final(entry.state) || in_open_recovery(repos, tx)? {
-        return Ok(());
-    }
-    let kernel = ended_kernel(repos, ending.codecs, tx_id, &entry)?;
-    cancel_one(repos, tx_id, &entry, kernel, ending, outcome)?;
-    if let Some(partner) = self_send_partner(repos, &entry)?
-        && !is_final(partner.entry.state)
-    {
-        cancel_one(repos, partner.id, &partner.entry, kernel, ending, outcome)?;
-    }
-    Ok(())
+/// A payment open after a full scan's decision, with what it counts.
+struct OpenPayment {
+    tx_id: TxId,
+    /// The other entry of the send to the wallet itself this one belongs to.
+    partner: Option<TxId>,
+    state: TxState,
+    change: Amount,
+    locked: Amount,
 }
 
-/// The kernel a transaction the scan ends may still be mined with, and the height below which
-/// it cannot be: one finalized or posted here, an invoice payment with its I2, or a received
-/// payment with its S2. A posted transaction whose block a reorganisation undid is usually
-/// mined again.
-fn ended_kernel(
-    repos: &dyn Repositories,
-    codecs: &CodecRegistry,
-    tx_id: TxId,
-    entry: &TransactionEntry,
-) -> Result<Option<KernelAt>, StoreError> {
-    match (entry.state, entry.slate_id) {
-        (TxState::Posted, Some(slate_id)) => final_kernel(repos, codecs, tx_id, slate_id),
-        _ => pending_kernel(
-            repos,
-            codecs,
-            &StoredTransaction {
-                id: tx_id,
-                entry: entry.clone(),
-            },
-        ),
-    }
-}
-
-/// Ends the transaction as a cancel does: with `kernel` watched from the scan's tip, so a
-/// refresh confirms it and restores its outputs if the chain mines it after all.
-fn cancel_one(
-    repos: &mut dyn Repositories,
-    tx_id: TxId,
-    entry: &TransactionEntry,
-    kernel: Option<KernelAt>,
-    ending: &Ending<'_>,
-    outcome: &mut PageOutcome,
-) -> Result<(), ScanError> {
-    for output in repos.outputs_of_transaction(tx_id)? {
-        match output.status {
-            OutputStatus::Unconfirmed => outcome.deleted = outcome.deleted.saturating_add(1),
-            OutputStatus::Locked => outcome.unlocked = outcome.unlocked.saturating_add(1),
-            OutputStatus::Unspent | OutputStatus::Spent => {}
+/// Every open payment over all accounts, in id order.
+fn open_payments(repos: &dyn Repositories) -> Result<Vec<OpenPayment>, StoreError> {
+    let mut open = Vec::new();
+    for account in repos.accounts()? {
+        for stored in repos.transactions(account.index)? {
+            if is_final(stored.entry.state) {
+                continue;
+            }
+            let mut payment = OpenPayment {
+                tx_id: stored.id,
+                partner: crate::cancel::self_send_partner(repos, &stored.entry)?
+                    .map(|partner| partner.id),
+                state: stored.entry.state,
+                change: Amount::ZERO,
+                locked: Amount::ZERO,
+            };
+            for output in repos.outputs_of_transaction(stored.id)? {
+                let value = match output.status {
+                    OutputStatus::Unconfirmed => &mut payment.change,
+                    OutputStatus::Locked => &mut payment.locked,
+                    OutputStatus::Unspent | OutputStatus::Spent => continue,
+                };
+                *value = Amount::new(value.value().saturating_add(output.amount.value()));
+            }
+            open.push(payment);
         }
     }
-    if let Some((excess, min_height)) = kernel {
-        record_watch(repos, tx_id, excess, min_height, ending.tip)?;
-    }
-    drop_holdings(repos, tx_id, entry)?;
-    if let Some(change) = apply_transition(repos, tx_id, TxState::Cancelled, ending.now)? {
-        outcome.changes.push(change);
-    }
-    Ok(())
+    open.sort_by_key(|payment| payment.tx_id);
+    Ok(open)
 }
 
-/// Ends a scan: the `delete_unconfirmed` repair, then the scanned position replaces the
-/// checkpoint. A scan from genesis has found every output key in use. A scan from at or below
+/// The status of every stored output, by commitment.
+fn output_statuses(
+    repos: &dyn Repositories,
+) -> Result<BTreeMap<CommitmentBytes, OutputStatus>, StoreError> {
+    let mut statuses = BTreeMap::new();
+    for account in repos.accounts()? {
+        for output in repos.outputs(account.index, None)? {
+            statuses.insert(*output.commitment(), output.status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// The value of each account's unspent and locked outputs.
+fn on_chain_totals(repos: &dyn Repositories) -> Result<Vec<OnChainTotal>, StoreError> {
+    let mut totals = Vec::new();
+    for account in repos.accounts()? {
+        let amount = repos
+            .outputs(account.index, None)?
+            .iter()
+            .filter(|output| matches!(output.status, OutputStatus::Unspent | OutputStatus::Locked))
+            .fold(0_u64, |sum, output| {
+                sum.saturating_add(output.amount.value())
+            });
+        totals.push(OnChainTotal {
+            account: account.index,
+            amount: Amount::new(amount),
+        });
+    }
+    Ok(totals)
+}
+
+/// Whether `tx` names a payment still open: one a refresh, a cancel or a recovery may end.
+fn open_payment(repos: &dyn Repositories, tx: Option<TxId>) -> Result<bool, StoreError> {
+    let Some(tx_id) = tx else {
+        return Ok(false);
+    };
+    Ok(repos
+        .transaction(tx_id)?
+        .is_some_and(|entry| !is_final(entry.state)))
+}
+
+/// Ends a scan: the `delete_unconfirmed` repair deletes the unconfirmed outputs left that no
+/// open payment holds, then the scanned position replaces the checkpoint. A scan from genesis has found every output key in use. A scan from at or below
 /// the start of a pending restore from a start height completes that restore without
 /// claiming genesis: the outputs below it stay unknown, and the imported history is not
 /// judged against them.
@@ -1441,16 +1735,13 @@ fn finish(
         let Some(output) = unconfirmed(repos)? else {
             continue;
         };
-        // An orphaned block reward stays with its expired entry, as the record of it.
-        if in_open_recovery(repos, output.tx)? || crate::coinbase::is_orphaned(&output) {
+        // An orphaned block reward stays with its expired entry, as the record of it. The
+        // change of an open payment goes with that payment, when the scan's cancel ends it.
+        if open_payment(repos, output.tx)? || crate::coinbase::is_orphaned(&output) {
             continue;
         }
-        cancel_open(repos, output.tx, ending, &mut outcome)?;
-        // An output of a transaction no cancel applies to is deleted on its own.
-        if unconfirmed(repos)?.is_some() {
-            repos.delete_output(commitment)?;
-            outcome.deleted = outcome.deleted.saturating_add(1);
-        }
+        repos.delete_output(commitment)?;
+        outcome.deleted = outcome.deleted.saturating_add(1);
     }
     repos.put_setting(LAST_SCANNED_SETTING, &block.encode())?;
     repos.delete_setting(CHECKPOINT_SETTING)?;
@@ -1469,80 +1760,27 @@ fn finish(
     Ok(outcome)
 }
 
+/// Whether the node answers that the kernel of the block reward `check` names is not on its chain
+/// from the reward's floor to `tip`. A lookup that fails counts as found, logged: the scan is
+/// stored already, and the next one asks again.
+async fn reward_kernel_missing(
+    node: &impl NodeApi,
+    check: &crate::coinbase::RewardCheck,
+    tip: Height,
+) -> bool {
+    let floor = chain::kernel_floor(check.confirmed, tip);
+    match node.get_kernel(&check.excess, Some(floor), Some(tip)).await {
+        Ok(found) => found.is_none(),
+        Err(error) => {
+            warn!(tx_id = %check.tx_id, error = %ErrorChain(&error), "reward kernel lookup failed");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A posted send whose input a scan finds unspent again, as after a reorganisation undid
-    /// its block, is cancelled with its kernel watched, so a refresh confirms it if the chain
-    /// mines it again.
-    #[test]
-    fn a_posted_send_a_scan_cancels_keeps_its_kernel_watched() {
-        let vector: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../testdata/vectors/slates/send_file_plain_s3_v3.json"
-        ))
-        .unwrap();
-        let s3 = vector["expected"]["json"].as_str().unwrap().to_owned();
-        let slate_id: uuid::Uuid = vector["expected"]["slate_id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let store = lepic_store::MemoryStore::new(lepic_store::StoreKeys::from_bytes(
-            [1; lepic_store::CONTEXT_KEY_LEN],
-            [1; lepic_store::CONTEXT_KEY_LEN],
-        ));
-        let now = Timestamp::UNIX_EPOCH;
-        let tx_id = store
-            .write(|repos| {
-                repos.put_account(&AccountRecord {
-                    index: AccountIndex(0),
-                    label: "default".to_owned(),
-                    next_child: 0,
-                })?;
-                let tx_id = repos.insert_transaction(&TransactionEntry {
-                    account: AccountIndex(0),
-                    direction: TxDirection::Outgoing,
-                    state: TxState::Posted,
-                    slate_id: Some(slate_id),
-                    transport: Some("file".to_owned()),
-                    amount_credited: Amount::ZERO,
-                    amount_debited: Amount::ZERO,
-                    fee: None,
-                    created_at: now,
-                    updated_at: now,
-                })?;
-                repos.insert_slate(&lepic_store::StoredSlate {
-                    slate_id,
-                    stage: lepic_store::SlateStage::Standard3,
-                    codec: "legacy-v3".to_owned(),
-                    bytes: s3.into_bytes(),
-                })?;
-                Ok::<_, StoreError>(tx_id)
-            })
-            .unwrap();
-        let codecs = codecs::legacy(Network::Floonet.params().default_base_fee());
-        let ending = Ending {
-            now,
-            tip: Height::new(100),
-            codecs: &codecs,
-        };
-
-        store
-            .write(|repos| cancel_open(repos, Some(tx_id), &ending, &mut PageOutcome::default()))
-            .unwrap();
-
-        let (state, watch) = store
-            .read(|repos| {
-                Ok::<_, StoreError>((
-                    repos.transaction(tx_id)?.unwrap().state,
-                    repos.tx_watch(tx_id)?,
-                ))
-            })
-            .unwrap();
-        assert_eq!(state, TxState::Cancelled);
-        assert!(watch.is_some(), "the kernel stays watched");
-    }
 
     #[test]
     fn found_keys_move_the_counter_only_within_this_installs_window() {

@@ -32,18 +32,19 @@ pub struct ClientSettings {
     pub max_response_bytes: usize,
 }
 
-/// A rustls client configuration with the ring provider and the Mozilla roots, built without
+/// A rustls client configuration with the aws-lc-rs provider and the Mozilla roots, built without
 /// touching any process-wide default.
 pub fn webpki_tls_config() -> Result<Arc<ClientConfig>, ClientError> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(ClientError::TlsConfig)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(ClientError::TlsConfig)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

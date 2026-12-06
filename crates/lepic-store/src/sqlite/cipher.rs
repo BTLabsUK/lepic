@@ -29,7 +29,7 @@ const TAG_LEN: usize = 16;
 const CHECK_LEN: usize = 1 + SALT_LEN + TAG_LEN;
 
 /// Tells SQLite3MC to take the bytes after it as the key itself, not as a password to stretch.
-const RAW_KEY_PREFIX: &[u8; 4] = b"raw:";
+const RAW_KEY_PREFIX: &[u8; 8] = b"raw:bin:";
 const RAW_KEY_LEN: usize = RAW_KEY_PREFIX.len() + STORE_KEY_LEN;
 
 /// Makes SQLite wipe every allocation it frees, in the whole process, from now on (SQLite3MC's
@@ -341,7 +341,10 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let target = format!("file:{}?cipher=chacha20&key=raw:{hex_key}", copy.display());
+        let target = format!(
+            "file:{}?cipher=chacha20&key=raw:hex:{hex_key}",
+            copy.display()
+        );
         reader.execute("VACUUM INTO ?1", [&target]).unwrap();
         drop(reader);
 

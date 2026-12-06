@@ -20,6 +20,7 @@ use std::time::Duration;
 use lepic_crypto::PublicKey;
 use lepic_epicbox::{Network as RelayNetwork, RELAY_RETENTION, TRANSPORT_ID};
 use lepic_methods::epicbox::Epicbox;
+use lepic_node::Propagation;
 use lepic_node::mock::MockFailure;
 use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_store::{AccountIndex, InboxEntry, InboxStatus, TxDirection, TxState, WalletStore};
@@ -470,6 +471,27 @@ fn an_answer_from_another_key_than_the_receivers_is_not_finalized() {
     assert_eq!(finalized.finalized, 1);
     assert_eq!(world.sender_state(), TxState::Posted);
     assert_eq!(world.sender.harness.node.pushed_transactions().len(), 1);
+}
+
+/// The payment the listener finalizes as its answer arrives is pushed as the host chose.
+#[test]
+fn an_answer_from_the_relay_is_pushed_as_the_host_chose() {
+    let world = World::new();
+    world.sender.wallet.set_push_propagation(Propagation::Fluff);
+    world.block_on(world.send());
+    world
+        .block_on(world.receiver_epicbox.drain(&world.receiver_wallet))
+        .unwrap();
+
+    let finalized = world
+        .block_on(world.sender_epicbox.drain(&world.sender.wallet))
+        .unwrap();
+
+    assert_eq!(finalized.finalized, 1);
+    assert_eq!(
+        world.sender.harness.node.pushed_propagations(),
+        [Propagation::Fluff]
+    );
 }
 
 /// The S1 the sender posted, read without acknowledging it, so the relay delivers it again.

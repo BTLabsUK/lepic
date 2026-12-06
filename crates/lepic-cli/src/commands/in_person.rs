@@ -117,7 +117,7 @@ impl<H: Host> Run<'_, H> {
                     .in_person_finalize(
                         slate_id(&args.slate.slate_id)?,
                         args.answer,
-                        propagation(args.fluff.fluff),
+                        propagation(&opened.wallet, args.fluff.fluff),
                     )
                     .await?;
                 Report::Finalize(FinalizeReport {

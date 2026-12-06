@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lepic_primitives::error_chain::ErrorChain;
 use tokio::sync::{mpsc, oneshot};
@@ -19,6 +19,7 @@ use crate::mux_frame::{
     AttachEntry, MAX_ATTACH_PER_FRAME, MAX_MAILBOXES_PER_SOCKET, MuxClientFrame, RelayTxId,
     ResumeToken, attach_text,
 };
+use crate::pause::{PauseWatch, Switch};
 use crate::session::{Connection, Connector, deadline_after};
 
 use super::budget::WaitingBudget;
@@ -28,8 +29,9 @@ use super::link::{Link, Lost, PendingKind, PostReply, StoredIds, sleep_until_opt
 use super::negotiate::Refusal;
 use super::{
     Command, Delivery, End, HealthNote, MuxCancelOutcome, MuxError, MuxEvent, MuxOptions,
-    MuxPostError, MuxPostNotSent, MuxState, MuxWaiting, Post, Shared,
+    MuxPostError, MuxPostNotSent, MuxState, MuxWaiting, Post, REST_FIRST, REST_MAX, Shared,
 };
+use crate::sessions::Owner;
 
 /// Greetings left unanswered, one after another, before a relay that never offered mux/1 is taken
 /// as not offering it.
@@ -37,6 +39,17 @@ const MAX_GREETING_TIMEOUTS: u32 = 3;
 
 /// How long leaving a socket may take.
 const LEAVE_GRACE: Duration = Duration::from_millis(500);
+
+/// How a wait before the next attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitEnd {
+    /// The wait ran out, or a read asked for the attempt now.
+    Due,
+    /// [`Command::Wake`] or the app's network switch ended it.
+    Woken,
+    /// The session was stopped.
+    Stopped,
+}
 
 enum Wake {
     Cancel,
@@ -49,6 +62,7 @@ enum Wake {
     Route,
     Reclaim,
     RetryAttach,
+    Switched,
 }
 
 pub(super) struct Manager {
@@ -82,6 +96,11 @@ pub(super) struct Manager {
     pub(super) shared: Arc<Shared>,
     /// The `Waiting` requests left to send, kept across sockets.
     pub(super) waiting: WaitingBudget,
+    /// When the current socket opened; `None` until it does.
+    pub(super) opened_at: Option<Instant>,
+    /// Sockets in a row that could not reach the relay.
+    pub(super) connect_failures: u32,
+    pub(super) pause: PauseWatch,
 }
 
 impl Manager {
@@ -98,6 +117,13 @@ impl Manager {
         let ping_every = self.settings.ping_interval;
         let mut attempt: u32 = 1;
         loop {
+            if self.pause.look() == Switch::Paused {
+                if self.hold_paused().await == WaitEnd::Stopped {
+                    self.set_state(MuxState::Stopped);
+                    return End::Stopped;
+                }
+                attempt = 1;
+            }
             self.set_state(MuxState::Connecting { attempt });
             let started = Instant::now();
             let lost = match self.session().await {
@@ -110,20 +136,154 @@ impl Manager {
                 }
                 Err(lost) => lost,
             };
+            let up_s = self
+                .opened_at
+                .take()
+                .map(|opened| opened.elapsed().as_secs());
+            if let Lost::Paused | Lost::Reconnect = lost {
+                // Closed on purpose: no loss to count and no wait; the top of the loop holds or
+                // dials.
+                debug!(
+                    loss = lost.code(),
+                    mailbox_host = %self.mailbox_host(),
+                    group = self.shared.group(),
+                    owner = self.owners(),
+                    up_s,
+                    "epicbox mux session closed by the app"
+                );
+                attempt = 1;
+                self.connect_failures = 0;
+                continue;
+            }
             self.shared.lost_socket(&lost.to_string());
             let stayed_up = started.elapsed() >= ping_every;
             if stayed_up {
                 attempt = 0;
             }
             attempt = attempt.saturating_add(1);
-            let delay = self.retry_delay(&lost, attempt, stayed_up);
-            let retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-            warn!(attempt, retry_in_ms, reason = %lost, "epicbox mux session lost, retrying");
+            let unreachable = matches!(lost, Lost::Connect(_));
+            self.connect_failures = if unreachable {
+                self.connect_failures.saturating_add(1)
+            } else {
+                0
+            };
+            self.shared
+                .unreachable
+                .store(unreachable, Ordering::Relaxed);
+            let backoff = self.retry_delay(&lost, attempt, stayed_up);
+            let rest = self.rest();
+            let delay = rest.map_or(backoff, |rest| backoff.max(rest));
+            self.log_lost(&lost, up_s, attempt, delay, rest.is_some());
             self.set_state(MuxState::Waiting { attempt, delay });
-            if self.wait(delay).await {
-                self.set_state(MuxState::Stopped);
-                return End::Stopped;
+            if rest.is_some() {
+                self.shared
+                    .note(HealthNote::Resting(SystemTime::now().checked_add(delay)));
             }
+            let fallback = rest.map(|_| (attempt, backoff));
+            let ended = self.wait(delay, fallback).await;
+            if rest.is_some() {
+                self.shared.note(HealthNote::Resting(None));
+            }
+            match ended {
+                WaitEnd::Stopped => {
+                    self.set_state(MuxState::Stopped);
+                    return End::Stopped;
+                }
+                WaitEnd::Woken => {
+                    attempt = 1;
+                    self.connect_failures = 0;
+                }
+                WaitEnd::Due => {}
+            }
+        }
+    }
+
+    /// Holds without a socket while the network is paused, still taking commands. Every
+    /// rest and backoff ends with it; a mailbox another socket took over keeps its hold-off.
+    /// Returns [`WaitEnd::Woken`] on the resume.
+    async fn hold_paused(&mut self) -> WaitEnd {
+        self.set_state(MuxState::Paused);
+        self.connect_failures = 0;
+        self.shared.unreachable.store(false, Ordering::Relaxed);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return WaitEnd::Stopped,
+                command = self.commands.recv() => match command {
+                    Some(command) => self.apply_offline(command),
+                    None => return WaitEnd::Stopped,
+                },
+                () = self.pause.resumed() => return WaitEnd::Woken,
+            }
+        }
+    }
+
+    /// The rest after this socket, when the session rests: the relay could not be reached,
+    /// [`MuxOptions::rest_unreachable`] is set and the payments listener claims no mailbox
+    /// here.
+    fn rest(&self) -> Option<Duration> {
+        let payments = self
+            .claims
+            .get(Owner::Payments.as_str())
+            .is_some_and(|claim| !claim.is_empty());
+        if self.connect_failures == 0 || !self.options.rest_unreachable || payments {
+            return None;
+        }
+        let factor = 1_u32
+            .checked_shl(self.connect_failures.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        Some(REST_FIRST.saturating_mul(factor).min(REST_MAX))
+    }
+
+    /// Logs a lost socket: a warning, but for a rest that goes on, which is told once when it
+    /// starts.
+    fn log_lost(&self, lost: &Lost, up_s: Option<u64>, attempt: u32, delay: Duration, rest: bool) {
+        let retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        let (loss, mailbox_host, group, owner) = (
+            lost.code(),
+            self.mailbox_host(),
+            self.shared.group(),
+            self.owners(),
+        );
+        if !rest {
+            warn!(
+                loss,
+                %mailbox_host,
+                group,
+                owner,
+                up_s,
+                attempt,
+                retry_in_ms,
+                reason = %lost,
+                "epicbox mux session lost, retrying"
+            );
+            return;
+        }
+        let rest_s = delay.as_secs();
+        if self.connect_failures <= 1 {
+            warn!(
+                loss,
+                %mailbox_host,
+                group,
+                owner,
+                rest_s,
+                attempt,
+                retry_in_ms,
+                reason = %lost,
+                "epicbox mailbox unreachable, resting"
+            );
+        } else {
+            debug!(
+                loss,
+                %mailbox_host,
+                group,
+                owner,
+                rest_s,
+                attempt,
+                retry_in_ms,
+                reason = %lost,
+                "epicbox mailbox still unreachable, resting"
+            );
         }
     }
 
@@ -141,6 +301,23 @@ impl Manager {
         }
     }
 
+    /// The relay as dialled, `domain:port`, for the log lines.
+    pub(super) fn mailbox_host(&self) -> String {
+        let endpoint = &self.settings.endpoint;
+        format!("{}:{}", endpoint.domain(), endpoint.port())
+    }
+
+    /// The owners that claim mailboxes here, joined by `+`; `None` when none does.
+    pub(super) fn owners(&self) -> Option<String> {
+        let owners: Vec<&str> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| !claim.is_empty())
+            .map(|(owner, _)| owner.as_str())
+            .collect();
+        (!owners.is_empty()).then(|| owners.join("+"))
+    }
+
     /// A wait between [`MuxOptions::first_reconnect_from`] and
     /// [`MuxOptions::first_reconnect_to`], placed by `random`.
     fn first_reconnect(&self, random: u32) -> Duration {
@@ -155,19 +332,53 @@ impl Manager {
         from.saturating_add(Duration::from_nanos(offset))
     }
 
-    /// Sleeps for `delay` while still taking commands. `true` when the session was stopped.
-    pub(super) async fn wait(&mut self, delay: Duration) -> bool {
-        let until = deadline_after(delay);
+    /// Sleeps for `delay` while still taking commands. A read's [`Command::Retry`] ends it only
+    /// when the relay was reached, [`Command::Wake`] and the app's network switch always.
+    ///
+    /// `rest` is `Some((attempt, backoff))` when the wait is a rest. A command that makes the
+    /// session stop resting (a payments claim arrived) shortens the wait to `backoff`, counted
+    /// from its start: the session then waits as one that never rests.
+    pub(super) async fn wait(&mut self, delay: Duration, rest: Option<(u32, Duration)>) -> WaitEnd {
+        let started = Instant::now();
+        let mut until = deadline_after(delay);
+        let mut resting = rest;
         loop {
             tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => return true,
+                () = self.cancel.cancelled() => return WaitEnd::Stopped,
+                () = self.pause.switched() => return WaitEnd::Woken,
                 command = self.commands.recv() => match command {
-                    Some(Command::Retry) => return false,
-                    Some(command) => self.apply_offline(command),
-                    None => return true,
+                    Some(Command::Retry) if self.connect_failures == 0 => return WaitEnd::Due,
+                    Some(Command::Wake) => {
+                        if resting.is_some() {
+                            info!(
+                                group = self.shared.group(),
+                                mailbox_host = %self.mailbox_host(),
+                                reason = "woken",
+                                "epicbox mailbox rest ended early"
+                            );
+                        }
+                        return WaitEnd::Woken;
+                    }
+                    Some(command) => {
+                        self.apply_offline(command);
+                        if let Some((attempt, backoff)) = resting
+                            && self.rest().is_none()
+                        {
+                            resting = None;
+                            self.shared.note(HealthNote::Resting(None));
+                            debug!(
+                                group = self.shared.group(),
+                                owner = self.owners(),
+                                "epicbox mailbox claimed by payments, rest ends"
+                            );
+                            self.set_state(MuxState::Waiting { attempt, delay: backoff });
+                            until = until.min(started.checked_add(backoff).unwrap_or(until));
+                        }
+                    }
+                    None => return WaitEnd::Stopped,
                 },
-                () = sleep_until(until) => return false,
+                () = sleep_until(until) => return WaitEnd::Due,
             }
         }
     }
@@ -211,7 +422,7 @@ impl Manager {
             Command::Waiting { reply, .. } => {
                 let _ = reply.send(Err(MuxError::NotConnected));
             }
-            Command::Retry => {}
+            Command::Retry | Command::Wake => {}
             Command::TakeBack => {
                 self.reclaim(None);
             }
@@ -224,8 +435,14 @@ impl Manager {
         let mut connection = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Ok(End::Stopped),
-            opened = Connection::open(self.connector.as_ref(), &endpoint, connect_timeout) => opened?,
+            () = self.pause.switched() => return Err(self.switch_loss()),
+            opened = Connection::open(self.connector.as_ref(), &endpoint, connect_timeout) => {
+                opened.map_err(Lost::Connect)?
+            }
         };
+        self.opened_at = Some(Instant::now());
+        self.connect_failures = 0;
+        self.shared.unreachable.store(false, Ordering::Relaxed);
         bump(&self.shared.counters.sockets_opened);
         let negotiated = tokio::select! {
             biased;
@@ -233,7 +450,11 @@ impl Manager {
                 connection.close().await;
                 return Ok(End::Stopped);
             }
-            negotiated = self.negotiate(&mut connection) => negotiated,
+            () = self.pause.switched() => {
+                connection.close().await;
+                return Err(self.switch_loss());
+            }
+            negotiated = Self::negotiate(&self.settings, &mut connection) => negotiated,
         };
         let negotiated = match negotiated {
             Ok(negotiated) => negotiated,
@@ -259,11 +480,11 @@ impl Manager {
                     self.shared.greeted(false);
                     return Ok(End::NotOffered);
                 }
-                return Err(Lost::Client(error));
+                return Err(Lost::Handshake(error));
             }
             Err(Refusal::Rejected(error) | Refusal::Silent(error) | Refusal::Failed(error)) => {
                 connection.close().await;
-                return Err(Lost::Client(error));
+                return Err(Lost::Handshake(error));
             }
         };
         self.offered = true;
@@ -297,7 +518,17 @@ impl Manager {
     /// socket took over stays with it until its hold-off ends: a reconnect is no reason to take
     /// it back, or two installs would trade it on every lost socket.
     async fn begin(&mut self, link: &mut Link) -> Result<(), Lost> {
-        self.reclaim(Some(Instant::now()));
+        let now = Instant::now();
+        self.reclaim(Some(now));
+        if let Some(until) = self.replaced.values().max() {
+            info!(
+                group = self.shared.group(),
+                mailbox_host = %self.mailbox_host(),
+                mailboxes = self.replaced.len(),
+                hold_s = until.saturating_duration_since(now).as_secs(),
+                "epicbox mux mailboxes still held off for another socket"
+            );
+        }
         if self
             .entries
             .values()
@@ -332,6 +563,13 @@ impl Manager {
         if self.replaced.len() == before {
             return false;
         }
+        info!(
+            group = self.shared.group(),
+            mailbox_host = %self.mailbox_host(),
+            mailboxes = before.saturating_sub(self.replaced.len()),
+            reason = if now.is_some() { "expired" } else { "taken_back" },
+            "epicbox mux hold-off ended"
+        );
         let kept: std::collections::BTreeSet<String> = self.replaced.keys().cloned().collect();
         self.shared.layout().replaced = kept;
         true
@@ -455,6 +693,7 @@ impl Manager {
             let wake = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => Wake::Cancel,
+                () = self.pause.switched() => Wake::Switched,
                 command = self.commands.recv() => Wake::Command(command),
                 text = link.connection.receive_text() => Wake::Text(text),
                 () = sleep_until_opt(ack_due) => Wake::AckDue,
@@ -509,7 +748,19 @@ impl Manager {
                     self.leave(link).await;
                     return Err(Lost::Rerouted);
                 }
+                Wake::Switched => {
+                    self.leave(link).await;
+                    return Err(self.switch_loss());
+                }
             }
+        }
+    }
+
+    /// Why the app's switch ends the socket: a pause, or a reconnect while running.
+    fn switch_loss(&mut self) -> Lost {
+        match self.pause.look() {
+            Switch::Paused => Lost::Paused,
+            Switch::Running => Lost::Reconnect,
         }
     }
 
@@ -600,7 +851,7 @@ impl Manager {
             }
             Command::Post { post, reply } => self.send_post(link, post, reply).await?,
             Command::Waiting { socket, reply } => self.ask_waiting(link, socket, reply).await?,
-            Command::Retry => {}
+            Command::Retry | Command::Wake => {}
             Command::TakeBack => self.attach_reclaimed(link, None).await?,
         }
         Ok(())

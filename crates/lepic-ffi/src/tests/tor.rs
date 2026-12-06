@@ -25,6 +25,7 @@ use crate::api::error::WalletErrorKind;
 use crate::api::secret_store::AppSecretStore;
 use crate::api::tor::{TorEvent, TorEventKind, TorFailureKind, TorStatusKind};
 use crate::api::types::{Chain, TxStatus, WalletConfig};
+use crate::api::wallet::EpicWallet;
 use crate::session::{SeedOrigin, Session, TorReport};
 
 /// A cookie no other fake tor in this test run has: a start halts a tor that knows the cookie
@@ -584,6 +585,39 @@ async fn the_relay_goes_through_tor_while_it_runs_and_the_setting_is_on() {
     bob.stop_tor();
     events.wait_for(TorEventKind::Stopped).await;
     assert!(bob.epicbox_over_tor() && !bob.relay_through_tor());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wallet_says_whether_the_relays_are_reached_through_tor() {
+    let fixture = super::Fixture::new();
+    let mut config = fixture.config();
+    let secret = crate::node::NodeSecret::take(&mut config);
+    let session = Session::new(
+        &fixture.runtime.inner,
+        &config,
+        &secret,
+        AppSecretStore::in_memory(),
+    )
+    .await
+    .unwrap();
+    session
+        .create(SeedOrigin::Generate, password())
+        .await
+        .unwrap();
+    let wallet = EpicWallet::of_session(Arc::new(session));
+    assert!(wallet.epicbox_over_tor(), "on by default");
+    assert!(
+        !wallet.epicbox_through_tor(),
+        "direct while no tor is expected"
+    );
+
+    wallet.expect_tor().unwrap();
+    assert!(wallet.epicbox_through_tor());
+    wallet.set_epicbox_over_tor(false);
+    assert!(
+        !wallet.epicbox_through_tor(),
+        "the setting off goes directly"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

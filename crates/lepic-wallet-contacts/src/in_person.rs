@@ -1418,11 +1418,12 @@ where
     /// direct route is not tried.
     ///
     /// Only an answer whose transaction is still sent or received is posted: once it is
-    /// cancelled, the answer no longer moves money. A direct route that refuses the answer
-    /// cancels nothing: the caller reads its reason.
+    /// cancelled, the answer no longer moves money. Nor is a payment the user started spending
+    /// back with [`lepic_wallet::Wallet::recover`], even one whose recovery failed. A direct
+    /// route that refuses the answer cancels nothing: the caller reads its reason.
     ///
     /// Fails with [`ContactError::InPerson`] when no answer is stored, the code named no
-    /// mailbox and no direct route, or the transaction was cancelled or ended
+    /// mailbox and no direct route, or the transaction was cancelled, ended or spent back
     /// ([`InPersonRefusal::Ended`]), [`ContactError::Offline`], and, for a code that named a
     /// mailbox and no direct route, [`ContactError::Relay`] when the post failed; posting
     /// again is safe.
@@ -1443,7 +1444,9 @@ where
                 session.store.read(|repos| {
                     let state = load_reply(repos, slate_id)?;
                     let tx_state = repos.transaction(TxId(state.tx_id))?.map(|tx| tx.state);
-                    Ok::<_, ContactError>((state, tx_state))
+                    let payment_id = Uuid::from_bytes(*slate_id.as_bytes());
+                    let spent_back = outbox::spent_back(repos, payment_id)?;
+                    Ok::<_, ContactError>((state, tx_state.filter(|_| !spent_back)))
                 })
             })
             .await?;

@@ -109,6 +109,9 @@ pub struct MailboxHealth {
     /// Until when posts leave the mailbox after one could not reach it. `None` once a post
     /// reached it, and before any failed.
     pub post_retry_at: Option<SystemTime>,
+    /// Until when a session rests after sockets in a row could not reach the mailbox
+    /// ([`crate::MuxOptions::rest_unreachable`]); `None` when none rests.
+    pub resting_until: Option<SystemTime>,
 }
 
 impl MailboxHealth {
@@ -131,6 +134,7 @@ impl MailboxHealth {
             ask_again_at: None,
             post_failures: 0,
             post_retry_at: None,
+            resting_until: None,
         }
     }
 }
@@ -144,6 +148,8 @@ struct Record {
     /// Answers in a row without push.
     no_push: u32,
     ask_again: Option<Instant>,
+    /// A reader was told the mailbox could not be reached, and no socket attached since.
+    told_unreachable: bool,
 }
 
 /// The health of each mailbox, by relay (`domain:port`).
@@ -166,7 +172,12 @@ impl Health {
                 reachable: None,
                 no_push: 0,
                 ask_again: None,
+                told_unreachable: false,
             });
+        if let HealthNote::Resting(until) = note {
+            record.health.resting_until = *until;
+            return Vec::new();
+        }
         group.clone_into(&mut record.health.group);
         let before = record.reachable;
         match note {
@@ -188,6 +199,8 @@ impl Health {
                 record.health.last_success = Some(SystemTime::now());
                 record.health.failures = 0;
                 record.health.last_error = None;
+                record.health.resting_until = None;
+                record.told_unreachable = false;
                 record.reachable = Some(true);
             }
             HealthNote::Lost(error) => {
@@ -195,6 +208,7 @@ impl Health {
                 record.health.last_error = Some(error.clone());
                 record.reachable = Some(false);
             }
+            HealthNote::Resting(_) => {}
         }
         let mut raised = Vec::new();
         // Back after a loss, or the first to attach after none could be reached: a mailbox that
@@ -231,6 +245,7 @@ impl Health {
                 reachable: None,
                 no_push: 0,
                 ask_again: None,
+                told_unreachable: false,
             });
         let health = &mut record.health;
         match failure {
@@ -337,6 +352,9 @@ type SessionKey = (String, String);
 #[derive(Default)]
 struct Registry {
     contacts: Option<PushedConfig>,
+    /// Set by [`PushedSessions::close`]: the transport is done with (a lock or a relay
+    /// change), and no owner may start or join a session on it again.
+    closed: bool,
     /// The sockets of each session, in the order they were started. None is empty.
     entries: BTreeMap<SessionKey, Vec<Shard>>,
 }
@@ -349,8 +367,8 @@ struct Shard {
 
 impl Shard {
     /// The socket `session`, which tells `notes` how the relay answers.
-    fn new(session: MuxSession, owner: Owner, notes: HealthNotes) -> Self {
-        session.note_health(notes);
+    fn new(session: MuxSession, owner: Owner, group: &str, notes: HealthNotes) -> Self {
+        session.note_health(notes, group);
         Self {
             session: Arc::new(session),
             owners: BTreeSet::from([owner]),
@@ -462,6 +480,24 @@ impl PushedSessions {
             .note_post(relay, failure, SystemTime::now());
     }
 
+    /// Whether a reader is the first to say that `relay` (`domain:port`) cannot be reached
+    /// since a socket last attached to it: `true` once, then `false` until one attaches again,
+    /// so that a reader warns once and tells the rest at debug.
+    pub fn first_to_tell_unreachable(&self, relay: &str) -> bool {
+        let mut health = self.health_lock();
+        let record = health
+            .records
+            .entry(relay.to_owned())
+            .or_insert_with(|| Record {
+                health: MailboxHealth::new(""),
+                reachable: None,
+                no_push: 0,
+                ask_again: None,
+                told_unreachable: false,
+            });
+        !std::mem::replace(&mut record.told_unreachable, true)
+    }
+
     fn changed(&self) {
         self.changed
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -531,6 +567,9 @@ impl PushedSessions {
     ) -> Result<Arc<MuxSession>, MuxError> {
         let ask_again = self.ask_again_due(relay);
         let mut registry = self.registry();
+        if registry.closed {
+            return Err(MuxError::Ended);
+        }
         let shards = registry
             .entries
             .entry((relay.to_owned(), group.to_owned()))
@@ -562,7 +601,7 @@ impl PushedSessions {
                 Ok(Arc::clone(&shard.session))
             }
             None => start().map(|session| {
-                let shard = Shard::new(session, owner, self.health_notes(relay, group));
+                let shard = Shard::new(session, owner, group, self.health_notes(relay, group));
                 let session = Arc::clone(&shard.session);
                 shards.push(shard);
                 changed = true;
@@ -608,6 +647,9 @@ impl PushedSessions {
     ) -> Result<Vec<Placement>, MuxError> {
         let ask_again = self.ask_again_due(relay);
         let mut registry = self.registry();
+        if registry.closed {
+            return Err(MuxError::Ended);
+        }
         let shards = registry
             .entries
             .entry((relay.to_owned(), group.to_owned()))
@@ -641,7 +683,7 @@ impl PushedSessions {
             if !refused.is_empty() {
                 return Err(MuxError::NotOffered);
             }
-            let shard = Shard::new(start()?, owner, self.health_notes(relay, group));
+            let shard = Shard::new(start()?, owner, group, self.health_notes(relay, group));
             shards.push(shard);
             changed = true;
             Ok(())
@@ -655,7 +697,12 @@ impl PushedSessions {
                 Some(at) => layout.keep = Some(at),
                 None => match start() {
                     Ok(session) => {
-                        shards.push(Shard::new(session, owner, self.health_notes(relay, group)));
+                        shards.push(Shard::new(
+                            session,
+                            owner,
+                            group,
+                            self.health_notes(relay, group),
+                        ));
                         layout.assigned.push(Vec::new());
                         layout.keep = shards.len().checked_sub(1);
                         changed = true;
@@ -756,6 +803,34 @@ impl PushedSessions {
         any
     }
 
+    /// [`PushedSessions::clear`] for good: the transport is done with (a lock, or the relay it
+    /// served was changed). A claim, delivery tick or listener still running with a clone of it
+    /// starts no socket afterwards: [`PushedSessions::get_or_start`] and
+    /// [`PushedSessions::place`] fail with [`MuxError::Ended`]. A new transport has a new
+    /// registry; this one is never opened again.
+    pub fn close(&self) {
+        self.registry().closed = true;
+        self.clear();
+    }
+
+    /// Ends the wait before the next attempt of every session at once, a rest included
+    /// ([`MuxSession::wake`]): for open, unlock, resume or pull to refresh.
+    pub fn wake(&self) {
+        for shard in self
+            .registry()
+            .entries
+            .values()
+            .flat_map(|shards| shards.iter())
+        {
+            shard.session.wake();
+        }
+    }
+
+    /// Whether [`PushedSessions::close`] was called.
+    pub fn is_closed(&self) -> bool {
+        self.registry().closed
+    }
+
     /// Stops every socket and forgets the contacts config.
     pub fn clear(&self) {
         {
@@ -765,6 +840,16 @@ impl PushedSessions {
             *self.health_lock() = Health::default();
         }
         self.changed();
+    }
+
+    /// The sockets attached to their relay now, across every session.
+    pub fn attached(&self) -> usize {
+        self.registry()
+            .entries
+            .values()
+            .flat_map(|shards| shards.iter())
+            .filter(|shard| shard.state() == MuxState::Attached)
+            .count()
     }
 
     /// Every session, by relay and group.

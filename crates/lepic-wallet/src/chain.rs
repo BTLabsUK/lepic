@@ -105,9 +105,10 @@ pub enum ImplausibleNodeData {
         min: Height,
         tip: Height,
     },
-    /// Two tips asked for within one refresh disagree; nothing that depends on the tip was
-    /// changed.
-    #[error("node tip moved from {first} to {second} within one refresh")]
+    /// Two tips disagree: a second tip asked for within one refresh, or a tip below the height
+    /// of the last refresh when one payment is decided by itself. Nothing that depends on the
+    /// tip was changed.
+    #[error("node tip moved from {first} to {second}")]
     TipChanged { first: Height, second: Height },
     /// The output MMR cannot have grown this large in the blocks up to the tip.
     #[error("node reported output index {index} above the highest possible {limit} at its tip")]

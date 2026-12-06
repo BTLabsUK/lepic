@@ -399,6 +399,8 @@ pub struct ConsolidateArgs {
     pub min_confirmations: u64,
     #[command(flatten)]
     pub slate_id: SendSlateIdArg,
+    #[command(flatten)]
+    pub fluff: FluffArg,
 }
 
 const CHANGE_PASSWORD_HELP: &str = "\
@@ -523,7 +525,10 @@ pub enum TxCommand {
     /// Deliver the first slate of a send again, after a failed delivery
     #[command(after_help = "\
 Use it when `tx send` exited with code 11. The transaction keeps its inputs locked until it is
-delivered and finalized, or cancelled with `lepic tx cancel`.")]
+delivered and finalized, or cancelled with `lepic tx cancel`.
+
+--fluff applies when the recipient answers at once (an http(s) or onion address) and is refused
+with exit code 2 for any other destination.")]
     Resend(ResendArgs),
     /// Post a finalized transaction again
     Post(PostArgs),
@@ -543,7 +548,7 @@ the send can never be mined once it is. Its fee is 0.004 EPIC for one input, 0.0
 each further input, and at least 0.001 EPIC; a send whose inputs total less cannot be recovered.
 The node must accept the recovery. A send still open ends cancelled once the recovery has its
 confirmations; pay again only after that.")]
-    Recover(TxIdArgs),
+    Recover(PostArgs),
     /// List the transactions of an account
     List(ListArgs),
     /// Show one transaction
@@ -556,6 +561,10 @@ with its checks and its report. AMOUNT may be left out when the link asks an amo
 given is paid as given, also when it differs from the link's. The same holds for a classic
 `epic:ADDRESS?amount=` link. --mailbox goes to such a payment only; --allow-plain-http, --tor-binary and
 --fluff are refused there.
+
+--fluff applies to a send whose answer comes back at once, to an http(s) or onion address; to any
+other destination (a file, a contact, a mailbox address) the command that takes the answer posts
+the transaction, and --fluff is refused with exit code 2.
 
 To an http(s):// address the wallet listening there, epic-wallet `listen -m http` or `lepic http
 listen`, answers at once, and the transaction is finalized and posted in the same command. A
@@ -820,6 +829,7 @@ pub struct CancelArgs {
     pub local_only: bool,
 }
 
+/// The transaction `tx post` and `tx recover` push, and how.
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]
 pub struct PostArgs {
     #[command(flatten)]

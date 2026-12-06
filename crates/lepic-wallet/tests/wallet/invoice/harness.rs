@@ -32,7 +32,8 @@ use rand_core::{TryCryptoRng, TryRng};
 use tokio::runtime::Runtime;
 
 use crate::support::{
-    FixedClock, MemoryStores, TestVault, complete_restore_scan, fixed_time, password, put_on_chain,
+    MemoryStores, MovableClock, TestVault, complete_restore_scan, fixed_time, password,
+    put_on_chain,
 };
 
 pub const ACCOUNT: AccountIndex = AccountIndex(0);
@@ -88,6 +89,10 @@ pub struct Party {
     pub peer: LoopbackTransport,
     /// The node the wallet talks to, so funding reaches its chain.
     node: MockNode,
+    /// The wallet's clock, at [`fixed_time`] until a test moves it.
+    clock: MovableClock,
+    /// The vault the wallet keeps its key in, so a reopened wallet finds it.
+    secrets: TestVault,
 }
 
 impl Party {
@@ -121,27 +126,18 @@ impl Party {
             Destination::new("peer".to_owned()),
         );
         let method: Arc<dyn Method> = Arc::new(own);
+        let clock = MovableClock::starting_at(fixed_time());
+        let secrets = TestVault::default();
         let ports = Ports {
             node: node.client(),
             stores: stores.clone(),
-            secrets: TestVault::default(),
-            clock: Arc::new(FixedClock(fixed_time())),
+            secrets: secrets.clone(),
+            clock: Arc::new(clock.clone()),
             rng,
             runtime: runtime.handle().clone(),
             methods: None,
         };
-        let config = WalletConfig {
-            name: WalletName::new("invoice").unwrap(),
-            network: Network::Floonet,
-            data_dir: PathBuf::from(DATA_DIR),
-            node: NodeEndpoint::parse("http://127.0.0.1:13413").unwrap(),
-            policy: Default::default(),
-            offline: false,
-            host_features: 0,
-            profile: 0,
-            domain: None,
-        };
-        let wallet = Wallet::new(config, ports).unwrap();
+        let wallet = Wallet::new(config(), ports).unwrap();
         runtime
             .block_on(wallet.restore(password("invoice party"), mnemonic))
             .unwrap();
@@ -155,7 +151,63 @@ impl Party {
             method,
             peer,
             node: node.clone(),
+            clock,
+            secrets,
         }
+    }
+
+    /// The wallet opened again on its store with a new node client, as after a restart, at
+    /// the same clock. The new client remembers no tip, so the chain may have moved far ahead.
+    pub fn reopened(self) -> Self {
+        let Self {
+            runtime,
+            stores,
+            seed,
+            keychain,
+            wallet,
+            method,
+            peer,
+            node,
+            clock,
+            secrets,
+        } = self;
+        drop(wallet);
+        let ports = Ports {
+            node: node.client(),
+            stores: stores.clone(),
+            secrets: secrets.clone(),
+            clock: Arc::new(clock.clone()),
+            rng: SharedRng::new(RepeatingRng(2)),
+            runtime: runtime.handle().clone(),
+            methods: None,
+        };
+        let wallet = Wallet::new(config(), ports).unwrap();
+        runtime
+            .block_on(wallet.open(password("invoice party")))
+            .unwrap();
+        Self {
+            runtime,
+            stores,
+            seed,
+            keychain,
+            wallet,
+            method,
+            peer,
+            node,
+            clock,
+            secrets,
+        }
+    }
+
+    /// Moves the wallet's clock past the stem window of its pushes so far
+    /// ([`crate::support::Harness::pass_stem_window`]).
+    pub fn pass_stem_window(&self) {
+        self.advance_clock(crate::support::STEM_WINDOW);
+    }
+
+    /// Moves the wallet's clock forward by `by`, so a tip that many blocks later is plausible.
+    pub fn advance_clock(&self, by: jiff::SignedDuration) {
+        self.clock.advance(by);
     }
 
     pub fn block_on<T>(&self, future: impl Future<Output = T>) -> T {
@@ -261,5 +313,19 @@ impl Party {
         self.block_on(self.peer.next_envelope())
             .unwrap()
             .map(|envelope| envelope.wire().clone())
+    }
+}
+
+fn config() -> WalletConfig {
+    WalletConfig {
+        name: WalletName::new("invoice").unwrap(),
+        network: Network::Floonet,
+        data_dir: PathBuf::from(DATA_DIR),
+        node: NodeEndpoint::parse("http://127.0.0.1:13413").unwrap(),
+        policy: Default::default(),
+        offline: false,
+        host_features: 0,
+        profile: 0,
+        domain: None,
     }
 }

@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 
 use lepic_methods::http::{ListenerUrl, PlainHttp};
 use lepic_store::{TxId, WalletStore as _};
+use lepic_wallet::WalletError;
 use lepic_wallet::details::TransactionDetails;
 use lepic_wallet::invoice::InvoiceError;
+use lepic_wallet::refresh::{CancelOutcome, RecoverOutcome};
 use lepic_wallet::send::SendError;
 use lepic_wallet::slate::{MediaType, WireSlate};
 use lepic_wallet_contacts::WalletContacts as _;
@@ -671,6 +673,9 @@ struct DeliverBody {
     relay: Option<String>,
     #[serde(default)]
     to: Option<String>,
+    /// For an answer the delivery brings back at once: its push goes by Fluff.
+    #[serde(default)]
+    fluff: bool,
 }
 
 /// 400 when the owner TLS listener would send to `to`, an address of this computer.
@@ -769,7 +774,7 @@ pub(super) async fn deliver<H: Host>(
                 to_file: None,
             },
             tor: create::tor_of(&service.settings.relay_tor),
-            fluff: FluffArg { fluff: false },
+            fluff: FluffArg { fluff: body.fluff },
         })),
     )
     .await?;
@@ -812,7 +817,7 @@ pub(super) async fn post<H: Host>(
             service,
             &payment.id,
             answer,
-            crate::commands::propagation(body.fluff),
+            crate::commands::propagation(&service.held.wallet, body.fluff),
         )
         .await?;
         let (payment, _) = found(service, &payment.id).await?;
@@ -832,7 +837,7 @@ pub(super) async fn post<H: Host>(
             service,
             &payment.id,
             answer,
-            crate::commands::propagation(body.fluff),
+            crate::commands::propagation(&service.held.wallet, body.fluff),
         )
         .await?;
         events::payment(service, &payment.id, Change::State(None)).await;
@@ -859,10 +864,19 @@ pub(super) async fn post<H: Host>(
     ok(&payment)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FluffBody {
+    #[serde(default)]
+    fluff: bool,
+}
+
 /// Recovers a payment's coins: a send to this wallet that spends the payment's inputs, so the
 /// payment can never be mined once the recovery is. Answers 202 with the payment, whose
 /// `recovery` shows how the push went, a refused one included; refusals before anything is
-/// stored are 409s with the wallet's codes.
+/// stored are 409s with the wallet's codes. A payment another wallet on this phrase already
+/// spent an input of needs no recovery: it is closed as cancelled and answered with 200. The
+/// body's `fluff` pushes the recovery by Fluff; without it the wallet's propagation applies.
 pub(super) async fn recover<H: Host>(
     service: &Service<'_, H>,
     request: Request,
@@ -870,6 +884,7 @@ pub(super) async fn recover<H: Host>(
 ) -> Reply {
     let (payment, _) = found(service, request.param("id")?).await?;
     request.require(Role::Full)?;
+    let body: FluffBody = request.json()?;
     // A failed load keeps its own answer. An invoice that waits for approval has no
     // transaction yet: nothing holds coins for it.
     let tx = Book::of(service, &payment.id)
@@ -879,12 +894,23 @@ pub(super) async fn recover<H: Host>(
             Problem::conflict("not_recoverable", "this payment holds no coins to recover")
                 .with_payment(payment.id.clone())
         })?;
-    service
+    let propagation = crate::commands::propagation(&service.held.wallet, body.fluff);
+    let outcome = service
         .held
         .wallet
-        .recover(tx)
+        .recover_as(tx, propagation)
         .await
         .map_err(|error| Problem::from(CliError::from(error)).with_payment(payment.id.clone()))?;
+    if matches!(outcome, RecoverOutcome::SpentElsewhere) {
+        events::payment(
+            service,
+            &payment.id,
+            Change::State(Some("by_us".to_owned())),
+        )
+        .await;
+        let (payment, _) = found(service, &payment.id).await?;
+        return ok(&payment);
+    }
     let (payment, _) = found(service, &payment.id).await?;
     crate::api::accepted(&payment)
 }
@@ -895,9 +921,11 @@ fn own_invoice(payment: &Payment) -> bool {
     payment.kind == "invoice" && payment.direction == "in"
 }
 
-/// Cancels a payment. A payment already cancelled is answered as it is; a posted send is
-/// refused with `use_recover`, as only a recovery spends its inputs again. Any other posted
-/// payment falls to the `actions` rule.
+/// Cancels a payment. A payment already cancelled is answered as it is; a send that left the
+/// wallet, posted, finalized and pushed to the node, or an invoice paid with this wallet's
+/// signature, is refused with `use_recover`, as only a recovery spends its inputs again. A
+/// send to the wallet itself (`self`) is such a send too, unless it is a recovery's own.
+/// `actions` lists no `cancel` for it. Any other posted payment falls to the `actions` rule.
 pub(super) async fn cancel<H: Host>(
     service: &Service<'_, H>,
     request: Request,
@@ -911,17 +939,24 @@ pub(super) async fn cancel<H: Host>(
     if payment.state == "cancelled" {
         return ok(&payment);
     }
-    // A recovery's pair are self payments, so `out` leaves them to the `actions` rule.
-    if payment.state == "posted" && payment.direction == "out" {
-        return Err(Problem::conflict(
-            "use_recover",
-            "the node took this payment, so it is not cancelled: a send is recovered instead",
-        )
-        .with_payment(payment.id));
-    }
-    allowed(&payment, "cancel")?;
     let tx_id = tx_of(service, &payment.id).await?;
     let opened = &*service.held;
+    let details = opened
+        .wallet
+        .transaction_details(tx_id)
+        .await
+        .map_err(CliError::from)?;
+    // A recovery's own pair falls to the `actions` rule: it is never cancelled.
+    let send = match payment.direction.as_str() {
+        "out" => true,
+        "self" => details.recovery_of.is_none(),
+        _ => false,
+    };
+    // A send that left the wallet lists no `cancel`; it gets the reason instead.
+    if send && (payment.state == "posted" || details.needs_spend_back) {
+        return Err(use_recover(payment.id));
+    }
+    allowed(&payment, "cancel")?;
     // Cancelling an invoice issued to a paired contact tells that contact it is withdrawn.
     opened
         .epicbox
@@ -934,20 +969,39 @@ pub(super) async fn cancel<H: Host>(
     if requested {
         checkout::mark_cancelled(service, &payment.id).await?;
     }
-    if let Err(error) = opened.wallet.cancel_with_relay(tx_id).await {
-        if requested {
-            checkout::unmark_cancelled(service, &payment.id).await?;
+    let outcome = match opened.wallet.cancel_with_relay(tx_id).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if requested {
+                checkout::unmark_cancelled(service, &payment.id).await?;
+            }
+            if matches!(error, WalletError::NeedsSpendBack(_)) && send {
+                return Err(use_recover(payment.id));
+            }
+            return Err(CliError::from(error).into());
         }
-        return Err(CliError::from(error).into());
+    };
+    // A cancel that found the payment cancelled already changed nothing to announce.
+    if outcome != CancelOutcome::AlreadyCancelled {
+        events::payment(
+            service,
+            &payment.id,
+            Change::State(Some("by_us".to_owned())),
+        )
+        .await;
     }
-    events::payment(
-        service,
-        &payment.id,
-        Change::State(Some("by_us".to_owned())),
-    )
-    .await;
     let (payment, _) = found(service, &payment.id).await?;
     ok(&payment)
+}
+
+/// The refusal of a cancel of a send that left the wallet.
+fn use_recover(payment_id: String) -> Problem {
+    Problem::conflict(
+        "use_recover",
+        "the node or the other party may complete this payment, so it is not cancelled: a send \
+         is recovered instead",
+    )
+    .with_payment(payment_id)
 }
 
 pub(super) async fn handoff<H: Host>(

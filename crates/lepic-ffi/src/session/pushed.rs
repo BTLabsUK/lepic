@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use lepic_epicbox::sessions::SessionEvent;
 use lepic_epicbox::{MuxOptions, MuxState};
+use lepic_methods::epicbox::Epicbox;
+use tracing::info;
 
 use super::{Mutex, Session, invalid};
 use crate::api::error::WalletError;
 use crate::api::types::{
     EpicboxSessionEvent, EpicboxSessionEventKind, EpicboxSessionState, EpicboxSessionView,
-    ListenVia,
+    ListenVia, ListenerEvent, ListenerEventKind,
 };
 
 /// The longest group name taken from the app.
@@ -33,6 +35,56 @@ impl Default for Choices {
             listen_via: Mutex::default(),
             epoch: tokio::sync::watch::channel(0).0,
         }
+    }
+}
+
+/// The listener's info lines: where it reads, through what, and each change of state.
+pub(crate) struct ListenerLog {
+    mailbox_host: String,
+    group: Option<String>,
+}
+
+impl ListenerLog {
+    pub(crate) fn new(epicbox: &Epicbox, via: Option<&Via>) -> Self {
+        let endpoint = &epicbox.settings().endpoint;
+        let log = Self {
+            mailbox_host: format!("{}:{}", endpoint.domain(), endpoint.port()),
+            group: via.map(|via| via.group.clone()),
+        };
+        info!(
+            mailbox_host = %log.mailbox_host,
+            group = log.group.as_deref(),
+            via = if via.is_some() { "mux" } else { "legacy" },
+            state = "starting",
+            "epicbox listener starting"
+        );
+        log
+    }
+
+    /// Logs a subscribe or a lost relay from `event`. `via` is `mux` when a push session of the
+    /// group runs on the relay, `legacy` when the listener holds its own socket.
+    pub(crate) fn note(&self, epicbox: &Epicbox, event: &ListenerEvent) {
+        let (state, message) = match event.kind {
+            ListenerEventKind::Connected => ("subscribed", "epicbox listener subscribed"),
+            ListenerEventKind::Disconnected => ("lost", "epicbox listener lost its relay"),
+            ListenerEventKind::Paused => ("paused", "epicbox listener paused"),
+            _ => return,
+        };
+        let pushed = self.group.as_ref().is_some_and(|group| {
+            epicbox.pushed().infos().iter().any(|info| {
+                info.relay == self.mailbox_host
+                    && &info.group == group
+                    && !matches!(info.state, MuxState::NotOffered | MuxState::Stopped)
+            })
+        });
+        info!(
+            mailbox_host = %self.mailbox_host,
+            group = self.group.as_deref(),
+            via = if pushed { "mux" } else { "legacy" },
+            state,
+            retry_in_ms = event.retry_in_ms,
+            "{message}"
+        );
     }
 }
 
@@ -65,6 +117,9 @@ impl Via {
                 waiting_every: via
                     .waiting_every_s
                     .map(|seconds| Duration::from_secs(u64::from(seconds))),
+                // The listener's claim keeps it from resting; the contacts, sharing its
+                // sessions, rest once it leaves them.
+                rest_unreachable: true,
                 ..MuxOptions::default()
             },
         })
@@ -78,6 +133,7 @@ pub(super) fn session_state(state: MuxState) -> EpicboxSessionState {
         MuxState::Attached => EpicboxSessionState::Attached,
         MuxState::NotOffered => EpicboxSessionState::NotOffered,
         MuxState::Stopped => EpicboxSessionState::Stopped,
+        MuxState::Paused => EpicboxSessionState::Paused,
         // Waiting, and any state added later: a session that is not attached and retries.
         _ => EpicboxSessionState::Reconnecting,
     }

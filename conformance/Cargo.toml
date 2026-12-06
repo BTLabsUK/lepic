@@ -10,20 +10,20 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# The reference crates are pinned by tag: the node crates at epic v4.1.2 and the wallet crates at
-# epic-wallet v4.1.0, the latest release of each (ADR 0059). epic-wallet v4.1.0 asks for the node
-# crates at v4.1.0; the [patch] below moves those to the same v4.1.2 copy, so the workspace links
-# one node. Cargo refuses a patch from a source to itself, and it treats every spelling of
+# The reference crates are pinned by tag: the node crates at epic v4.1.3 and the wallet crates at
+# epic-wallet v4.1.0, the latest release of each (ADRs 0059 and 0073). epic-wallet v4.1.0 asks for
+# the node crates at v4.1.0; the [patch] below moves those to the same v4.1.3 copy, so the
+# workspace links one node. Cargo refuses a patch from a source to itself, and it treats every spelling of
 # github.com/EpicCash/epic as one source, so the node crates come through www.github.com, which
 # GitHub redirects to the same repository. Cargo.lock records the commits, and a test in the
-# vectors crate checks them against ADR 0059.
+# vectors crate checks them against ADR 0073.
 [workspace.dependencies]
-epic_api = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_chain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_core = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_keychain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_pool = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_util = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
+epic_api = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_chain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_core = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_keychain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_pool = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_util = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
 epic_wallet_libwallet = { git = "https://github.com/EpicCash/epic-wallet", tag = "v4.1.0" }
 epic_wallet_impls = { git = "https://github.com/EpicCash/epic-wallet", tag = "v4.1.0" }
 # The LEPIC crates the differential tests run. The reference wallet bundles its own SQLite, which
@@ -66,12 +66,12 @@ unimplemented = "deny"
 unreachable = "deny"
 
 
-# epic-wallet v4.1.0's own node dependencies, moved to the v4.1.2 copy above (ADR 0059).
+# epic-wallet v4.1.0's own node dependencies, moved to the v4.1.3 copy above (ADR 0059, 0073).
 [patch."https://github.com/EpicCash/epic"]
-epic_api = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_chain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_core = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_keychain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_pool = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_store = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
-epic_util = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.2" }
+epic_api = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_chain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_core = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_keychain = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_pool = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_store = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }
+epic_util = { git = "https://www.github.com/EpicCash/epic", tag = "v4.1.3" }

@@ -48,16 +48,18 @@ mod bundled {
 
     pub fn build() {
         let source_dir = sqlite3mc_src::source_dir();
-        let source = source_dir.join(sqlite3mc_src::SOURCE_FILE);
+        let upstream = source_dir.join(sqlite3mc_src::SOURCE_FILE);
         println!("cargo:include={}", source_dir.display());
-        println!("cargo:rerun-if-changed={}", source.display());
+        println!("cargo:rerun-if-changed={}", upstream.display());
         println!("cargo:rerun-if-changed=build.rs");
+        let source = patched_source(&upstream);
 
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         let windows = env::var("CARGO_CFG_WINDOWS").is_ok();
 
         let mut cfg = cc::Build::new();
         cfg.file(&source)
+            .include(source_dir)
             // libsqlite3-sys 0.38.2's options for its bundled SQLite.
             .flag("-DSQLITE_CORE")
             .flag("-DSQLITE_DEFAULT_FOREIGN_KEYS=1")
@@ -97,6 +99,9 @@ mod bundled {
         // C23 makes the amalgamation call memset_explicit, which C libraries before glibc 2.43
         // lack; C17 takes its explicit_bzero path.
         cfg.flag_if_supported("-std=gnu17");
+        // SQLite3MC 2.7.1 passes a plain int to C11 atomics in its secure memory, which clang
+        // refuses; this takes its __atomic builtins instead (upstream issue 321).
+        cfg.define("__STDC_NO_ATOMICS__", "1");
 
         if env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|v| v.split(',').any(|tf| tf == "crt-static"))
             && target_env == "msvc"
@@ -124,5 +129,31 @@ mod bundled {
         }
         cfg.compile("sqlite3");
         println!("cargo:lib_dir={}", env::var("OUT_DIR").unwrap());
+    }
+
+    /// SQLite3MC 2.7.1 takes the portable ChaCha20 for a page whose block counter wraps, where
+    /// 2.6.1 took libsodium's, and the two give different key streams after the wrap. A page 2.6.1
+    /// wrote on such a counter would read as corrupt. Dropping the wrap test gives the 2.6.1 read
+    /// path back; new pages are unaffected, since 2.7.1 never writes on a wrapping counter
+    /// (PATCHES.md).
+    const CHACHA20_UPSTREAM: &str = "if (n >= CHACHA20_THRESHOLD && sqlite3mcChaCha20HwAccelerated() &&\n      !chacha20_counter_wraps(counter, n))";
+    const CHACHA20_PATCHED: &str =
+        "if (n >= CHACHA20_THRESHOLD && sqlite3mcChaCha20HwAccelerated())";
+
+    fn patched_source(upstream: &std::path::Path) -> std::path::PathBuf {
+        let text = std::fs::read_to_string(upstream).expect("read the SQLite3MC amalgamation");
+        assert_eq!(
+            text.matches(CHACHA20_UPSTREAM).count(),
+            1,
+            "the SQLite3MC amalgamation no longer holds the ChaCha20 dispatch PATCHES.md patches"
+        );
+        let patched =
+            std::path::Path::new(&env::var("OUT_DIR").unwrap()).join("sqlite3mc_amalgamation.c");
+        std::fs::write(
+            &patched,
+            text.replacen(CHACHA20_UPSTREAM, CHACHA20_PATCHED, 1),
+        )
+        .expect("write the patched SQLite3MC amalgamation");
+        patched
     }
 }

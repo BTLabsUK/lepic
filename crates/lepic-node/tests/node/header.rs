@@ -168,8 +168,8 @@ impl RpcTransport for FakeTransport {
         Ok(self.replies.lock().unwrap().remove(0))
     }
 
-    fn node_label(&self) -> &str {
-        "fake"
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
+        "fake".into()
     }
 }
 

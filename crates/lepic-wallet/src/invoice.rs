@@ -61,6 +61,7 @@ pub use build::{
 };
 
 use crate::account::{AccountError, next_output_key};
+use crate::chain::DEFAULT_TTL_BLOCKS;
 use crate::checked_outputs::CheckedOutputs;
 use crate::error::WalletError;
 use crate::finalize::{Finalized, FinalizedSlate, PushFailure, SpentInputs};
@@ -70,6 +71,7 @@ use crate::selection::{self, SelectionError, SelectionRequest, SelectionStrategy
 use crate::send::{
     ChangeOutput, Delivery, SendRequest, block_header_version, record_counterparty, spendable_here,
 };
+use crate::send_limit::record_local_cutoff;
 use crate::state::{StateChange, apply_transition, state_name};
 use crate::wallet::Wallet;
 pub(crate) use build::complete_answer;
@@ -252,6 +254,8 @@ pub enum InvoiceError {
     #[error("transaction {tx_id} is finalized but the node did not accept it")]
     NotPosted {
         tx_id: TxId,
+        /// As [`crate::finalize::FinalizeError::NotPosted`].
+        needs_spend_back: bool,
         #[source]
         source: NodeError,
     },
@@ -622,19 +626,28 @@ fn issue_stored(
     let stored = env.stored(&slate)?;
 
     let slate_id = uuid(slate.id());
-    let tx_id = repos.insert_transaction(&TransactionEntry {
-        account: request.account,
-        direction: TxDirection::Incoming,
-        state: TxState::Received,
-        slate_id: Some(slate_id),
-        transport: Some(method.id().as_str().to_owned()),
-        amount_credited: request.amount,
-        amount_debited: Amount::ZERO,
-        fee: None,
-        created_at: env.now,
-        updated_at: env.now,
-    })?;
+    let tx_id = crate::state::insert_entry(
+        repos,
+        &TransactionEntry {
+            account: request.account,
+            direction: TxDirection::Incoming,
+            state: TxState::Received,
+            slate_id: Some(slate_id),
+            transport: Some(method.id().as_str().to_owned()),
+            amount_credited: request.amount,
+            amount_debited: Amount::ZERO,
+            fee: None,
+            created_at: env.now,
+            updated_at: env.now,
+        },
+    )?;
     record_counterparty(repos, tx_id, delivery)?;
+    // Every payment ends: an invoice issued with no TTL ends at the default TTL, which this
+    // wallet keeps as its own cutoff and the payer never sees.
+    if ttl_cutoff_height.is_none() {
+        let cutoff = env.tip.checked_add_blocks(DEFAULT_TTL_BLOCKS)?;
+        record_local_cutoff(repos, tx_id, Some(cutoff))?;
+    }
     let commitment =
         env.keychain
             .commit(request.amount.value(), &key_id, SwitchCommitment::Regular)?;
@@ -735,6 +748,12 @@ fn pay_stored(
     let Encoded { wire: reply, codec } = method
         .encode_reply(&slate, &context, &sending)
         .map_err(InvoiceError::Encode)?;
+    // Every payment ends: one whose slate carries no TTL, set by neither side, ends at the
+    // default TTL, which this wallet keeps as its own cutoff.
+    let local_cutoff = match slate.ttl_cutoff_height() {
+        Some(_) => None,
+        None => Some(env.tip.checked_add_blocks(DEFAULT_TTL_BLOCKS)?),
+    };
 
     let tx_id = store_payment(
         repos,
@@ -747,6 +766,7 @@ fn pay_stored(
             debited: selection.total,
             codec: codec.as_str(),
             reply: &reply,
+            local_cutoff,
         },
     )?;
     Ok(PaidInvoice {
@@ -767,6 +787,8 @@ struct StoredPayment<'a> {
     /// The codec the I2 is encoded with.
     codec: &'a str,
     reply: &'a WireSlate,
+    /// The cutoff this wallet keeps for a payment whose slate has no TTL.
+    local_cutoff: Option<Height>,
 }
 
 /// Stores a new invoice payment: its outgoing entry, its inputs locked to it, its change
@@ -784,22 +806,27 @@ fn store_payment(
         debited,
         codec,
         reply,
+        local_cutoff,
     } = payment;
     let total_change = plan.change.iter().try_fold(Amount::ZERO, |total, change| {
         total.checked_add(change.amount)
     })?;
-    let tx_id = repos.insert_transaction(&TransactionEntry {
-        account,
-        direction: TxDirection::Outgoing,
-        state: TxState::Sent,
-        slate_id: Some(slate_uuid),
-        transport: Some(transport.as_str().to_owned()),
-        amount_credited: total_change,
-        amount_debited: debited,
-        fee: Some(plan.fee),
-        created_at: env.now,
-        updated_at: env.now,
-    })?;
+    let tx_id = crate::state::insert_entry(
+        repos,
+        &TransactionEntry {
+            account,
+            direction: TxDirection::Outgoing,
+            state: TxState::Sent,
+            slate_id: Some(slate_uuid),
+            transport: Some(transport.as_str().to_owned()),
+            amount_credited: total_change,
+            amount_debited: debited,
+            fee: Some(plan.fee),
+            created_at: env.now,
+            updated_at: env.now,
+        },
+    )?;
+    record_local_cutoff(repos, tx_id, local_cutoff)?;
     for input in &plan.inputs {
         repos.put_output(&OutputRecord {
             status: OutputStatus::Locked,
@@ -1473,9 +1500,13 @@ where
             .await
         {
             Ok(_) => Ok(()),
-            Err(PushFailure::NotPosted(source)) => Err(InvoiceError::NotPosted { tx_id, source }),
+            Err(PushFailure::NotPosted(source)) => Err(InvoiceError::NotPosted {
+                tx_id,
+                needs_spend_back: self.needs_spend_back_after(tx_id, &source).await,
+                source,
+            }),
             Err(PushFailure::Unminable { source, spent }) => {
-                self.end_unminable(tx_id, spent).await;
+                self.end_unminable(tx_id).await;
                 Err(match spent {
                     SpentInputs::OtherWallet => {
                         InvoiceError::InputsSpentElsewhere { tx_id, source }

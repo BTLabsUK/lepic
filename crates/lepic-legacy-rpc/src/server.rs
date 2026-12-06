@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,6 +41,7 @@ use lepic_transport::note::Note;
 use lepic_transport::transport::BoxFuture;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 #[cfg(unix)]
@@ -58,15 +59,27 @@ const ENDPOINT: &str = "/v2/foreign";
 pub enum Exposure {
     /// This computer only: `127.0.0.1`.
     LocalOnly,
-    /// Every IPv4 network interface: `0.0.0.0`, for a port forwarded from the internet.
+    /// Every network interface, IPv6 and IPv4: `[::]` with `IPV6_V6ONLY` off, for a port
+    /// forwarded from the internet. A host without IPv6 listens on `0.0.0.0` instead.
     Internet,
 }
 
 impl Exposure {
-    const fn address(self) -> IpAddr {
+    /// Binds the listening socket. `Internet` takes one dual-stack socket on `[::]` with
+    /// `IPV6_V6ONLY` set off explicitly (Windows defaults it on); IPv4 callers arrive as
+    /// IPv4-mapped addresses. A host that cannot open or bind an IPv6 socket gets `0.0.0.0`.
+    fn bind(self, port: u16) -> std::io::Result<TcpListener> {
         match self {
-            Self::LocalOnly => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Self::Internet => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Self::LocalOnly => bind_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            Self::Internet => {
+                match bind_socket(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::AddrInUse => {
+                        info!(%error, "no IPv6 on this host: foreign api listens on IPv4 only");
+                        bind_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+                    }
+                    other => other,
+                }
+            }
         }
     }
 
@@ -75,6 +88,38 @@ impl Exposure {
             Self::LocalOnly => "local",
             Self::Internet => "internet",
         }
+    }
+}
+
+fn bind_socket(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// A peer's address: an IPv4-mapped IPv6 address (how a dual-stack socket shows an IPv4 caller) is
+/// its IPv4. The loopback check and logs use this; the per-address limit uses [`limit_key`] of it.
+fn peer_address(remote: SocketAddr) -> IpAddr {
+    remote.ip().to_canonical()
+}
+
+/// What the per-address connection limit counts a peer under: an IPv4 address as it is, an IPv6
+/// address by its /64, because one host usually holds a whole /64.
+fn limit_key(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(_) => address,
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
     }
 }
 
@@ -329,8 +374,7 @@ pub async fn listen_with(
     handler: Arc<dyn ReceiveHandler>,
     route: Option<Arc<dyn SocketRoute>>,
 ) -> Result<ListenerHandle, ListenError> {
-    let address = SocketAddr::new(settings.exposure.address(), settings.port);
-    let listener = TcpListener::bind(address).await.map_err(|source| {
+    let listener = settings.exposure.bind(settings.port).map_err(|source| {
         if source.kind() == std::io::ErrorKind::AddrInUse {
             ListenError::PortInUse {
                 port: settings.port,
@@ -455,7 +499,7 @@ impl Bound {
             Self::Tcp(listener) => listener
                 .accept()
                 .await
-                .map(|(stream, remote)| (Accepted::Tcp(stream), remote.ip().to_canonical())),
+                .map(|(stream, remote)| (Accepted::Tcp(stream), peer_address(remote))),
             #[cfg(unix)]
             Self::Unix(listener, _) => listener
                 .accept()
@@ -525,6 +569,7 @@ impl Served {
 
     /// A share of the connections for `address`, or `None` when it holds its most.
     fn admit(self: &Arc<Self>, address: IpAddr) -> Option<AddressShare> {
+        let address = limit_key(address);
         let mut open = self
             .per_address
             .lock()
@@ -965,4 +1010,42 @@ fn status(code: StatusCode) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = code;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(text: &str) -> IpAddr {
+        peer_address(SocketAddr::new(text.parse().unwrap(), 4000))
+    }
+
+    #[test]
+    fn a_mapped_peer_counts_as_its_ipv4_address() {
+        assert_eq!(peer("::ffff:127.0.0.1"), peer("127.0.0.1"));
+        assert_eq!(peer("::ffff:203.0.113.9"), peer("203.0.113.9"));
+        assert_ne!(peer("::1"), peer("127.0.0.1"));
+    }
+
+    #[test]
+    fn an_ipv6_peer_counts_under_its_64() {
+        let key = |text: &str| limit_key(peer(text));
+        assert_eq!(
+            key("2001:db8:1:2::1"),
+            key("2001:db8:1:2:ffff:ffff:ffff:ffff")
+        );
+        assert_eq!(key("2001:db8:1:2::1"), peer("2001:db8:1:2::"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:203.0.113.9"), peer("203.0.113.9"));
+        assert_ne!(key("203.0.113.9"), key("203.0.113.10"));
+    }
+
+    #[test]
+    fn loopback_covers_the_mapped_form_and_ipv6() {
+        assert!(peer("::ffff:127.0.0.1").is_loopback());
+        assert!(peer("127.0.0.1").is_loopback());
+        assert!(peer("::1").is_loopback());
+        assert!(!peer("::ffff:203.0.113.9").is_loopback());
+        assert!(!peer("2001:db8::1").is_loopback());
+    }
 }

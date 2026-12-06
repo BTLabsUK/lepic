@@ -21,8 +21,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lepic_cli::app_config::ApiLimits;
-use lepic_node::LocatedKernel;
 use lepic_node::mock::{ChainOutput, MockFailure, MockNode};
+use lepic_node::{LocatedKernel, Propagation};
 use lepic_primitives::amount::Height;
 use lepic_primitives::tx::Transaction;
 use serde_json::{Value, json};
@@ -815,6 +815,51 @@ fn a_failed_create_leaves_its_id_free() {
 }
 
 #[test]
+fn fluff_on_a_send_whose_answer_comes_later_is_refused_and_creates_nothing() {
+    let (host, wallet) = funded();
+    serving(host, &wallet, |socket, _| {
+        let body = json!({ "amount": "1", "via": "file", "fluff": true });
+        let detail = problem(
+            &post(socket, "/api/v1/payments", &body),
+            400,
+            "invalid_request",
+        )["detail"]
+            .to_string();
+        assert!(detail.contains("--fluff has no use"), "{detail}");
+        assert_eq!(count_of(socket, "send"), 0);
+    });
+}
+
+#[test]
+fn fluff_on_an_invoice_or_an_epic1_payment_is_refused_and_creates_nothing() {
+    let (host, wallet) = funded();
+    offer_own_relay_only(&wallet);
+    let payee = new_wallet(&host, "payee password");
+    let address = text(
+        &payee.run(&host, &["epic1", "address"]).ok().json(),
+        "address",
+    )
+    .to_owned();
+    super::api_wallet::serving_public(host, &wallet, |socket| {
+        for body in [
+            json!({ "kind": "invoice", "amount": "1", "via": "file", "fluff": true }),
+            json!({ "to": address, "amount": "1", "fluff": true }),
+        ] {
+            let refused = post(socket, "/api/v1/payments", &body);
+            let answer = problem(&refused, 400, "invalid_field");
+            assert_eq!(answer["param"], "/fluff", "{answer}");
+        }
+        let listed = http(socket, "GET", "/api/v1/payments?limit=100", None).ok();
+        // Only the funding the wallet scanned is listed.
+        let items = listed["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|item| item["kind"] == "unknown"),
+            "{listed}"
+        );
+    });
+}
+
+#[test]
 fn legacy_in_a_create_or_an_estimate_is_refused() {
     let (host, wallet) = funded();
     serving(host, &wallet, |socket, _| {
@@ -1124,7 +1169,7 @@ fn a_send_the_node_refused_every_time_expires_with_its_reason_and_no_post() {
 }
 
 #[test]
-fn a_send_past_its_cutoff_that_met_an_unreachable_node_stays_without_post() {
+fn a_send_past_its_cutoff_that_met_an_unreachable_node_expires_without_post() {
     let (host, wallet, id) = finalized_past_cutoff(MockFailure::Unreachable);
 
     serving(host, &wallet, |socket, _| {
@@ -1134,19 +1179,25 @@ fn a_send_past_its_cutoff_that_met_an_unreachable_node_stays_without_post() {
         post(socket, "/api/v1/sync", &json!({})).ok();
         let synced = post(socket, "/api/v1/sync", &json!({})).ok();
         assert_eq!(synced["height"], support::TIP + 10_000, "{synced}");
+        // Neither the pool nor the chain holds its kernel, so it expires at its cutoff; the
+        // kernel stays watched, and its signed slate can still be recovered.
         let payment = http(socket, "GET", &format!("/api/v1/payments/{id}"), None).ok();
-        assert_eq!(payment["state"], "finalized", "{payment}");
-        assert!(payment.get("state_reason").is_none(), "{payment}");
-        assert_eq!(
-            payment["actions"],
-            json!(["cancel", "recover"]),
-            "{payment}"
-        );
+        assert_eq!(payment["state"], "expired", "{payment}");
+        assert_eq!(payment["state_reason"], "expired_not_mined", "{payment}");
+        assert_eq!(payment["actions"], json!(["recover"]), "{payment}");
+    });
+}
+
+/// Waits for the refresh serve runs once at start to end.
+fn wait_for_the_refresh_at_start(socket: &Path) {
+    wait_until("the refresh at start", || {
+        http(socket, "GET", "/api/v1/status", None).ok()["refresh"]["last_success_at"].is_string()
     });
 }
 
 /// A send of 1 EPIC by file from the funded wallet, which holds a second coin, to a new wallet,
-/// answered and finalized: the node took it, so it is `posted`, though no pool holds it.
+/// answered and finalized: the node took it, so it is `posted`, though no pool holds it. The
+/// clock is past the stem window of its push.
 /// The host and the sender, and the payment's id.
 fn posted_by_file() -> (TestHost, Instance, String) {
     let (host, wallet) = funded();
@@ -1167,6 +1218,7 @@ fn posted_by_file() -> (TestHost, Instance, String) {
     wallet
         .run(&host, &["tx", "finalize", text(&received, "reply_file")])
         .ok();
+    host.clock.advance(support::PAST_STEM_WINDOW);
     (host, wallet, text(&sent, "slate_id").to_owned())
 }
 
@@ -1177,6 +1229,50 @@ fn actions(payment: &Value) -> Vec<&str> {
         .iter()
         .map(|action| action.as_str().unwrap())
         .collect()
+}
+
+/// A finalized send whose push met an unreachable node may be held by it: `actions` lists no
+/// `cancel`, and a cancel answers `use_recover` and leaves it finalized.
+#[test]
+fn a_finalized_send_pushed_unanswered_lists_no_cancel_and_answers_use_recover() {
+    let (host, wallet) = funded();
+    let (receiver, _) = receiver(&host);
+    let slate = wallet.path("payment.slate");
+    let sent = wallet
+        .run(
+            &host,
+            &["tx", "send", "1", "--to-file", slate.to_str().unwrap()],
+        )
+        .ok()
+        .json();
+    let received = receiver
+        .run(&host, &["tx", "receive", slate.to_str().unwrap()])
+        .ok()
+        .json();
+    host.node
+        .fail_every("push_transaction", MockFailure::Unreachable);
+    let finalized = wallet.run(&host, &["tx", "finalize", text(&received, "reply_file")]);
+    assert_eq!(finalized.code, 11, "{finalized:?}");
+    host.clock.advance(support::PAST_STEM_WINDOW);
+    let id = text(&sent, "slate_id").to_owned();
+
+    serving(host, &wallet, |socket, _| {
+        let path = format!("/api/v1/payments/{id}");
+        let before = http(socket, "GET", &path, None).ok();
+        assert_eq!(before["state"], "finalized", "{before}");
+        assert!(!actions(&before).contains(&"cancel"), "{before}");
+        assert!(actions(&before).contains(&"recover"), "{before}");
+
+        let refused = problem(
+            &http(socket, "POST", &format!("{path}/cancel"), None),
+            409,
+            "use_recover",
+        );
+
+        assert_eq!(refused["payment_id"], id.as_str(), "{refused}");
+        let after = http(socket, "GET", &path, None).ok();
+        assert_eq!(after["state"], "finalized", "{after}");
+    });
 }
 
 #[test]
@@ -1204,8 +1300,13 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
         assert_eq!(client.node.pushed_transactions().len(), 1);
         client.node.update_chain(|chain| chain.pool.clear());
 
-        let answer = http(socket, "POST", &recover, None);
+        // The body's `fluff` pushes the recovery by Fluff; serve's own setting is Stem.
+        let answer = http(socket, "POST", &recover, Some(r#"{"fluff":true}"#));
         assert_eq!(answer.status, 202, "{answer:?}");
+        assert_eq!(
+            client.node.pushed_propagations()[..2],
+            [Propagation::Stem, Propagation::Fluff]
+        );
         let recovering = answer.json();
         assert_eq!(recovering["id"], id.as_str(), "{recovering}");
         assert_eq!(recovering["state"], "posted", "{recovering}");
@@ -1241,7 +1342,7 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
         assert_eq!(own["direction"], "self", "{own}");
         assert_eq!(own["state"], "posted", "{own}");
         assert!(!actions(&own).contains(&"recover"), "{own}");
-        // Only a send answers use_recover: the posted recovery falls to the actions rule.
+        // A recovery's own pair is never cancelled: it falls to the actions rule.
         let own_cancel = format!("/api/v1/payments/{}/cancel", text(&own, "id"));
         problem(
             &http(socket, "POST", &own_cancel, None),
@@ -1333,6 +1434,9 @@ fn a_send_the_chain_holds_is_not_recovered() {
 
     serving(host, &wallet, |socket, client| {
         let path = format!("/api/v1/payments/{id}");
+        // Serve's refresh at start would find the kernel below on chain and confirm the send,
+        // which the recover then refuses as no longer posted.
+        wait_for_the_refresh_at_start(socket);
         let pushed = client.node.pushed_transactions();
         assert_eq!(pushed.len(), 1);
         // The send's kernel in a block at the tip, which stays where it is.
@@ -1515,6 +1619,9 @@ fn a_send_whose_recovery_confirmed_is_cancelled_as_recovered() {
 
     serving(host, &wallet, |socket, client| {
         let path = format!("/api/v1/payments/{id}");
+        // Serve's refresh at start pushes what is due; one still running when the recovery
+        // is mined would push a transaction whose inputs the block spent.
+        wait_for_the_refresh_at_start(socket);
         let sent = client.node.pushed_transactions();
         let recovering = http(socket, "POST", &format!("{path}/recover"), None);
         assert_eq!(recovering.status, 202, "{recovering:?}");
@@ -1606,6 +1713,8 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
         let path = format!("/api/v1/payments/{id}");
         let refused = http(socket, "GET", &path, None).ok();
         assert_eq!(refused["state"], "finalized", "{refused}");
+        // A push the node's pool refused leaves the send to this wallet: it can be cancelled.
+        assert!(actions(&refused).contains(&"cancel"), "{refused}");
         let post_object = &refused["post"];
         assert_eq!(post_object["attempts"], 1, "{refused}");
         assert_eq!(post_object["last_outcome"], "refused", "{refused}");

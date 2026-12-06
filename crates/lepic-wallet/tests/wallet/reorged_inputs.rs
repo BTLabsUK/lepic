@@ -375,7 +375,7 @@ fn a_refresh_still_ends_a_posted_send_whose_input_another_wallet_spent() {
 
 both_stores!(a_send_cancelled_while_its_input_is_reorged_gives_the_coin_back_to_its_maker);
 fn a_send_cancelled_while_its_input_is_reorged_gives_the_coin_back_to_its_maker() {
-    let chained = chained(Some(MockFailure::HttpStatus(502)));
+    let chained = chained(Some(MockFailure::PoolRefused));
     let retrying = &chained.retrying;
     retrying.node().expect_invalid_pushes();
     let entries = chained.entries();

@@ -130,10 +130,7 @@ pub fn wallet_errors() -> Vec<WalletError> {
             from: TxState::Sent,
             to: TxState::Received,
         }),
-        WalletError::PartnerPosted {
-            tx_id: TX,
-            partner: OTHER_TX,
-        },
+        WalletError::NeedsSpendBack(TX),
         WalletError::OnChain(TX),
         WalletError::InPool(TX),
         WalletError::RecoveryOpen(TX),
@@ -141,6 +138,10 @@ pub fn wallet_errors() -> Vec<WalletError> {
         WalletError::ChangedDuringCancel(TX),
         WalletError::RestoreScanRequired,
         WalletError::Node(node()),
+        WalletError::PoolUnread {
+            tx_id: TX,
+            error: node(),
+        },
         WalletError::Implausible(ImplausibleNodeData::TipTooHigh {
             tip: Height::new(2),
             limit: Height::new(1),
@@ -318,6 +319,7 @@ pub fn finalize_errors() -> Vec<FinalizeError> {
         },
         FinalizeError::NotPosted {
             tx_id: TX,
+            needs_spend_back: true,
             source: node(),
         },
         FinalizeError::InputsSpentElsewhere {
@@ -437,6 +439,7 @@ pub fn invoice_errors() -> Vec<InvoiceError> {
         },
         InvoiceError::NotPosted {
             tx_id: TX,
+            needs_spend_back: true,
             source: node(),
         },
         InvoiceError::InputsSpentElsewhere {

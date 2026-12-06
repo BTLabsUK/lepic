@@ -17,7 +17,7 @@ use lepic_store::{ContextKey, PeerCompat, PeerTag, PeerTagKey, peer_vectors};
 use serde_json::Value;
 
 const NODE_REPO: &str = "https://github.com/EpicCash/epic";
-const NODE_COMMIT: &str = "bd3a8c8c5e957e57574364326dfb17051d0096ae";
+const NODE_COMMIT: &str = "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344";
 const CASES: [&str; 3] = ["peer_compat", "peer_compat_migrated", "peer_compat_native"];
 
 fn vector(name: &str) -> Value {

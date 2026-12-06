@@ -704,3 +704,119 @@ fn a_plain_output_is_spendable_at_any_age_under_the_maturity_rule() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_stem_push_is_unlisted_until_the_node_fluffs_or_mines_it() {
+    let transaction = transaction();
+    let mut chain = chain_spendable_by(&transaction)
+        .with_node_rules(1440)
+        .with_stempool();
+    chain.kernels.clear();
+    let node = MockNode::from_chain(chain);
+    node.expect_invalid_pushes();
+    let client = node.client();
+
+    block_on(client.push_transaction(&transaction, Propagation::Stem)).unwrap();
+
+    assert!(
+        block_on(client.get_unconfirmed_transactions())
+            .unwrap()
+            .is_empty()
+    );
+    let text = rejection_text(
+        block_on(client.push_transaction(&transaction, Propagation::Stem)).unwrap_err(),
+    );
+    assert_eq!(text, "Failed to update pool: Duplicate tx");
+
+    node.update_chain(ChainState::fluff_stempool);
+    assert_eq!(
+        block_on(client.get_unconfirmed_transactions())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mined = node.mine_block().unwrap();
+    let excess = transaction.kernels()[0].excess;
+    let kernel = block_on(client.get_kernel(&excess, None, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kernel.height, mined);
+}
+
+#[test]
+fn a_stem_push_is_mined_without_a_fluff() {
+    let transaction = transaction();
+    let mut chain = chain_spendable_by(&transaction)
+        .with_node_rules(1440)
+        .with_stempool();
+    chain.kernels.clear();
+    let node = MockNode::from_chain(chain);
+    let client = node.client();
+
+    block_on(client.push_transaction(&transaction, Propagation::Stem)).unwrap();
+    let mined = node.mine_block().unwrap();
+
+    let excess = transaction.kernels()[0].excess;
+    let kernel = block_on(client.get_kernel(&excess, None, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kernel.height, mined);
+}
+
+#[test]
+fn a_push_taken_before_the_connection_dropped_waits_in_the_pool() {
+    let transaction = transaction();
+    let node = MockNode::from_chain(chain_spendable_by(&transaction).with_node_rules(1440));
+    let client = node.client();
+    node.fail_next("push_transaction", MockFailure::TakenThenDropped);
+
+    let error = block_on(client.push_transaction(&transaction, Propagation::Fluff)).unwrap_err();
+
+    assert!(matches!(error, NodeError::Connect(_)), "{error:?}");
+    assert_eq!(node.pushed_transactions().len(), 1);
+    assert_eq!(
+        block_on(client.get_unconfirmed_transactions())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_full_pool_answers_with_the_node_text() {
+    let transaction = transaction();
+    let node = MockNode::from_chain(chain_spendable_by(&transaction));
+    node.fail_next("push_transaction", MockFailure::OverCapacity);
+
+    let text = rejection_text(
+        block_on(
+            node.client()
+                .push_transaction(&transaction, Propagation::Fluff),
+        )
+        .unwrap_err(),
+    );
+
+    assert_eq!(text, "Failed to update pool: Over capacity");
+    assert!(node.pushed_transactions().is_empty());
+}
+
+#[test]
+fn a_chain_change_after_a_call_applies_once_that_call_is_answered() {
+    let transaction = transaction();
+    let chain = chain_spendable_by(&transaction);
+    let height = chain.tip.height;
+    let node = MockNode::from_chain(chain);
+    let client = node.client();
+    node.after_next("get_version", |chain| {
+        chain.tip.height = Height::new(chain.tip.height.value() - 1);
+    });
+
+    assert_eq!(block_on(client.get_tip()).unwrap().height, height);
+    block_on(client.get_version()).unwrap();
+    let lower = block_on(client.get_tip()).unwrap().height;
+    block_on(client.get_version()).unwrap();
+
+    assert_eq!(lower.value(), height.value() - 1);
+    assert_eq!(block_on(client.get_tip()).unwrap().height, lower);
+}

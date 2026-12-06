@@ -84,6 +84,7 @@ Switches take `true` or `false` and default to `false`.
 | `epic1_require_proof` | `LEPIC_EPIC1_REQUIRE_PROOF` | Switch: cancel a payment to an epic1 address whose genuine answer brings no valid payment proof (an answer that would not finalize is dropped and the payment keeps waiting), as `--require-proof` does for one payment. Off by default |
 | `invoice_expiry_hours` | `LEPIC_INVOICE_EXPIRY_HOURS` | Hours an unpaid Epicbox invoice is kept, a whole number of at least 1. Default 24 |
 | `send_ttl_blocks` | `LEPIC_SEND_TTL_BLOCKS` | Blocks after which an unanswered send expires when `--ttl-blocks` or `ttl_blocks` names none, 1 to 525600. Default 10080 (7 days). An invoice keeps 1440 |
+| `fluff` | `LEPIC_FLUFF` | Switch: push every transaction the wallet posts, from a command or `lepic serve`, to all peers at once, skipping the stem phase, as `--fluff` does for one command. Default `false`: stem |
 | `final_confirmations` | `LEPIC_FINAL_CONFIRMATIONS` | Confirmations after which a payment is final: `lepic serve` sets `final` on it and logs `payment.confirmations_reached`, 1 to 1440. Default 6 |
 | `payment_confirmations` | `LEPIC_PAYMENT_CONFIRMATIONS` | The old name of `final_confirmations`, read when that is not set |
 | `host_features` | `LEPIC_HOST_FEATURES` | Host feature bits the wallet claims, comma-separated: `device-forwarding`, `name-service`. Default none |

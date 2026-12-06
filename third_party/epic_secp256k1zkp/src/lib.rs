@@ -44,7 +44,7 @@ pub extern crate rand;
 extern crate zeroize;
 
 use libc::size_t;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use std::{fmt, ops, ptr};
 
 #[macro_use]
@@ -781,7 +781,7 @@ mod tests {
     use super::constants;
     use super::{ContextFlag, Message, RecoverableSignature, RecoveryId, Secp256k1, Signature};
     use crate::key::{PublicKey, SecretKey};
-    use rand::{Rng, rng};
+    use rand::{RngExt, rng};
 
     macro_rules! hex {
         ($hex:expr) => {{
@@ -1183,7 +1183,8 @@ mod tests {
 
 #[cfg(all(test, feature = "unstable"))]
 mod benches {
-    use rand::{Rng, rng};
+    use rand::rand_core::{Infallible, TryRng, utils};
+    use rand::{RngExt, rng};
     use test::{Bencher, black_box};
 
     use super::{Message, Secp256k1};
@@ -1191,10 +1192,17 @@ mod benches {
     #[bench]
     pub fn generate(bh: &mut Bencher) {
         struct CounterRng(u32);
-        impl Rng for CounterRng {
-            fn next_u32(&mut self) -> u32 {
-                self.0 += 1;
-                self.0
+        impl TryRng for CounterRng {
+            type Error = Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+                self.0 = self.0.wrapping_add(1);
+                Ok(self.0)
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+                self.try_next_u32().map(u64::from)
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+                utils::fill_bytes_via_next_word(dest, || self.try_next_u64())
             }
         }
 

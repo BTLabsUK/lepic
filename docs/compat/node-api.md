@@ -3,7 +3,7 @@
 LEPIC calls the foreign JSON-RPC API of an Epic node at `/v2/foreign` and nothing else: no owner
 API, no REST. The calls follow `epic-wallet` `v4.1.0` (`impls/src/node_clients/http.rs`,
 `libwallet/src/internal/{scan,updater}.rs`, `libwallet/src/api_impl/owner.rs`) and the node's
-foreign API at `v4.1.2` (`api/src/foreign_rpc.rs`). The client is `lepic-node`
+foreign API at `v4.1.3` (`api/src/foreign_rpc.rs`). The client is `lepic-node`
 (`crates/lepic-node/src/client.rs`).
 
 The reference wallet calls the owner API's `get_status` before a refresh to check that the node is

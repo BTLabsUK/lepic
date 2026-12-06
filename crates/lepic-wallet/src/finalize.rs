@@ -27,7 +27,7 @@ use lepic_crypto::aggsig::{
 use lepic_crypto::{Commitment, CryptoError, Message, PublicKey};
 use lepic_keychain::{Keychain, KeychainError};
 use lepic_legacy_slate::v3_json::{LEGACY_V3_JSON, V3JsonCodec};
-use lepic_node::{NodeApi, NodeError, NodeRejection, Propagation, RejectionKind};
+use lepic_node::{NodeApi, NodeError, Propagation, RejectionClass, RejectionKind};
 use lepic_primitives::amount::{Fee, Height};
 use lepic_primitives::committed::{KernelSumError, sum_commitments};
 use lepic_primitives::crypto_ser::BlindingFactor;
@@ -60,7 +60,7 @@ use crate::error::WalletError;
 use crate::invoice::{complete_answer, earliest_cutoff};
 use crate::lifecycle::Session;
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::{PushRecord, record_push, stored_error, tells_something_new};
+use crate::post_retry::{PushRecord, record_push, stamp_push, stored_error, tells_something_new};
 use crate::recover::open_recovery;
 use crate::refresh::{KernelAt, RefreshError, final_kernel, stored_slate};
 use crate::release::record_finalized;
@@ -174,6 +174,9 @@ pub enum FinalizeError {
     #[error("transaction {tx_id} is finalized but the node did not accept it")]
     NotPosted {
         tx_id: TxId,
+        /// [`crate::details::TransactionDetails::needs_spend_back`] after this push: a cancel
+        /// refuses the transaction, and only [`crate::Wallet::recover`] ends it.
+        needs_spend_back: bool,
         #[source]
         source: NodeError,
     },
@@ -240,6 +243,14 @@ pub enum Posted {
     /// The node refused the push, and its chain already holds the kernel, in the block at
     /// `height`.
     AlreadyOnChain { height: Height },
+}
+
+/// What the node did with a push it did not refuse outright.
+enum Pushed {
+    /// It accepted the transaction, or its pool already held it.
+    Taken,
+    /// It refused the transaction, `refusal`, and its chain holds the kernel at `height`.
+    OnChain { height: Height, refusal: NodeError },
 }
 
 /// A finalized slate and the transaction it completes.
@@ -890,42 +901,34 @@ impl SpentInputs {
     }
 }
 
-/// What the node's pool API answers, as `Error::Internal("Failed to update pool: ...")`, for
-/// any transaction its pool refuses, among them one whose inputs are not in the UTXO set.
-const POOL_REFUSED: &str = "Failed to update pool:";
-
-/// Whether the node's pool refused a push, for whatever reason its text gives.
-fn pool_refused(error: &NodeError) -> bool {
-    matches!(
-        error,
-        NodeError::Rejected {
-            rejection: NodeRejection {
-                kind: RejectionKind::Internal,
-                message: Some(message),
-            },
-            ..
-        } if message.starts_with(POOL_REFUSED)
-    )
+/// The class of the node's text, when its pool API answered a push with
+/// `Error::Internal(text)`: [`RejectionClass`] is the one reading of that text.
+fn pool_answer(error: &NodeError) -> Option<RejectionClass> {
+    match error {
+        NodeError::Rejected { rejection, .. } if rejection.kind == RejectionKind::Internal => {
+            rejection.class()
+        }
+        _ => None,
+    }
 }
 
-/// What the node's pool API answers, as `Error::Internal("Failed to update pool: {PoolError}")`,
-/// when its pool already holds the transaction: a repeated push of a transaction it accepted
-/// before, for example after the first answer was lost.
-const POOL_HOLDS_TRANSACTION: &str = "Failed to update pool: Duplicate tx";
-
-/// Whether the node refused a push only because it already has the transaction. The text is the
+/// Whether the node refused a push only because it already has the transaction: a repeated
+/// push of one it accepted before, for example after the first answer was lost. The text is the
 /// node's own, but trusting it gives a node no power it lacks: it could as well answer `Ok`.
 fn pool_holds_transaction(error: &NodeError) -> bool {
-    matches!(
-        error,
-        NodeError::Rejected {
-            rejection: NodeRejection {
-                kind: RejectionKind::Internal,
-                message: Some(message),
-            },
-            ..
-        } if message == POOL_HOLDS_TRANSACTION
-    )
+    pool_answer(error) == Some(RejectionClass::DuplicateTx)
+}
+
+/// Logs one push of `tx_id`, the `attempt`-th for it, with the class of the node's answer.
+fn log_push(tx_id: TxId, outcome: &'static str, attempt: u32) {
+    info!(tx_id = %tx_id, outcome, attempt, "transaction pushed");
+}
+
+/// Logs the height from which a refresh pushes `tx_id` again, after its push number `attempt`
+/// ended `outcome` at `height`, while neither pool nor chain holds it.
+fn log_pending(tx_id: TxId, outcome: NodeOutcome, attempt: u32, height: Height) {
+    let next = crate::post_retry::retry_height(outcome, attempt, height);
+    info!(tx_id = %tx_id, height = %next, "transaction pending");
 }
 
 /// Logs who spent the inputs of a send the node refused.
@@ -939,15 +942,75 @@ fn log_spent(spent: &SpentInputs) {
     }
 }
 
+/// What a node's failed answer to a push says, by class. The class names go to the log as
+/// `outcome`; the node's text never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushAnswer {
+    /// The pool already holds the transaction.
+    Held,
+    /// The pool is full.
+    OverCapacity,
+    /// The node could not read its own chain.
+    ChainUnread,
+    /// The pool refused the transaction.
+    Refused,
+    /// No answer from the node itself: a connection, a proxy's error status, a timeout, a
+    /// Dandelion refusal or a text this wallet does not know.
+    Unreachable,
+}
+
+impl PushAnswer {
+    /// The class of the node's failed answer `error` to a push.
+    pub(crate) fn of(error: &NodeError) -> Self {
+        match pool_answer(error) {
+            Some(RejectionClass::DuplicateTx) => Self::Held,
+            Some(RejectionClass::OverCapacity) => Self::OverCapacity,
+            Some(RejectionClass::ChainHead) => Self::ChainUnread,
+            Some(
+                RejectionClass::DuplicateCommitment
+                | RejectionClass::LowFee
+                | RejectionClass::Immature
+                | RejectionClass::LockHeight
+                | RejectionClass::Invalid
+                | RejectionClass::PoolRefused,
+            ) => Self::Refused,
+            // A Dandelion refusal says nothing about the transaction: the node may relay it
+            // later, so it counts as no answer, as a full pool does.
+            _ => Self::Unreachable,
+        }
+    }
+
+    /// The name of the class in the log.
+    pub(crate) const fn class(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::OverCapacity => "over_capacity",
+            Self::ChainUnread => "chain_unread",
+            Self::Refused => "refused",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// Whether the node refused the push that failed with `error`. A send the node refused at
+/// every push never left the wallet, so a cancel ends it; after any other answer the node may
+/// hold it, and only a recovery spends its inputs again ([`crate::cancel::left_the_wallet`]).
+#[must_use]
+pub fn push_refused(error: &NodeError) -> bool {
+    push_outcome(error) == NodeOutcome::Refused
+}
+
 /// How the record of a push classes the node's failed answer `error`. Only a pool refusal of
-/// a transaction the pool does not hold is [`NodeOutcome::Refused`]; any other answer, such as
-/// a proxy's error status, a timeout or a text this wallet does not know, is
-/// [`NodeOutcome::Unreachable`], so it never counts as the node's own no.
+/// a transaction the pool does not hold, for a reason other than being full, is
+/// [`NodeOutcome::Refused`]; any other answer is [`NodeOutcome::Unreachable`], so it never
+/// counts as the node's own no and the push is tried again later.
 pub(crate) fn push_outcome(error: &NodeError) -> NodeOutcome {
-    if pool_refused(error) && !pool_holds_transaction(error) {
-        NodeOutcome::Refused
-    } else {
-        NodeOutcome::Unreachable
+    match PushAnswer::of(error) {
+        PushAnswer::Refused => NodeOutcome::Refused,
+        PushAnswer::Held
+        | PushAnswer::OverCapacity
+        | PushAnswer::ChainUnread
+        | PushAnswer::Unreachable => NodeOutcome::Unreachable,
     }
 }
 
@@ -976,8 +1039,8 @@ pub(crate) fn postable(
         TxDirection::Incoming => SlateStage::Invoice3,
     };
     let finalized = stored_final(repos, base_fee, slate_id, stage)?.ok_or(not_postable)?;
-    // An invoice's cutoff is the earlier of its I3's and the one it was issued with; the payer
-    // of one without a TTL may expect its issuer to post late.
+    // An invoice's cutoff is the earliest of its I3's, the one it was issued with and the local
+    // one it was issued with when it had none.
     let cutoff = match entry.direction {
         TxDirection::Outgoing => {
             effective_cutoff(repos, tx_id, finalized.slate.ttl_cutoff_height())?
@@ -988,10 +1051,11 @@ pub(crate) fn postable(
                 .filter(|stored| stored.codec == LEGACY_V3_JSON.as_str())
                 .map(|stored| decode_stored(base_fee, stored))
                 .transpose()?;
-            earliest_cutoff(
+            let slates = earliest_cutoff(
                 finalized.slate.ttl_cutoff_height(),
                 issued.and_then(|slate| slate.ttl_cutoff_height()),
-            )
+            );
+            effective_cutoff(repos, tx_id, slates)?
         }
     };
     Ok((finalized, cutoff))
@@ -1211,8 +1275,9 @@ where
     /// refused with [`FinalizeError::Expired`] once the tip reaches it, also when it was posted
     /// before. So is an invoice this wallet issued, at the earlier of its I3's TTL cutoff and
     /// the one it was issued with. A node whose pool already holds the transaction counts as
-    /// having accepted it. When the node refuses the push, the kernel is looked up; one already on chain gives
-    /// [`Posted::AlreadyOnChain`], and the next refresh confirms the transaction.
+    /// having accepted it. When the node refuses the push, the kernel is looked up; one already
+    /// on chain gives [`Posted::AlreadyOnChain`]: the refusal is recorded and the transaction
+    /// is confirmed at once, as a refresh confirms it.
     #[instrument(skip_all, fields(wallet = %self.config().name, tx_id = %tx_id))]
     pub async fn post(
         &self,
@@ -1301,9 +1366,13 @@ where
             .await
         {
             Ok(posted) => Ok(posted),
-            Err(PushFailure::NotPosted(source)) => Err(FinalizeError::NotPosted { tx_id, source }),
+            Err(PushFailure::NotPosted(source)) => Err(FinalizeError::NotPosted {
+                tx_id,
+                needs_spend_back: self.needs_spend_back_after(tx_id, &source).await,
+                source,
+            }),
             Err(PushFailure::Unminable { source, spent }) => {
-                self.end_unminable(tx_id, spent).await;
+                self.end_unminable(tx_id).await;
                 Err(spent.finalize_error(tx_id, source))
             }
             Err(PushFailure::Reorged(source)) => {
@@ -1313,43 +1382,24 @@ where
         }
     }
 
-    /// Ends a transaction the node refused because inputs of it were `spent`, as
+    /// Ends a transaction the node refused because inputs of it were spent, as
     /// [`Self::end_spent`] does, and refreshes, which marks the spent ones spent. The refresh is
     /// best effort; a failure is logged and left to the next refresh.
-    pub(crate) async fn end_unminable(&self, tx_id: TxId, spent: SpentInputs) {
-        self.end_spent(tx_id, spent).await;
+    pub(crate) async fn end_unminable(&self, tx_id: TxId) {
+        self.end_spent(tx_id).await;
         if let Err(error) = self.refresh().await {
             warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "refresh after a refused transaction failed");
         }
     }
 
-    /// Ends a transaction the node refused because inputs of it were `spent`: cancels it as a
-    /// user's cancel does, releasing the inputs still unspent and keeping its kernel watched.
-    /// Only inputs another wallet spent are recorded as that wallet's spend; a transaction of
-    /// this wallet that spent them debits them itself, and a refresh confirms it if it was
-    /// cancelled. Both are best effort; what fails is logged and left to the next refresh.
-    pub(crate) async fn end_spent(&self, tx_id: TxId, spent: SpentInputs) {
-        match self.cancel(tx_id).await {
-            Ok(()) if spent != SpentInputs::OtherWallet => {}
-            Ok(()) => {
-                let marked = match self.session() {
-                    Ok(session) => {
-                        self.blocking(move |_, _| {
-                            Ok(session.store.write(|repos| {
-                                crate::other_wallet::mark_inputs_lost(repos, tx_id)
-                            })?)
-                        })
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = marked {
-                    warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "send spent elsewhere not marked");
-                }
-            }
-            Err(error) => {
-                warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "refused transaction not cancelled");
-            }
+    /// Ends a transaction the node refused because inputs of it were spent, as a refresh
+    /// decides any open payment ([`Self::resolve_payment`]): cancelled with its kernel watched,
+    /// the inputs another wallet spent recorded as that wallet's spend, or confirmed when the
+    /// chain holds its kernel after all. Best effort; a failure is logged and left to the next
+    /// refresh.
+    pub(crate) async fn end_spent(&self, tx_id: TxId) {
+        if let Err(error) = self.resolve_payment(tx_id).await {
+            warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "refused transaction not ended");
         }
     }
 
@@ -1496,48 +1546,47 @@ where
             .await
     }
 
-    /// Pushes `finalized` to the node. A transaction the pool already holds is accepted, and
-    /// a refused one whose kernel the chain holds is already on chain.
+    /// Pushes `finalized` to the node. A transaction the pool already holds is taken, and a
+    /// refused one whose kernel the chain holds is already on chain.
     async fn push_to_node(
         &self,
         finalized: &FinalizedSlate,
         propagation: Propagation,
-    ) -> Result<Posted, NodeError> {
+    ) -> Result<Pushed, NodeError> {
         let answer = self
             .ports()
             .node
             .push_transaction(&finalized.transaction, propagation)
             .await;
         match answer {
-            Ok(()) => Ok(Posted::Accepted),
+            Ok(()) => Ok(Pushed::Taken),
             Err(error) if pool_holds_transaction(&error) => {
                 debug!("transaction already in the node pool");
-                Ok(Posted::Accepted)
+                Ok(Pushed::Taken)
             }
-            Err(source) => match self.kernel_height(&finalized.slate).await {
+            Err(refusal) => match self.kernel_height(&finalized.slate).await {
                 Some(height) => {
                     debug!(height = %height, "kernel found on chain");
-                    Ok(Posted::AlreadyOnChain { height })
+                    Ok(Pushed::OnChain { height, refusal })
                 }
-                None => Err(source),
+                None => Err(refusal),
             },
         }
     }
 
-    /// [`Self::push_final_at`] for a caller that already holds the posting turn `posting`.
-    pub(crate) async fn push_final_in_turn(
+    /// The height to record a push of `tx_id` at (`height`, else the balance height), once
+    /// the transaction may still be posted. A cancel or release that ended it since it was
+    /// finalized wins, and so does an open recovery of it: [`PushFailure::Wallet`] otherwise.
+    async fn check_pushable(
         &self,
-        posting: tokio::sync::MutexGuard<'_, ()>,
-        finalized: &FinalizedSlate,
+        session: &Arc<Session<S::Store>>,
         tx_id: TxId,
-        propagation: Propagation,
         height: Option<Height>,
-    ) -> Result<Posted, PushFailure> {
-        let session = self.session().map_err(PushFailure::Wallet)?;
+    ) -> Result<Height, PushFailure> {
         // A cancel or release that ended the transaction since it was finalized wins: its
         // inputs may already be spendable again, so the node must not get it now.
         let (state, height, recovering) = {
-            let session = Arc::clone(&session);
+            let session = Arc::clone(session);
             self.blocking(move |_, _| {
                 Ok(session.store.read(|repos| {
                     let state = repos.transaction(tx_id)?.map(|entry| entry.state);
@@ -1562,37 +1611,80 @@ where
             check_transition(tx_id, state, TxState::Posted)
                 .map_err(|invalid| PushFailure::Wallet(invalid.into()))?;
         }
+        Ok(height)
+    }
+
+    /// [`Self::push_final_at`] for a caller that already holds the posting turn `posting`.
+    pub(crate) async fn push_final_in_turn(
+        &self,
+        posting: tokio::sync::MutexGuard<'_, ()>,
+        finalized: &FinalizedSlate,
+        tx_id: TxId,
+        propagation: Propagation,
+        height: Option<Height>,
+    ) -> Result<Posted, PushFailure> {
+        let session = self.session().map_err(PushFailure::Wallet)?;
+        let height = self.check_pushable(&session, tx_id, height).await?;
+        // A node that says it is still syncing does not get the transaction: nothing is
+        // recorded, and the next refresh pushes it. A node that does not say gets it.
+        if matches!(self.ports().node.ready_for_txs().await, Ok(Some(false))) {
+            info!(tx_id = %tx_id, outcome = "not_ready", "transaction not pushed");
+            return Err(PushFailure::NotPosted(NodeError::NotReady));
+        }
+        let previous = self.stamp_push(&session, tx_id, height).await?;
         let answer = self.push_to_node(finalized, propagation).await;
         let (outcome, text) = match &answer {
-            Ok(_) => (NodeOutcome::Accepted, None),
+            Ok(Pushed::Taken) => (NodeOutcome::Accepted, None),
+            // The node refused it: the record keeps the refusal, the chain decides the state.
+            Ok(Pushed::OnChain { refusal, .. }) => {
+                (NodeOutcome::Refused, Some(stored_error(refusal)))
+            }
             Err(source) => (push_outcome(source), Some(stored_error(source))),
         };
-        let previous = self
-            .record_push(
-                &session,
-                PushRecord {
-                    tx_id,
-                    outcome,
-                    error: text.clone(),
-                    height,
-                },
-            )
-            .await;
-        let posted = match answer {
-            Ok(posted) => posted,
+        self.record_push(
+            &session,
+            PushRecord {
+                tx_id,
+                outcome,
+                error: text.clone(),
+                height,
+            },
+            previous.clone(),
+        )
+        .await;
+        let attempt = previous
+            .as_ref()
+            .map_or(1, |previous| previous.attempts.saturating_add(1));
+        match answer {
+            Ok(Pushed::Taken) => {
+                log_push(tx_id, "accepted", attempt);
+                log_pending(tx_id, outcome, attempt, height);
+            }
+            Ok(Pushed::OnChain { height, .. }) => {
+                log_push(tx_id, "already_on_chain", attempt);
+                drop(posting);
+                let floor = finalized.slate.height();
+                if let Err(error) = self
+                    .confirm_on_chain(&session, tx_id, (height, floor))
+                    .await
+                {
+                    warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "transaction on chain not confirmed");
+                }
+                return Ok(Posted::AlreadyOnChain { height });
+            }
             Err(source) => {
                 let refusal = match outcome {
                     NodeOutcome::Refused => self.refusal(tx_id, finalized).await,
                     _ => None,
                 };
                 if let Some(Refusal::Spent(spent)) = refusal {
+                    log_push(tx_id, "spent_inputs", attempt);
                     log_spent(&spent);
                     return Err(PushFailure::Unminable { source, spent });
                 }
-                // A push the store did not record may be news; only a record can say it is not.
-                if previous.is_none_or(|previous| {
-                    tells_something_new(previous.as_ref(), outcome, text.as_deref())
-                }) {
+                log_push(tx_id, PushAnswer::of(&source).class(), attempt);
+                log_pending(tx_id, outcome, attempt, height);
+                if tells_something_new(previous.as_ref(), outcome, text.as_deref()) {
                     self.raise_not_posted(tx_id, finalized, &source);
                 }
                 return Err(match refusal {
@@ -1603,7 +1695,7 @@ where
                     _ => PushFailure::NotPosted(source),
                 });
             }
-        };
+        }
         let slate_id = Uuid::from_bytes(*finalized.slate.id().as_bytes());
         let change = self
             .blocking(move |ports, _| {
@@ -1625,7 +1717,7 @@ where
             }
             None => debug!("transaction posted again"),
         }
-        Ok(posted)
+        Ok(Posted::Accepted)
     }
 
     /// Marks the send `finalized` as waiting for inputs a reorganisation took, first seen at
@@ -1653,24 +1745,45 @@ where
     /// Adds `push` to the record of its transaction, at the clock's time, and returns the record
     /// as it was before. `None` when the store failed; that is logged, and the push's own
     /// result stands.
+    /// Stamps the record of `tx_id` with a push about to go out at `height` ([`stamp_push`])
+    /// and returns the record as it was before. A store that cannot keep the stamp gets no
+    /// push: the node must not take a transaction the wallet has no trace of.
+    async fn stamp_push(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        tx_id: TxId,
+        height: Height,
+    ) -> Result<Option<NodePost>, PushFailure> {
+        let session = Arc::clone(session);
+        self.blocking(move |ports, _| {
+            let at = ports.clock.now();
+            Ok(session
+                .store
+                .write(|repos| stamp_push(repos, tx_id, height, at))?)
+        })
+        .await
+        .map_err(PushFailure::Wallet)
+    }
+
+    /// Stores the answer to `push` over its stamp, from the record `previous` as it was before
+    /// the stamp. A failed write is logged: the stamp stays, as a push without an answer.
     async fn record_push(
         &self,
         session: &Arc<Session<S::Store>>,
         push: PushRecord,
-    ) -> Option<Option<NodePost>> {
+        previous: Option<NodePost>,
+    ) {
         let session = Arc::clone(session);
         let recorded = self
             .blocking(move |ports, _| {
                 let at = ports.clock.now();
-                Ok(session.store.write(|repos| record_push(repos, push, at))?)
+                Ok(session
+                    .store
+                    .write(|repos| record_push(repos, push, previous.as_ref(), at))?)
             })
             .await;
-        match recorded {
-            Ok(previous) => Some(previous),
-            Err(error) => {
-                warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "push not recorded");
-                None
-            }
+        if let Err(error) = recorded {
+            warn!(error = %lepic_primitives::error_chain::ErrorChain(&error), "push not recorded");
         }
     }
 
@@ -1678,13 +1791,18 @@ where
     /// lookup counts as not found, so the refused push is what gets reported.
     async fn kernel_height(&self, slate: &Slate) -> Option<Height> {
         let excess = slate.kernel()?.excess;
-        self.ports()
+        match self
+            .ports()
             .node
             .get_kernel(&excess, Some(slate.height()), None)
             .await
-            .ok()
-            .flatten()
-            .map(|located| located.height)
+        {
+            Ok(located) => located.map(|located| located.height),
+            Err(error) => {
+                debug!(error = %lepic_primitives::error_chain::ErrorChain(&error), "kernel lookup after a refused push failed");
+                None
+            }
+        }
     }
 }
 
@@ -1908,6 +2026,8 @@ mod tests {
 
 #[cfg(test)]
 mod pool_answer_tests {
+    use lepic_node::NodeRejection;
+
     use super::*;
 
     fn rejected(kind: RejectionKind, message: Option<&str>) -> NodeError {
@@ -1940,6 +2060,83 @@ mod pool_answer_tests {
             NodeError::Timeout,
         ] {
             assert!(!pool_holds_transaction(&other), "{other:?}");
+        }
+    }
+
+    /// R7: a full pool, a Dandelion refusal and a node that could not read its chain are
+    /// answers to try again, never the node's no; only the pool's other refusals are.
+    #[test]
+    fn only_a_pool_refusal_for_cause_counts_as_refused() {
+        for (error, answer, outcome) in [
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to update pool: Over capacity"),
+                ),
+                PushAnswer::OverCapacity,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to get chain head: Store error"),
+                ),
+                PushAnswer::ChainUnread,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to update pool: Duplicate tx"),
+                ),
+                PushAnswer::Held,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to update pool: Low fee transaction: 7000000"),
+                ),
+                PushAnswer::Refused,
+                NodeOutcome::Refused,
+            ),
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to update pool: Duplicate commitment"),
+                ),
+                PushAnswer::Refused,
+                NodeOutcome::Refused,
+            ),
+            (
+                rejected(
+                    RejectionKind::Internal,
+                    Some("Failed to update pool: Dandelion error"),
+                ),
+                PushAnswer::Unreachable,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                rejected(RejectionKind::Internal, Some("something new")),
+                PushAnswer::Unreachable,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                rejected(
+                    RejectionKind::Argument,
+                    Some("Failed to update pool: Over capacity"),
+                ),
+                PushAnswer::Unreachable,
+                NodeOutcome::Unreachable,
+            ),
+            (
+                NodeError::Timeout,
+                PushAnswer::Unreachable,
+                NodeOutcome::Unreachable,
+            ),
+        ] {
+            assert_eq!(PushAnswer::of(&error), answer, "{error:?}");
+            assert_eq!(push_outcome(&error), outcome, "{error:?}");
         }
     }
 }

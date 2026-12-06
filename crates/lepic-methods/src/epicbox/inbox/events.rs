@@ -19,6 +19,7 @@ fn transport_state(state: ConnectionState) -> TransportState {
         ConnectionState::Connecting { .. } => TransportState::Connecting,
         ConnectionState::Subscribed => TransportState::Connected,
         ConnectionState::Stopped | ConnectionState::Drained => TransportState::Stopped,
+        ConnectionState::Paused => TransportState::Paused,
         _ => TransportState::Disconnected,
     }
 }
@@ -127,6 +128,7 @@ async fn forward_until_ended<N, S, V>(
             MuxState::Attached => TransportState::Connected,
             MuxState::NotOffered => return,
             MuxState::Stopped => TransportState::Stopped,
+            MuxState::Paused => TransportState::Paused,
             _ => TransportState::Disconnected,
         };
         if last != Some(mapped) {

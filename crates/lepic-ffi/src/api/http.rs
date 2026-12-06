@@ -21,7 +21,8 @@ use crate::frb_generated::StreamSink;
 pub enum HttpExposure {
     /// This device only, on `127.0.0.1`.
     LocalOnly,
-    /// Every network interface, on `0.0.0.0`, for a port the user forwards from the internet.
+    /// Every network interface, IPv6 and IPv4 (`[::]`; `0.0.0.0` on a device without IPv6), for a
+    /// port the user forwards from the internet.
     /// Anyone who can reach the port can send this wallet payments.
     Internet,
 }

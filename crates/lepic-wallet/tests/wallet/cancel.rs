@@ -217,14 +217,19 @@ fn rejects_cancelling_a_posted_confirmed_or_expired_transaction() {
             .harness
             .block_on(sender.wallet.cancel(sent.tx_id))
             .unwrap_err();
+        // A posted send may still be mined: the refusal names the spend back that ends it.
         assert!(
-            matches!(
-                error,
-                WalletError::Transition(InvalidTransition {
-                    from,
-                    to: TxState::Cancelled,
-                }) if from == state
-            ),
+            match state {
+                TxState::Posted =>
+                    matches!(error, WalletError::NeedsSpendBack(id) if id == sent.tx_id),
+                _ => matches!(
+                    error,
+                    WalletError::Transition(InvalidTransition {
+                        from,
+                        to: TxState::Cancelled,
+                    }) if from == state
+                ),
+            },
             "{state:?}: {error:?}"
         );
         assert_eq!(sender.outputs(), outputs, "{state:?}");
@@ -379,13 +384,17 @@ fn a_finalized_transaction_whose_kernel_the_node_holds_is_not_cancelled() {
         matches!(error, WalletError::OnChain(id) if id == tx_id),
         "{error:?}"
     );
-    assert_eq!(state_of(&sender, tx_id), TxState::Finalized);
+    // The chain decided: the send is confirmed, as a refresh would confirm it.
+    assert_eq!(state_of(&sender, tx_id), TxState::Confirmed);
 }
 
+// A finalized send never pushed is held by this wallet alone: the cancel ends it, and its
+// kernel stays watched in case the peer completes it.
 every_store!(a_finalized_transaction_the_node_does_not_know_is_cancelled);
 fn a_finalized_transaction_the_node_does_not_know_is_cancelled() {
     let sender = Sender::new();
     let (tx_id, _) = finalized_send(&sender);
+    assert!(sender.read(|repos| repos.node_post(tx_id)).is_none());
 
     sender
         .harness
@@ -393,6 +402,7 @@ fn a_finalized_transaction_the_node_does_not_know_is_cancelled() {
         .unwrap();
 
     assert_eq!(state_of(&sender, tx_id), TxState::Cancelled);
+    assert!(sender.read(|repos| repos.tx_watch(tx_id)).is_some());
 }
 
 every_store!(a_finalized_transaction_whose_kernel_the_node_pool_holds_is_not_cancelled);

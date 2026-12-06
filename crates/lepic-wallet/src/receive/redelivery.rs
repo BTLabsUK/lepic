@@ -359,18 +359,21 @@ mod tests {
         let tx_id = store
             .write(|repos| {
                 ensure_default_account(repos)?;
-                let tx_id = repos.insert_transaction(&TransactionEntry {
-                    account: AccountIndex(0),
-                    direction: TxDirection::Incoming,
-                    state: TxState::Received,
-                    slate_id: Some(uuid),
-                    transport: None,
-                    amount_credited: slate.amount(),
-                    amount_debited: Amount::ZERO,
-                    fee: None::<Fee>,
-                    created_at: at,
-                    updated_at: at,
-                })?;
+                let tx_id = crate::state::insert_entry(
+                    repos,
+                    &TransactionEntry {
+                        account: AccountIndex(0),
+                        direction: TxDirection::Incoming,
+                        state: TxState::Received,
+                        slate_id: Some(uuid),
+                        transport: None,
+                        amount_credited: slate.amount(),
+                        amount_debited: Amount::ZERO,
+                        fee: None::<Fee>,
+                        created_at: at,
+                        updated_at: at,
+                    },
+                )?;
                 repos.insert_slate(&StoredSlate {
                     slate_id: uuid,
                     stage: SlateStage::Standard2,

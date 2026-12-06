@@ -7,6 +7,197 @@ Conventional Commit messages at release time.
 
 ## [Unreleased]
 
+### Added
+
+- One push propagation per wallet session, `Stem` unless the host sets `Fluff`: every push the
+  wallet makes on its own (a retry, a relay or contact finalize, an epic1 answer, a spend back)
+  uses it, and nothing is stored. `Wallet::set_push_propagation` and `push_propagation`; the FFI
+  `EpicWallet::set_push_propagation`, `push_propagation` and the enum `Propagation`; the CLI and
+  `lepic serve` setting `fluff` (`LEPIC_FLUFF`). `--fluff` and the serve body's `fluff` still
+  push one payment by Fluff. The stem window a cancel waits out is the same either way.
+- Every push can be chosen per call: `Wallet::recover_as` takes the propagation of one spend
+  back, `tx recover` and `wallet consolidate` take `--fluff`, and `lepic serve` takes `fluff` on
+  `POST /payments/{id}/recover`, `/payments/{id}/deliver`, `/open` and `/outputs/consolidate`.
+  Without one the wallet's propagation applies.
+- `--fluff` on `tx send` and `tx resend`, and the `fluff` field of `POST /payments` and
+  `POST /payments/{id}/deliver`, are refused (exit code 2, 400 `invalid_request`) for a send
+  whose answer comes later (a file, a contact, a mailbox address); nothing is stored or delivered.
+  `POST /payments` also refuses `fluff` (400 `invalid_field` at `/fluff`) on an invoice and on a
+  payment to an epic1 address.
+- `EpicWallet::pause_network`, `resume_network` and `reconnect_network` let the app close every
+  relay socket when it goes to the background, open them again when it comes back, and make
+  them dial again after a change of network. A pause keeps the mailbox sessions and the
+  payments listener, which report `Paused` (`EpicboxSessionState::Paused`,
+  `ListenerEventKind::Paused`, `TransportState::Paused`) and no lost connection; the mail
+  check starts no network work until the resume, which runs one at once. A lock ends a
+  pause. The three calls turn `lepic_epicbox::NetworkPause`, the switch every relay client of
+  a wallet shares.
+- `EpicWallet::epicbox_through_tor` says whether the relay connections go through the wallet's
+  tor now, so the app picks the listener's group by the same route the contacts' sessions use.
+- A scan from height 0 reports what the chain decided (`Wallet::scan_with_report`,
+  `ScanReport`): the amount on chain per account, and each payment still open that holds coins
+  with its state, change, locked inputs and the action taken (`listed`, `cancelled`,
+  `confirmed`, `spending_back` or `kept` with a reason). `decided` is false when the node could
+  not answer for every payment. `lepic wallet scan` prints it (`report` in JSON), and the FFI
+  `ScanResult.report` carries it, with the default account's amount on chain.
+- `Wallet::cancel` returns `CancelOutcome` (`Cancelled`, `AlreadyCancelled`, `SpentElsewhere`)
+  and `Wallet::recover` returns `RecoverOutcome` (`Recovering` with the recovery, or
+  `SpentElsewhere`); `Wallet::cancel_with_relay` returns the same `CancelOutcome`.
+- New FFI error kinds: `NeedsSpendBack` (127), the cancel of a posted send, and `PoolUnread`
+  (128), a cancel or recovery the node's unread pool held back. They were `InvalidArgument` and
+  `NodeUnreachable` before.
+
+### Changed
+
+- TLS uses the rustls aws-lc-rs provider in place of ring and prefers the post-quantum hybrid
+  key exchange X25519MLKEM768. Connections to the node, mailboxes, peers and the legacy wallet
+  API, and the `lepic serve` TLS listener, agree a hybrid key with a server that offers it and
+  X25519 with any other. Builds still need only Rust and a C compiler; `aws-lc-sys` builds with
+  `cc` (ADR 0006, ADR 0010).
+- The wallet database is built with SQLite3 Multiple Ciphers 2.7.1 (SQLite 3.54.1), up from 2.6.1
+  (SQLite 3.54.0). Every database written before opens as it did: LEPIC keeps 2.6.1's ChaCha20
+  for the rare page whose block counter wraps, which stock 2.7.1 would read as corrupt.
+- The FFI's `finalize_and_post`, `finalize_file`, `sealed_finalize`, `in_person_finalize`, the
+  finalize of an HTTP or Tor payee's direct answer, `repost_transaction` and `send_to_self` push
+  by the wallet's propagation, `Stem` unless set, where they always pushed by `Fluff`. `lepic
+  wallet consolidate` follows the setting too.
+- The interop stacks, the conformance workspace and the golden vectors move to the Epic node
+  `v4.1.3` (`9eebde56`, ADR 0073). No ported rule differs from `v4.1.2`, so the product code is
+  unchanged ([upstream-4.1.3-review.md](docs/compat/upstream-4.1.3-review.md)).
+- Support reports (the on-device log ring) show what a diagnosis needs: host names and IP addresses
+  in clear, `relay`, `peer_relay`, `node`, `mailbox_host` and `reason` fields kept, full error
+  reasons, and addresses as their first 6 and last 4 characters. The ring also keeps the
+  mailbox-session fields (`loss`, `group`, `owner`, `up_s`, `rest_s`, `mailboxes`, `replaced`,
+  `refused`, `sockets`, `via`, `state`, `outcome`, `count`, `status`, `mailbox`) and gets a `log
+  ring opened lepic_version=…` line each time the ring opens. `loss` is kept only as a short code.
+  URLs lose their user, path and query; keys, recovery words, amounts, slates, tokens, emails and
+  home-folder names are still removed.
+- Support reports say more about connections, one line per change of state. A node rejection
+  keeps `method`, `kind` and a fixed `reason` class (`duplicate`, `low_fee`, `immature`,
+  `lock_height`, `invalid`, `pool_refused`, `not_found`, `other`) in place of the node's text.
+  `network paused` is followed by one line per mailbox session with its `mailbox_host`, `group`
+  and `state`, and a pause, resume or reconnect that does nothing logs why (`locked`,
+  `already_paused`, `not_paused`, `paused`). The hold-off that keeps a replaced mailbox away
+  logs its length (`hold_s`), that it still holds when a session starts again, and its end
+  (`expired` or `taken_back`). A mailbox rest cut short by a wake, and the wait before a relay
+  retries a mailbox it could not attach, are logged with `mailbox_host` and `group`.
+- Every open payment ends by the chain's answer. A refresh looks up the kernel of every open
+  payment, so a mined one is confirmed; one whose input is gone from two node answers, with no
+  pool or chain holding its kernel, is cancelled; every open payment expires at its cutoff,
+  finalized and posted sends, a paid invoice and a self-send's incoming entry included, once no
+  pool or chain holds its kernel. Its kernel stays watched after. A payment the node failed to
+  answer for is left for the next refresh (`skipped_payments`, FFI
+  `WalletSummary.skipped_payments`), a full pool and a Dandelion refusal count as no answer,
+  and a push within its stem window (5 minutes, 10 blocks) holds its payment. A scan from
+  height 0 ends with the same decision.
+- A cancel and a recovery ask the chain first: a kernel on chain confirms the payment, and an
+  input another wallet on the phrase spent closes it with `SpentElsewhere`.
+- A send the wallet ended because another wallet on the phrase spent its inputs, by a refresh,
+  a cancel, a recovery or a scan, says so: `TransactionDetails::cancelled_reason` is
+  `SpentElsewhere` (FFI `CancelledReason.SpentElsewhere`), for both entries of a send to the
+  wallet itself, and `lepic serve` shows `cancelled` with `state_reason` `spent_elsewhere` in
+  place of `by_us`. A send the user cancelled keeps no reason when its freed inputs are spent
+  later.
+- A finalized send with a push the node did not refuse (accepted, unanswered or still in flight)
+  is not cancelled, as a posted one is not: the cancel fails with `NeedsSpendBack`, `lepic tx
+  cancel` exits 7 naming `tx recover`, `lepic serve` answers 409 `use_recover`, and a scan with
+  `delete_unconfirmed` spends it back. A finalized send never pushed, or refused at every push,
+  is still cancelled.
+- A cancel or a recovery asked while the node's tip is below the last refresh's height does not
+  confirm a payment by its kernel on chain: it fails with `Implausible` (`TipChanged`) and
+  changes nothing, as a refresh leaves such a payment until the node catches up.
+- A send confirmed by its kernel outside a refresh (a re-post or push answered "already on
+  chain", a cancel or recovery answered `OnChain`, a scan) reads its own outputs from the node
+  in the same step: its change held on chain is stored unspent at its height. When that read
+  fails the send is still confirmed and its change counts as awaiting confirmation until the
+  next refresh, where the stored balance showed nothing for it before.
+- The recovery of a send to the wallet itself, once mined, also cancels the send's incoming
+  entry, which stayed `received` before. The two entries of such a send are one payment: once
+  pushed, the cancel of either fails with `NeedsSpendBack` naming the outgoing entry (`lepic tx
+  cancel` exits 7 naming `tx recover` of it), the recovery of either spends the outgoing entry
+  back, and a scan lists both with the action taken on the pair. The incoming entry's
+  `recoverable` follows the outgoing one.
+- The exit 11 `recovery` list of a finalized send names `lepic tx recover N` in place of `lepic
+  tx cancel N` when the cancel refuses it, as its `needs_spend_back` reads after the failed
+  push: an earlier push the node did not refuse counts, the last push's answer alone does not.
+- The JSON error of a `lepic tx cancel` refused with exit code 7 because the send left the
+  wallet lists `lepic tx recover N` in `recovery`, as its hint does in text mode.
+- `lepic serve` lists no `cancel` in the `actions` of a finalized send whose push the node did
+  not refuse, nor of a send to the wallet itself waiting on such a push, and `TransactionDetails`
+  gains `needs_spend_back` for both. The cancel of such a finalized send, or of either entry of
+  such a send to self, answers 409 `use_recover`.
+- A node that says it does not take transactions yet gets no push: finalize answers
+  `NotPosted` with `NodeError::NotReady` and the next refresh pushes. A push is recorded before
+  it goes out, so a stop in between reads as a push with no answer and the stem window holds a
+  cancel.
+- Support reports log each push with the class of the node's answer, each chain verdict and
+  each state change of a payment, with `tx_id` (`docs/logging.md`).
+
+### Changed (breaking)
+
+- A payment of an invoice this wallet signed is no longer cancelled: the issuer may still post it.
+  `Wallet::cancel` returns `NeedsSpendBack` (FFI `NeedsSpendBack`, CLI exit code 7 with a hint
+  naming `tx recover`, serve `use_recover`), and `Wallet::recover` ends it by spending its inputs
+  back. An issued invoice and an unsigned payment are cancelled as before; expiry is unchanged.
+  Once a recovery is stored, even one that fails, the wallet no longer offers the payment: its
+  outbox posts end, and `Wallet::resend` (`NotResendable`), the contact resend
+  (`UnknownTransaction`) and `in_person_post` (`Ended`) refuse it.
+- FFI: `cancel_transaction` returns `CancelOutcome` and `recover_transaction` returns
+  `RecoverResult` with a `RecoverOutcome`. `ScanResult` gains `report`, `WalletSummary` gains
+  `skipped_payments`, and `NodePostView` gains `answer`, the class of the node's last answer.
+  `TransactionDetails` gains `needs_spend_back`: whether `cancel_transaction` refuses it with
+  `NeedsSpendBack`, so the app can say before the tap that only a recovery, at a fee, ends it.
+  `CancelledReason` gains `SpentElsewhere`, at the end.
+  `MockChain` gains `mine`, `refuse_next_push`, `refuse_pushes`, `spend_output`,
+  `set_node_behind`, `set_node_pools`, `expect_invalid_pushes` (a test of a node refusal
+  does not abort when the mock is dropped) and `set_kernel_lookups_failing` (every kernel
+  lookup fails while on, so a refresh leaves payments for the next one).
+- `lepic_wallet`: `Wallet::cancel`, `recover` and `cancel_with_relay` return their outcomes
+  (above). The cancel of a posted send fails with `WalletError::NeedsSpendBack`, not a
+  `Transition` error. `WalletError::PartnerPosted` is removed: the cancel of the incoming entry
+  of a pushed send to the wallet itself fails with `NeedsSpendBack` (above), and the FFI maps
+  it to `NeedsSpendBack` in place of `InvalidArgument`. `FinalizeError::NotPosted` and
+  `InvoiceError::NotPosted` gain `needs_spend_back`. `NodeError` has a new variant,
+  `NotReady`, and `RpcTransport::node_label` returns `Cow<'_, str>`.
+- CLI: `tx cancel` has `outcome` in JSON (`cancelled`, `already_cancelled`,
+  `spent_elsewhere`). `tx recover` has `outcome` (`recovering` or `spent_elsewhere`), and
+  `recovery_tx_id` and `state` only while recovering. A recover of a send another wallet on the
+  phrase spent an input of now succeeds (exit code 0); it was the `not_recoverable` error.
+  `wallet scan` from height 0 has `report`.
+- `lepic serve`: `POST /payments/{id}/recover` of such a send answers 200 with the payment,
+  now `cancelled`, instead of 202.
+
+### Fixed
+
+- The internet listener is dual-stack (`[::]`, IPv4 callers included), so a wallet reachable only
+  over IPv6 now receives payments; a host without IPv6 still listens on `0.0.0.0`.
+- Node client: a `get_outputs` answer that lists one output as spent no longer fails the whole
+  read (it counts as missing); a dialed (tor) connection is bounded by the connect timeout; an
+  answer that is not JSON (a proxy or captive portal page) is `NodeError::NotJson`, not
+  retried; a result without the request id is refused; the standard JSON-RPC error codes are
+  named; every rejection and each failed call is logged, with classes for a full pool, a
+  Dandelion refusal and a chain head error; `get_pmmr_indices` refuses heights above the tip.
+
+- Mailbox (mux/1) sessions close for good when the wallet locks or its relay changes. A claim or a
+  delivery tick still under way opens no socket on the closed set, and a lock followed by an unlock,
+  or a relay change, leaves one socket per slot.
+- The contacts' mailbox sessions rest a mailbox that cannot be reached: 30 s after the first socket
+  that did not open, doubling with each one in a row up to 1 h. The rest ends on open, unlock,
+  resume or pull to refresh (`delivery_wake`, which wakes the sessions through
+  `PushedSessions::wake` and `MuxSession::wake`), on every collect with the `Open` or `Pull` trigger
+  (the CLI's contact collect, the first pass of `lepic serve`) or when a socket opens; the periodic
+  mail check does not end it. A session on which the payments listener claims a mailbox never rests
+  and keeps its backoff; a payments claim made during a rest ends it, and the session waits its
+  normal backoff. On any session, payments included, a mail check no longer cuts the reconnect wait
+  short after a connect that failed. One warning "epicbox mailbox unreachable, resting" starts a
+  rest; later failures of the same rest log at debug. `MuxOptions::rest_unreachable` and
+  `MailboxHealth::resting_until` are new.
+- A spend by another wallet on the phrase that took free coins and the input of a send of this
+  wallet in one block shows as one entry, its change credited once. Before, one refresh made an
+  entry for the free coins and another for the send's input, and the change went to the first.
+- A lost mailbox socket logs a fixed `loss` code (`connect:*`, `handshake`, `stalled`, `replaced`
+  and others) with `mailbox_host`, `group`, `owner`, `up_s`, `attempt`, `retry_in_ms` and `reason`.
+
 ## [0.6.6] - 2026-12-01
 
 `lepic serve` can ask a payment check before it takes a payment nobody asked for, and a payer

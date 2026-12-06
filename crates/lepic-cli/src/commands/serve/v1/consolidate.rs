@@ -21,7 +21,7 @@ use crate::amount::format_units;
 use crate::api::model::Estimate;
 use crate::api::{Category, Context, Listener, Problem, Request, created, ok};
 use crate::api_clients::Role;
-use crate::cli::{AccountArg, Command, ConsolidateArgs, SendSlateIdArg, WalletCommand};
+use crate::cli::{AccountArg, Command, ConsolidateArgs, FluffArg, SendSlateIdArg, WalletCommand};
 use crate::commands::consolidate::selection;
 use crate::exit::CliError;
 use crate::host::Host;
@@ -36,6 +36,8 @@ struct Body {
     outputs: Option<u64>,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    fluff: bool,
     account: Option<String>,
     id: Option<String>,
     min_confirmations: Option<u64>,
@@ -92,6 +94,7 @@ pub(super) async fn consolidate<H: Host>(
         slate_id: SendSlateIdArg {
             slate_id: id.clone(),
         },
+        fluff: FluffArg { fluff: body.fluff },
     };
     let (options, request) = selection(&args, account.index).map_err(|(position, hex)| {
         Problem::invalid(

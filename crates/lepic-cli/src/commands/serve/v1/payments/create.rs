@@ -352,6 +352,12 @@ async fn settle<H: Host>(
             ));
         }
     }
+    if body.fluff && (invoice || matches!(route, Route::Epic1(_))) {
+        return Err(Problem::invalid(
+            "/fluff",
+            "fluff goes only to a send whose answer comes back at once",
+        ));
+    }
     if invoice && matches!(route, Route::Address(_)) {
         return Err(Problem::bad_request(
             "invoice_to_address",

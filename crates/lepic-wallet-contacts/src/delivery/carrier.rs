@@ -44,7 +44,7 @@ const DEFAULT_GROUP: &str = "contacts";
 fn default_config() -> PushedConfig {
     PushedConfig {
         group: DEFAULT_GROUP.to_owned(),
-        options: MuxOptions::default(),
+        options: MuxOptions::default().with_rest_unreachable(true),
     }
 }
 
@@ -225,7 +225,12 @@ impl Carrier {
         let pushed = self.relays.epicbox.pushed();
         let total = set.mailboxes.len();
         let failed = |host: String, error: WatchError| {
-            warn!(peer_relay = %host, error = %ErrorChain(&error), "mailboxes not watched");
+            if matches!(error, WatchError::Session(MuxError::Ended)) {
+                // The transport was closed by a lock or a relay change: nothing to tell.
+                debug!(peer_relay = %host, "mailboxes not watched, sessions closed");
+            } else {
+                warn!(peer_relay = %host, error = %ErrorChain(&error), "mailboxes not watched");
+            }
             RelayWatch {
                 relay: host,
                 mailboxes: total,
@@ -342,7 +347,11 @@ async fn claim(
         .set_claim(Owner::Contacts.as_str(), identities)
         .await
         .inspect_err(|error| {
-            warn!(peer_relay = %host, error = %ErrorChain(error), "mux/1 claim not set");
+            if matches!(error, MuxError::Ended) {
+                debug!(peer_relay = %host, "mux/1 claim not set, socket ended");
+            } else {
+                warn!(peer_relay = %host, error = %ErrorChain(error), "mux/1 claim not set");
+            }
         })?;
     Ok(Part {
         host: host.to_owned(),

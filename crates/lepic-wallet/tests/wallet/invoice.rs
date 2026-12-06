@@ -33,6 +33,7 @@ use lepic_store::{
 };
 use lepic_transport::file::FilePolicy;
 use lepic_transport::policy::FormatPolicy;
+use lepic_wallet::chain::DEFAULT_TTL_BLOCKS;
 use lepic_wallet::details::ExpiredReason;
 use lepic_wallet::event::{Balance, TransactionState};
 use lepic_wallet::finalize::FinalizeError;
@@ -1400,6 +1401,9 @@ fn invoice_error_text_carries_no_amounts() {
     }
 }
 
+/// The state-table cell "sent, kernel on chain" from the payer's side: the issuer posts, and
+/// the payer's refresh confirms the payment by the kernel of its stored I2, as no output of
+/// the payer's is on chain to find.
 #[test]
 fn a_payment_without_change_is_confirmed_by_its_kernel() {
     // One input and the issuer's output: weight 4, at the floonet base fee of 100,000.
@@ -1413,6 +1417,7 @@ fn a_payment_without_change_is_confirmed_by_its_kernel() {
     let finalized = issuer.finalize(&paid.reply).unwrap();
     let payment = transaction(&payer, slate_id, TxDirection::Outgoing);
     assert_eq!(payment.entry.amount_credited, Amount::ZERO);
+    assert_eq!(payment.entry.state, TxState::Sent);
 
     let kernel = *finalized.transaction.kernels().first().unwrap();
     let before = payer
@@ -1465,7 +1470,7 @@ fn a_finalized_invoice_the_node_refused_is_posted_by_post() {
 }
 
 #[test]
-fn a_refused_push_of_an_invoice_whose_kernel_is_on_chain_is_posted() {
+fn a_refused_push_of_an_invoice_whose_kernel_is_on_chain_is_confirmed() {
     let flow = flow(None, request());
     flow.node
         .fail_next("push_transaction", MockFailure::Unreachable);
@@ -1481,11 +1486,7 @@ fn a_refused_push_of_an_invoice_whose_kernel_is_on_chain_is_posted() {
     .unwrap();
     flow.node.update_chain(|chain| {
         chain.tip.height = Height::new(TIP + 1);
-        chain.kernels.push(LocatedKernel {
-            kernel: i3.kernel().unwrap(),
-            height: Height::new(TIP + 1),
-            mmr_index: 1,
-        });
+        crate::support::mine_slate(chain, &i3, Height::new(TIP + 1));
     });
     flow.node.fail_next(
         "push_transaction",
@@ -1494,7 +1495,7 @@ fn a_refused_push_of_an_invoice_whose_kernel_is_on_chain_is_posted() {
 
     flow.issuer.finalize(&flow.i2).unwrap();
 
-    assert_eq!(flow.state(), TxState::Posted);
+    assert_eq!(flow.state(), TxState::Confirmed);
     assert!(flow.node.pushed_transactions().is_empty());
 }
 
@@ -1624,6 +1625,73 @@ fn a_payers_change_still_awaits_finalization() {
     );
     let balance = flow.payer.wallet.balance(ACCOUNT).unwrap();
     assert_eq!(balance.awaiting_finalization, change[0].output.amount);
+}
+
+/// An invoice issued with no TTL keeps the default TTL as the issuer's local cutoff, so a
+/// refresh ends it there instead of keeping it open for ever.
+#[test]
+fn an_invoice_issued_without_a_ttl_ends_at_the_issuers_default_cutoff() {
+    let node = node();
+    let issuer = Party::new(ISSUER_MNEMONIC, &node);
+    let issued = issuer.issue_with_ttl(AMOUNT, None, None).unwrap();
+    let cutoff = TIP + DEFAULT_TTL_BLOCKS;
+    let marks = issuer.read(|repos| repos.tx_marks(issued.tx_id));
+    assert_eq!(marks.local_cutoff, Some(Height::new(cutoff)));
+    // A tip that far ahead is plausible only once the wallet's clock moved as far.
+    let elapsed = (cutoff + 60) * lepic_wallet::chain::BLOCK_TIME_SECONDS;
+    issuer.advance_clock(jiff::SignedDuration::from_secs(
+        i64::try_from(elapsed).unwrap(),
+    ));
+    node.update_chain(|chain| chain.tip.height = Height::new(cutoff - 1));
+    let issuer = issuer.reopened();
+
+    issuer.block_on(issuer.wallet.refresh()).unwrap();
+
+    let open = issuer
+        .read(|repos| repos.transaction(issued.tx_id))
+        .unwrap();
+    assert_eq!(open.state, TxState::Received);
+    node.update_chain(|chain| chain.tip.height = Height::new(cutoff));
+
+    issuer.block_on(issuer.wallet.refresh()).unwrap();
+
+    let ended = issuer
+        .read(|repos| repos.transaction(issued.tx_id))
+        .unwrap();
+    assert_eq!(ended.state, TxState::Expired);
+}
+
+/// A payment of an invoice whose I1 carries no TTL, paid without one, keeps the payer's default
+/// TTL as its local cutoff, so a refresh ends it after the margin instead of watching it for ever.
+#[test]
+fn a_payment_of_an_invoice_without_a_ttl_ends_at_the_payers_default_cutoff() {
+    let flow = flow(None, request());
+    let payment = transaction(&flow.payer, flow.slate_id, TxDirection::Outgoing);
+    let cutoff = TIP + DEFAULT_TTL_BLOCKS;
+    let marks = flow.payer.read(|repos| repos.tx_marks(payment.id));
+    assert_eq!(marks.local_cutoff, Some(Height::new(cutoff)));
+    let release = cutoff + INVOICE_TTL_MARGIN_BLOCKS;
+    // A tip that far ahead is plausible only once the wallet's clock moved as far.
+    let elapsed = (release + 60) * lepic_wallet::chain::BLOCK_TIME_SECONDS;
+    flow.payer.advance_clock(jiff::SignedDuration::from_secs(
+        i64::try_from(elapsed).unwrap(),
+    ));
+    flow.node
+        .update_chain(|chain| chain.tip.height = Height::new(release - 1));
+    // A node client that saw the tip at the payment refuses one this far ahead so soon after.
+    let payer = flow.payer.reopened();
+
+    payer.block_on(payer.wallet.refresh()).unwrap();
+
+    let held = transaction(&payer, flow.slate_id, TxDirection::Outgoing);
+    assert_eq!(held.entry.state, TxState::Sent);
+    flow.node
+        .update_chain(|chain| chain.tip.height = Height::new(release));
+
+    payer.block_on(payer.wallet.refresh()).unwrap();
+
+    let ended = transaction(&payer, flow.slate_id, TxDirection::Outgoing);
+    assert_eq!(ended.entry.state, TxState::Expired);
 }
 
 /// The payer's input of `flow`'s payment, put on chain unspent at height 1.
@@ -1766,12 +1834,6 @@ fn a_posted_invoice_whose_payer_spent_the_inputs_ends_at_a_refresh_and_stays_wat
     assert_eq!(flow.state(), TxState::Posted, "inputs unspent");
 
     payer_input_spent(&flow);
-    let pushed = flow.node.pushed_transactions()[0].clone();
-    flow.node.update_chain(|chain| chain.pool.push(pushed));
-    flow.issuer.block_on(flow.issuer.wallet.refresh()).unwrap();
-    assert_eq!(flow.state(), TxState::Posted, "kernel in the pool");
-
-    flow.node.update_chain(|chain| chain.pool.clear());
     flow.issuer.block_on(flow.issuer.wallet.refresh()).unwrap();
     assert_eq!(flow.state(), TxState::Cancelled);
     assert!(watched(&flow));
@@ -1828,6 +1890,7 @@ fn a_finalized_invoice_the_node_never_took_expires_at_its_cutoff() {
     assert_eq!(flow.state(), TxState::Finalized, "kernel in the pool");
 
     flow.node.update_chain(|chain| chain.pool.clear());
+    flow.issuer.pass_stem_window();
     flow.issuer.block_on(flow.issuer.wallet.refresh()).unwrap();
 
     assert_eq!(flow.state(), TxState::Expired);

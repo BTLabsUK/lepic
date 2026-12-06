@@ -660,7 +660,7 @@ struct Progress<'a> {
 }
 
 /// What follows the copy's path in its URI, before the key in hex.
-const KEY_PARAMETERS: &str = "?cipher=chacha20&key=raw:";
+const KEY_PARAMETERS: &str = "?cipher=chacha20&key=raw:hex:";
 
 /// The URI of `copy` with `store_key`, written into a buffer of exactly its final size, so it
 /// never grows and leaves part of the key in memory it gave back.

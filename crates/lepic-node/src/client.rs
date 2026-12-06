@@ -40,7 +40,7 @@ pub trait RpcTransport: Send + Sync {
     ) -> impl Future<Output = Result<Vec<u8>, NodeError>> + Send;
 
     /// The node host, for logs. Never carries credentials.
-    fn node_label(&self) -> &str;
+    fn node_label(&self) -> std::borrow::Cow<'_, str>;
 }
 
 /// Retries for reads that failed in a way repeating may fix.
@@ -208,7 +208,7 @@ impl<T: RpcTransport> NodeClient<T> {
         params: &Value,
         idempotency: Idempotency,
     ) -> Result<Vec<u8>, NodeError> {
-        let span = call_span(method, self.transport.node_label());
+        let span = call_span(method, &self.transport.node_label());
         self.call_with_retries(method, params, idempotency)
             .instrument(span)
             .await
@@ -240,7 +240,16 @@ impl<T: RpcTransport> NodeClient<T> {
                     attempt = attempt.saturating_add(1);
                     tokio::time::sleep(self.policy.retry.backoff_before(attempt)).await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    warn!(
+                        attempts = attempt,
+                        elapsed_ms,
+                        kind = error_kind(&error),
+                        error = %ErrorChain(&error),
+                        "node call failed"
+                    );
+                    return Err(error);
+                }
             }
         }
     }
@@ -272,6 +281,20 @@ impl<T: RpcTransport> NodeClient<T> {
         let body = self.call("get_outputs", &params, Idempotency::Read).await?;
         let requested: BTreeSet<Commitment> = chunk.iter().copied().collect();
         decode::outputs(&body, &requested)
+    }
+}
+
+/// A fixed name for the class of a transport failure, for the log.
+fn error_kind(error: &NodeError) -> &'static str {
+    match error {
+        NodeError::Connect(_) => "connect",
+        NodeError::Timeout => "timeout",
+        NodeError::Unauthorized => "unauthorized",
+        NodeError::HttpStatus { .. } => "http_status",
+        NodeError::ResponseTooLarge { .. } => "too_large",
+        NodeError::Offline => "offline",
+        NodeError::Switched => "switched",
+        _ => "request",
     }
 }
 
@@ -389,7 +412,13 @@ impl<T: RpcTransport> NodeApi for NodeClient<T> {
         let body = self
             .call("get_pmmr_indices", &params, Idempotency::Read)
             .await?;
-        decode::pmmr_indices(&body)
+        let indices = decode::pmmr_indices(&body)?;
+        // The answer holds no heights of its own: the heights asked for must not lie above
+        // the tip.
+        let highest = end_height.map_or(start_height, |end| end.max(start_height));
+        self.ensure_not_above_tip("get_pmmr_indices", "height", Some(highest))
+            .await?;
+        Ok(indices)
     }
 
     async fn push_transaction(
@@ -409,6 +438,10 @@ impl<T: RpcTransport> NodeApi for NodeClient<T> {
         let params = Value::Array(vec![transaction, Value::Bool(fluff)]);
         let body = self.call(METHOD, &params, Idempotency::Write).await?;
         decode::push_transaction(&body)
+    }
+
+    async fn ready_for_txs(&self) -> Result<Option<bool>, NodeError> {
+        Self::ready_for_txs(self).await
     }
 
     async fn get_unconfirmed_transactions(&self) -> Result<Vec<PoolTransaction>, NodeError> {

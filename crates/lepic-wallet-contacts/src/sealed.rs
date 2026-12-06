@@ -455,7 +455,7 @@ where
         cause: ContactError,
     ) -> ContactError {
         match self.wallet.cancel(tx_id).await {
-            Ok(()) => {
+            Ok(_) => {
                 info!(tx_id = %tx_id, "send to a contact cancelled, it was not delivered");
                 cause
             }

@@ -1,6 +1,6 @@
 # ADR 0038: Interop node at epic v4.1.2
 
-Status: accepted; conformance line superseded by ADR 0059
+Status: accepted; conformance line superseded by ADR 0059, node pin by ADR 0073
 
 ## Context
 

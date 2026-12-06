@@ -149,6 +149,12 @@ pub const SETTINGS: &[(&str, &str, &str)] = &[
          1 to 525600 (default 10080, 7 days)",
     ),
     (
+        "fluff",
+        "LEPIC_FLUFF",
+        "true to push the wallet's transactions to all peers at once, skipping the stem phase: \
+         every push a command or serve makes, as --fluff does for one command",
+    ),
+    (
         "final_confirmations",
         "LEPIC_FINAL_CONFIRMATIONS",
         "confirmations after which a payment is final: serve marks it `final` and logs \
@@ -545,6 +551,9 @@ pub struct Settings {
     /// The blocks after which a send nobody answered expires, when the send names none: a CLI
     /// send, a send through `lepic serve` and an epic1 or in-person send.
     pub send_ttl_blocks: u64,
+    /// The wallet pushes its transactions with fluff, not through the stem phase: its own
+    /// pushes and those of a command given no `--fluff`. Off unless set.
+    pub fluff: bool,
     /// The confirmations after which a payment is final: serve marks it `final` and logs
     /// `payment.confirmations_reached` (ADR 0058).
     pub final_confirmations: u64,
@@ -784,6 +793,7 @@ impl Settings {
                 .parse("invoice_expiry_hours", parse_expiry_hours)?
                 .unwrap_or_default(),
             send_ttl_blocks: send_ttl_blocks(&lookup)?,
+            fluff: lookup.switch("fluff")?,
             final_confirmations: final_confirmations(&lookup)?,
             host_features,
             profile: profile(args, &lookup)?,
@@ -1961,6 +1971,16 @@ mod tests {
                 "{vars:?}"
             );
         }
+    }
+
+    #[test]
+    fn fluff_is_off_unless_set() {
+        assert!(!resolve(&[]).unwrap().fluff);
+        assert!(resolve(&[("LEPIC_FLUFF", "true")]).unwrap().fluff);
+        assert!(matches!(
+            resolve(&[("LEPIC_FLUFF", "yes")]),
+            Err(SettingsError::InvalidValue { key: "fluff", .. })
+        ));
     }
 
     #[test]

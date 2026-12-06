@@ -158,7 +158,7 @@ impl<T: RpcTransport> RpcTransport for ModeGate<T> {
         self.inner.post(endpoint, body).await
     }
 
-    fn node_label(&self) -> &str {
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
         self.inner.node_label()
     }
 }

@@ -41,11 +41,11 @@ impl Manager {
     /// Asks for mux/1 and reads the relay's answer. The first `Challenge` a relay may send is
     /// ignored: only the challenge of the `Ok` is signed.
     pub(super) async fn negotiate(
-        &self,
+        settings: &ClientSettings,
         connection: &mut Connection,
     ) -> Result<Negotiated, Refusal> {
-        let host = dialled_host(self.settings.endpoint.domain().as_str());
-        Self::accept(greet(connection, &self.settings).await?, host)
+        let host = dialled_host(settings.endpoint.domain().as_str());
+        Self::accept(greet(connection, settings).await?, host)
     }
 
     fn accept(ok: OkFrame, host: String) -> Result<Negotiated, Refusal> {

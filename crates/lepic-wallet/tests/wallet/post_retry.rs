@@ -34,7 +34,7 @@ use lepic_wallet::finalize::FinalizeError;
 use lepic_wallet::refresh::RefreshOutcome;
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
-use lepic_wallet::{Event, Finalized, WalletConfig};
+use lepic_wallet::{Event, Finalized, WalletConfig, WalletError};
 use receive_harness::Receiver;
 use send_support::{ACCOUNT, FUNDING, PEER, Sender, TIP};
 use support::both_stores;
@@ -419,15 +419,22 @@ impl Retrying {
         });
     }
 
-    /// The send stays as it is through refreshes up to and past its cutoff, its input locked.
-    pub(crate) fn stays_open_past_the_cutoff(&self) {
+    /// The send stays as it is through refreshes up to its cutoff, and expires there with its
+    /// input free: its kernel is in neither the pool nor the chain, whatever the node answered
+    /// its pushes.
+    pub(crate) fn expires_at_the_cutoff(&self) {
         let state = self.state();
-        for height in [TIP + 50, CUTOFF - 1, CUTOFF, CUTOFF + 5] {
+        for height in [TIP + 50, CUTOFF - 1] {
             self.at(height);
             assert_eq!(self.state(), state, "at {height}");
         }
         assert_eq!(self.funding_status(), OutputStatus::Locked);
-        assert_eq!(self.details().expired_reason, None);
+        // A push just before the cutoff may sit in the node's unlisted stempool for a while.
+        self.sender.harness.pass_stem_window();
+        self.at(CUTOFF);
+        assert_eq!(self.state(), TxState::Expired);
+        assert_eq!(self.funding_status(), OutputStatus::Unspent);
+        assert_eq!(self.details().expired_reason, Some(ExpiredReason::NotMined));
     }
 }
 
@@ -463,8 +470,8 @@ fn a_failed_send_is_pushed_again_with_a_growing_backoff_until_its_cutoff() {
     assert_eq!(record.attempts, 8);
     assert_eq!(record.last_height, Height::new(TIP + 91));
     assert_eq!(record.last_outcome, NodeOutcome::Unreachable);
-    assert_eq!(retrying.state(), TxState::Finalized);
-    assert_eq!(retrying.funding_status(), OutputStatus::Locked);
+    assert_eq!(retrying.state(), TxState::Expired);
+    assert_eq!(retrying.funding_status(), OutputStatus::Unspent);
 }
 
 /// A send the pool refused at finalizing, which the node takes at the first push again.
@@ -568,14 +575,48 @@ fn an_unreachable_node_costs_one_push_per_refresh() {
     );
 }
 
-both_stores!(a_push_at_refresh_the_node_refuses_for_a_spent_input_ends_the_send);
-fn a_push_at_refresh_the_node_refuses_for_a_spent_input_ends_the_send() {
+both_stores!(a_syncing_node_gets_no_push_and_the_next_refresh_pushes);
+fn a_syncing_node_gets_no_push_and_the_next_refresh_pushes() {
+    let retrying = Retrying::answered();
+    retrying
+        .node()
+        .update_chain(|chain| chain.ready_for_txs = Some(false));
+
+    let error = retrying.finalize().unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            FinalizeError::NotPosted {
+                source: lepic_node::NodeError::NotReady,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(retrying.pushes(), 0);
+    assert_eq!(retrying.state(), TxState::Finalized);
+    let record = retrying
+        .sender
+        .read(|repos| repos.node_post(retrying.tx_id));
+    assert!(record.is_none(), "a push not sent was recorded: {record:?}");
+
+    retrying
+        .node()
+        .update_chain(|chain| chain.ready_for_txs = Some(true));
+    retrying.at(TIP + 1);
+
+    assert_eq!(retrying.pushes(), 1);
+    assert_eq!(retrying.state(), TxState::Posted);
+}
+
+both_stores!(a_refresh_ends_a_send_whose_input_was_spent_without_pushing_it);
+fn a_refresh_ends_a_send_whose_input_was_spent_without_pushing_it() {
     let retrying = Retrying::failing(MockFailure::HttpStatus(502));
     retrying.input_spent_elsewhere();
     retrying.node().fail_every(PUSH, MockFailure::PoolRefused);
-    // A refused pool read keeps the refresh's own check for spent inputs from ending the send
-    // first, so the push is what finds them gone.
-    // The cancel that ends the send reads the pool again, and gets its answer.
+    // The refresh's check for spent inputs does not wait for the pool, so a refused pool read
+    // does not leave the dead send to a push.
     retrying.node().fail_next(
         "get_unconfirmed_transactions",
         MockFailure::Rejected(RejectionKind::Internal),
@@ -584,7 +625,7 @@ fn a_push_at_refresh_the_node_refuses_for_a_spent_input_ends_the_send() {
 
     retrying.at(TIP + 1);
 
-    assert_eq!(retrying.pushes(), before + 1);
+    assert_eq!(retrying.pushes(), before);
     assert_eq!(retrying.state(), TxState::Cancelled);
 }
 
@@ -678,8 +719,8 @@ fn a_send_the_pool_refused_every_time_expires_at_its_cutoff_and_stays_watched() 
     assert_eq!(retrying.details().expired_reason, None);
 }
 
-both_stores!(a_send_the_node_once_accepted_stays_posted_past_its_cutoff);
-fn a_send_the_node_once_accepted_stays_posted_past_its_cutoff() {
+both_stores!(a_send_the_node_once_accepted_expires_at_its_cutoff);
+fn a_send_the_node_once_accepted_expires_at_its_cutoff() {
     let retrying = Retrying::posted();
     retrying.node().fail_every(PUSH, MockFailure::PoolRefused);
     // Dropped from the pool: pushed again ten blocks later and refused.
@@ -688,11 +729,11 @@ fn a_send_the_node_once_accepted_stays_posted_past_its_cutoff() {
     assert_eq!(record.last_outcome, NodeOutcome::Refused);
     assert!(record.accepted_once);
 
-    retrying.stays_open_past_the_cutoff();
+    retrying.expires_at_the_cutoff();
 }
 
-both_stores!(one_unreachable_answer_among_refusals_keeps_a_send_open_past_its_cutoff);
-fn one_unreachable_answer_among_refusals_keeps_a_send_open_past_its_cutoff() {
+both_stores!(a_send_with_one_unreachable_answer_among_refusals_expires_at_its_cutoff);
+fn a_send_with_one_unreachable_answer_among_refusals_expires_at_its_cutoff() {
     let retrying = Retrying::answered();
     retrying.node().fail_next(PUSH, MockFailure::PoolRefused);
     retrying
@@ -707,27 +748,27 @@ fn one_unreachable_answer_among_refusals_keeps_a_send_open_past_its_cutoff() {
     assert_eq!(record.last_outcome, NodeOutcome::Refused);
     assert!(record.unreachable_once);
 
-    retrying.stays_open_past_the_cutoff();
+    retrying.expires_at_the_cutoff();
 }
 
-both_stores!(a_proxy_timeout_keeps_a_send_open_past_its_cutoff);
-fn a_proxy_timeout_keeps_a_send_open_past_its_cutoff() {
-    Retrying::failing(MockFailure::HttpStatus(504)).stays_open_past_the_cutoff();
+both_stores!(a_send_behind_a_proxy_timeout_expires_at_its_cutoff);
+fn a_send_behind_a_proxy_timeout_expires_at_its_cutoff() {
+    Retrying::failing(MockFailure::HttpStatus(504)).expires_at_the_cutoff();
 }
 
-both_stores!(a_node_timeout_keeps_a_send_open_past_its_cutoff);
-fn a_node_timeout_keeps_a_send_open_past_its_cutoff() {
-    Retrying::failing(MockFailure::Timeout).stays_open_past_the_cutoff();
+both_stores!(a_send_behind_a_node_timeout_expires_at_its_cutoff);
+fn a_send_behind_a_node_timeout_expires_at_its_cutoff() {
+    Retrying::failing(MockFailure::Timeout).expires_at_the_cutoff();
 }
 
-both_stores!(an_unknown_node_error_keeps_a_send_open_past_its_cutoff);
-fn an_unknown_node_error_keeps_a_send_open_past_its_cutoff() {
+both_stores!(a_send_behind_an_unknown_node_error_expires_at_its_cutoff);
+fn a_send_behind_an_unknown_node_error_expires_at_its_cutoff() {
     Retrying::failing(MockFailure::Internal("Request failed: unexpected answer"))
-        .stays_open_past_the_cutoff();
+        .expires_at_the_cutoff();
 }
 
-both_stores!(a_send_never_pushed_stays_open_past_its_cutoff);
-fn a_send_never_pushed_stays_open_past_its_cutoff() {
+both_stores!(a_send_never_pushed_expires_past_its_cutoff);
+fn a_send_never_pushed_expires_past_its_cutoff() {
     let (sender, receiver) = funded(1);
     let funding = sender.outputs()[0].id.commitment;
     let (offline, peer) = reopened(&sender, true);
@@ -754,8 +795,8 @@ fn a_send_never_pushed_stays_open_past_its_cutoff() {
 
     assert_eq!(retrying.pushes(), 0);
     assert_eq!(retrying.sender.read(|repos| repos.node_post(tx_id)), None);
-    assert_eq!(retrying.state(), TxState::Finalized);
-    assert_eq!(retrying.funding_status(), OutputStatus::Locked);
+    assert_eq!(retrying.state(), TxState::Expired);
+    assert_eq!(retrying.funding_status(), OutputStatus::Unspent);
 }
 
 both_stores!(a_refused_send_in_the_pool_at_its_cutoff_is_not_ended);
@@ -788,4 +829,66 @@ fn a_refused_send_whose_kernel_is_on_chain_at_its_cutoff_is_not_ended() {
 
     assert_ne!(retrying.state(), TxState::Expired);
     assert_eq!(retrying.details().expired_reason, None);
+}
+
+// The host's choice of propagation.
+
+/// A send whose pushes failed, pushed again at `TIP + 1` by a wallet whose host chose
+/// `propagation`, or chose nothing.
+fn pushed_again_with(propagation: Option<Propagation>) -> Retrying {
+    let retrying = Retrying::failing(MockFailure::HttpStatus(502));
+    if let Some(propagation) = propagation {
+        retrying.sender.wallet.set_push_propagation(propagation);
+    }
+    retrying.node().stop_failing(PUSH);
+    retrying.at(TIP + 1);
+    assert_eq!(retrying.state(), TxState::Posted);
+    retrying
+}
+
+#[test]
+fn a_wallet_pushes_by_stem_until_its_host_chooses() {
+    let retrying = pushed_again_with(None);
+
+    assert_eq!(retrying.sender.wallet.push_propagation(), Propagation::Stem);
+    assert_eq!(retrying.node().pushed_propagations(), [Propagation::Stem]);
+}
+
+#[test]
+fn a_send_is_pushed_again_as_the_host_chose() {
+    let retrying = pushed_again_with(Some(Propagation::Fluff));
+
+    assert_eq!(
+        retrying.sender.wallet.push_propagation(),
+        Propagation::Fluff
+    );
+    assert_eq!(retrying.node().pushed_propagations(), [Propagation::Fluff]);
+}
+
+/// The node takes the push and lists it nowhere. Whichever way it was pushed, a cancel counts
+/// the send as in the pool within the stem window and names its spend back after it.
+#[test]
+fn the_stem_window_after_a_push_is_the_same_either_way() {
+    for propagation in [Propagation::Stem, Propagation::Fluff] {
+        let retrying = pushed_again_with(Some(propagation));
+        let cancel = || {
+            retrying
+                .sender
+                .harness
+                .block_on(retrying.sender.wallet.cancel(retrying.tx_id))
+                .unwrap_err()
+        };
+
+        let error = cancel();
+        assert!(
+            matches!(error, WalletError::InPool(id) if id == retrying.tx_id),
+            "{propagation:?}: {error:?}"
+        );
+        retrying.sender.harness.pass_stem_window();
+        let error = cancel();
+        assert!(
+            matches!(error, WalletError::NeedsSpendBack(id) if id == retrying.tx_id),
+            "{propagation:?}: {error:?}"
+        );
+    }
 }

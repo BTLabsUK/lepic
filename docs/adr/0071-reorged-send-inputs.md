@@ -1,6 +1,6 @@
 # ADR 0071: A send whose inputs a reorganisation took waits for them
 
-Status: proposed
+Status: accepted
 Date: 2026-11-25
 
 ## Context
@@ -53,10 +53,10 @@ false.
   and the refresh logs `inputs reorged, expired` (`warn`, fields `tx_id` and `inputs`). The post cutoff still
   ends the send earlier if it comes first. Either way a send that carries the mark ends with
   the reason `InputsReorged`, which wins over `RejectedByNode`; the serve API names it
-  `expired_inputs_reorged`. The bound: Epic blocks come every 60 seconds and mainnet
-  reorganisations replace one to three blocks (ADR 0070); the maker comes back as soon as any
-  node or the payer's wallet posts it again; about an hour caps how long the send's other
-  inputs stay held.
+  `expired_inputs_reorged`. The bound: Epic blocks come every 60 seconds; ADR 0070 expects
+  a reorganisation to stay within 10 blocks of the tip (`REORG_WINDOW`), so 60 blocks is six
+  times that; the maker comes back as soon as any node or the payer's wallet posts it again;
+  about an hour caps how long the send's other inputs stay held.
 - The marks live under settings keys, so the store schema stays: `send.inputs_reorged.<slate
   id>` holds the tip of first sight, `tx.reopened.<slate id>` the tip at which a refresh
   reopened a confirmed transaction. A push the node accepts deletes the first; a refresh sweeps

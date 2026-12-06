@@ -130,6 +130,29 @@ pub fn mine_output(chain: &mut ChainState, output: lepic_node::mock::ChainOutput
     chain.outputs.push(output);
 }
 
+/// Puts the kernel and the outputs of the final `slate` on `chain` in the block at `height`,
+/// as mining its transaction does.
+pub fn mine_slate(chain: &mut ChainState, slate: &lepic_slate::model::Slate, height: Height) {
+    chain.kernels.push(lepic_node::LocatedKernel {
+        kernel: slate.kernel().unwrap(),
+        height,
+        mmr_index: 1,
+    });
+    for (index, output) in (100..).zip(slate.outputs()) {
+        mine_output(
+            chain,
+            lepic_node::mock::ChainOutput {
+                commitment: output.commitment,
+                features: output.features,
+                proof: output.proof.clone(),
+                height,
+                mmr_index: index,
+                spent: false,
+            },
+        );
+    }
+}
+
 /// A range proof of the right size, for an output the mock chain serves to a scan.
 pub fn some_proof() -> lepic_crypto::RangeProof {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -524,7 +547,13 @@ pub struct Harness {
     /// The wallet's end of the loopback transport [`Harness::peer`] is the other end of.
     pub own: Arc<Mutex<Option<Arc<dyn Method>>>>,
     pub data_dir: PathBuf,
+    /// The clock of every wallet handle the harness makes; it stands at [`fixed_time`] until a
+    /// test moves it.
+    pub clock: MovableClock,
 }
+
+/// How long after a push the wallet counts the node's unlisted stempool as holding it (R6).
+pub const STEM_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
 impl Harness {
     pub fn new() -> Self {
@@ -538,7 +567,15 @@ impl Harness {
             peer: Arc::default(),
             own: Arc::default(),
             data_dir: PathBuf::from("/wallet-data"),
+            clock: MovableClock::starting_at(fixed_time()),
         }
+    }
+
+    /// Moves the wallet's clock past the stem window of the pushes so far, as a test that
+    /// cancels or expires a payment the node no longer lists must: within the window the
+    /// wallet counts a pushed payment as held in the node's stempool.
+    pub fn pass_stem_window(&self) {
+        self.clock.advance(STEM_WINDOW);
     }
 
     pub fn config(&self, network: Network) -> WalletConfig {
@@ -573,7 +610,7 @@ impl Harness {
             node: self.node.client(),
             stores: self.stores.clone(),
             secrets: vault,
-            clock: Arc::new(FixedClock(fixed_time())),
+            clock: Arc::new(self.clock.clone()),
             rng: SharedRng::new(StdRng::seed_from_u64(42)),
             runtime: self.runtime.handle().clone(),
             methods: None,

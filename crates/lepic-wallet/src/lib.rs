@@ -90,7 +90,7 @@ pub use ports::{
     DATABASE_FILE, ENCRYPTED_DATABASE_FILE, EncryptedSqliteStores, EncryptingSqliteStores,
     SqliteStores,
 };
-pub use post_retry::next_attempt_height;
+pub use post_retry::{PostAnswer, next_attempt_height};
 pub use process::{crypto_context_is_randomized, randomize_crypto_context};
 pub use receipt_cap::receipt_counts;
 pub use receive::{ProofKey, ReceiveError, ReceiveRequest, Received};

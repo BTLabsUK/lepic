@@ -1,9 +1,9 @@
 # Mobile build and TLS stack
 
 LEPIC's native pieces cross-build for Android with Rust, the Android NDK and `cargo-ndk`, and
-nothing else. TLS is rustls with the ring provider, certificates are checked against the roots in
-`webpki-roots`, and HTTP is hyper. The host app does no TLS setup. This note records how the
-libraries are built and why that stack was chosen over reqwest with the platform verifier
+nothing else. TLS is rustls with the aws-lc-rs provider, certificates are checked against the
+roots in `webpki-roots`, and HTTP is hyper. The host app does no TLS setup. This note records how
+the libraries are built and why that stack was chosen over reqwest with the platform verifier
 ([ADR 0006](../adr/0006-tls-and-http.md)).
 
 ## Building
@@ -42,7 +42,8 @@ level 24 apply to every C dependency. The build stops with an error if `cargo nd
 the iOS targets on a macOS runner. iOS builds need the Xcode SDK.
 
 No CMake, Perl, Go, NASM, libclang or Gradle is needed. The pinned `epic_secp256k1zkp` wrapper,
-the bundled SQLite and ring compile through the NDK's clang.
+the bundled SQLite and AWS-LC (through `aws-lc-sys` and its `cc` builder) compile through the
+NDK's clang.
 
 The release profile (`Cargo.toml`) is `opt-level = "s"`, fat LTO, `codegen-units = 1`,
 `strip = true` and `overflow-checks = true`.
@@ -51,15 +52,15 @@ The release profile (`Cargo.toml`) is `opt-level = "s"`, fat LTO, `codegen-units
 
 | Part | Choice |
 |---|---|
-| TLS | rustls 0.23 with the ring provider, `default-features = false` |
+| TLS | rustls 0.23 with the aws-lc-rs provider and `prefer-post-quantum`, `default-features = false` |
 | Roots | Mozilla roots from `webpki-roots` |
 | HTTP | hyper 1.x, hyper-util and hyper-rustls, HTTP/1.1 only |
 | Websockets | tokio-tungstenite over tokio-rustls |
 
 One rustls `ClientConfig` is built per wallet and handed to both clients
 (`webpki_tls_config` in `crates/lepic-node/src/http.rs`). `deny.toml` bans `openssl`,
-`openssl-sys`, `openssl-src`, `native-tls` and `tokio-native-tls`. No `aws-lc` crate enters the
-product graph.
+`openssl-sys`, `openssl-src`, `native-tls` and `tokio-native-tls`, and allows `cmake` only under
+`aws-lc-sys`, which builds with `cc`.
 
 ### Why not reqwest
 

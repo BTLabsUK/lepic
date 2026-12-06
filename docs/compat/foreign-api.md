@@ -76,7 +76,7 @@ request after `send_request_timeout_s` (see [Limits](#limits)). A status other t
 
 ### Exposure
 
-The listener binds IPv4 only: `127.0.0.1` for `LocalOnly`, `0.0.0.0` for `Internet`.
+The listener binds `127.0.0.1` for `LocalOnly`. For `Internet` it binds `[::]` with `IPV6_V6ONLY` off, so one socket takes IPv6 and IPv4 callers; a host without IPv6 gets `0.0.0.0`.
 
 ### Limits
 

@@ -6,6 +6,10 @@
 use crate::client_support;
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,10 +19,12 @@ use client_support::{
 use lepic_crypto::{PublicKey, SecretKey};
 use lepic_epicbox::mock_mux::MuxMockRelay;
 use lepic_epicbox::mock_relay::MockRelay;
+use lepic_epicbox::sessions::Owner;
 use lepic_epicbox::{
-    ClientFrame, Domain, EpicboxAddress, Handled, Identity, MailboxClient, MailboxContent,
-    MailboxHandler, MailboxMessage, MuxCode, MuxError, MuxEvent, MuxOptions, MuxSession, MuxState,
-    Network, ProbeStep, WalletMode, probe_mailbox,
+    ClientFrame, Connector, Domain, EpicboxAddress, Handled, Identity, MailboxClient,
+    MailboxContent, MailboxHandler, MailboxMessage, MuxCode, MuxError, MuxEvent, MuxOptions,
+    MuxSession, MuxState, Network, NetworkPause, ProbeStep, RelayEndpoint, RelayStream, WalletMode,
+    probe_mailbox,
 };
 use lepic_transport::transport::BoxFuture;
 
@@ -1096,4 +1102,405 @@ async fn a_probe_of_a_mailbox_that_cannot_be_reached_fails_tls_and_tries_nothing
     assert!(matches!(probe.tls, ProbeStep::Failed(_)), "{probe:?}");
     assert_eq!(probe.greeting, ProbeStep::NotReached);
     assert_eq!(probe.push, ProbeStep::NotReached);
+}
+
+/// A relay the test can take down: while down, every connect fails at once and is counted.
+struct Gate {
+    inner: Arc<dyn Connector>,
+    down: AtomicBool,
+    tries: AtomicUsize,
+}
+
+impl Connector for Gate {
+    fn connect<'a>(
+        &'a self,
+        endpoint: &'a RelayEndpoint,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn RelayStream>>> + Send + 'a>> {
+        if self.down.load(Ordering::SeqCst) {
+            self.tries.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async { Err(io::Error::from(io::ErrorKind::ConnectionAborted)) });
+        }
+        self.inner.connect(endpoint)
+    }
+}
+
+/// A session on `relay` behind a gate that starts down, once its first connect failed.
+async fn unreachable(relay: &MuxMockRelay, options: MuxOptions) -> (MuxSession, Arc<Gate>) {
+    let gate = Arc::new(Gate {
+        inner: relay.connector(),
+        down: AtomicBool::new(true),
+        tries: AtomicUsize::new(0),
+    });
+    let mut settings = settings();
+    settings.backoff = lepic_epicbox::Backoff {
+        initial: Duration::from_secs(1),
+        max: Duration::from_secs(1),
+    };
+    let session = MuxSession::start(
+        settings,
+        Arc::clone(&gate) as Arc<dyn Connector>,
+        vec![identity(ALICE)],
+        Recorder::default(),
+        options,
+    )
+    .unwrap();
+    let mut state = session.state();
+    within(
+        Duration::from_secs(5),
+        state.wait_for(|state| matches!(state, MuxState::Waiting { .. })),
+    )
+    .await
+    .unwrap();
+    (session, gate)
+}
+
+#[tokio::test]
+async fn an_unreachable_relay_rests_through_reads_until_a_wake() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let (session, gate) = unreachable(&relay, options().with_rest_unreachable(true)).await;
+    let MuxState::Waiting { delay, .. } = *session.state().borrow() else {
+        panic!("not waiting");
+    };
+    assert!(delay >= Duration::from_secs(30), "{delay:?}");
+    for _ in 0..3 {
+        assert!(matches!(
+            session.retry_now().await,
+            MuxState::Waiting { .. }
+        ));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gate.tries.load(Ordering::SeqCst), 1);
+
+    gate.down.store(false, Ordering::SeqCst);
+    session.wake();
+    attached(&session).await;
+}
+
+#[tokio::test]
+async fn a_read_right_after_a_wake_dials_a_resting_relay() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let (session, gate) = unreachable(&relay, options().with_rest_unreachable(true)).await;
+    gate.down.store(false, Ordering::SeqCst);
+    session.wake();
+    assert_eq!(session.retry_now().await, MuxState::Attached);
+}
+
+/// Waits until the gate has counted `tries` connects, within `limit`.
+async fn tries_reach(gate: &Gate, tries: usize, limit: Duration) {
+    within(limit, async {
+        while gate.tries.load(Ordering::SeqCst) < tries {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_payments_claim_made_during_a_rest_ends_it_for_the_normal_backoff() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let (session, gate) = unreachable(&relay, options().with_rest_unreachable(true)).await;
+    let MuxState::Waiting { delay, .. } = *session.state().borrow() else {
+        panic!("not waiting");
+    };
+    assert!(delay >= Duration::from_secs(30), "{delay:?}");
+
+    session
+        .set_claim(Owner::Payments.as_str(), vec![identity(ALICE)])
+        .await
+        .unwrap();
+    let MuxState::Waiting { delay, .. } = *session.state().borrow() else {
+        panic!("not waiting");
+    };
+    assert!(delay < Duration::from_secs(30), "{delay:?}");
+    // The relay is dialled again within the normal backoff, not after the rest.
+    tries_reach(&gate, 2, Duration::from_secs(5)).await;
+
+    gate.down.store(false, Ordering::SeqCst);
+    attached(&session).await;
+}
+
+#[tokio::test]
+async fn a_session_with_a_payments_claim_never_rests_after_failed_connects() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let gate = Arc::new(Gate {
+        inner: relay.connector(),
+        down: AtomicBool::new(false),
+        tries: AtomicUsize::new(0),
+    });
+    let mut settings = settings();
+    settings.backoff = lepic_epicbox::Backoff {
+        initial: Duration::from_millis(100),
+        max: Duration::from_millis(100),
+    };
+    let session = MuxSession::start(
+        settings,
+        Arc::clone(&gate) as Arc<dyn Connector>,
+        vec![identity(ALICE)],
+        Recorder::default(),
+        options().with_rest_unreachable(true),
+    )
+    .unwrap();
+    attached(&session).await;
+    session
+        .set_claim(Owner::Payments.as_str(), vec![identity(ALICE)])
+        .await
+        .unwrap();
+
+    gate.down.store(true, Ordering::SeqCst);
+    relay.drop_sockets();
+    tries_reach(&gate, 3, Duration::from_secs(5)).await;
+    let MuxState::Waiting { delay, .. } = *session.state().borrow() else {
+        panic!("not waiting");
+    };
+    assert!(delay < Duration::from_secs(30), "{delay:?}");
+
+    gate.down.store(false, Ordering::SeqCst);
+    attached(&session).await;
+}
+
+#[tokio::test]
+async fn a_read_does_not_cut_the_backoff_after_a_failed_connect_without_a_rest() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let (session, gate) = unreachable(&relay, options()).await;
+    assert!(matches!(
+        session.retry_now().await,
+        MuxState::Waiting { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gate.tries.load(Ordering::SeqCst), 1);
+
+    gate.down.store(false, Ordering::SeqCst);
+    session.wake();
+    attached(&session).await;
+    // Once the relay answered, a read reconnects at once again.
+    relay.drop_sockets();
+    let mut state = session.state();
+    within(
+        Duration::from_secs(5),
+        state.wait_for(|state| matches!(state, MuxState::Waiting { .. })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.retry_now().await, MuxState::Attached);
+}
+
+/// A session on `relay` that follows `pause`, with a backoff long enough that a dial within a
+/// second is one the session did not wait for.
+fn start_with_pause(connector: Arc<dyn Connector>, pause: &NetworkPause) -> (MuxSession, Recorder) {
+    let mut settings = settings();
+    settings.pause = pause.clone();
+    settings.backoff = lepic_epicbox::Backoff {
+        initial: Duration::from_secs(600),
+        max: Duration::from_secs(600),
+    };
+    let recorder = Recorder::default();
+    let session = MuxSession::start(
+        settings,
+        connector,
+        vec![identity(ALICE)],
+        recorder.clone(),
+        options(),
+    )
+    .unwrap();
+    (session, recorder)
+}
+
+async fn reaches(session: &MuxSession, wanted: MuxState) {
+    let mut state = session.state();
+    within(
+        Duration::from_secs(5),
+        state.wait_for(|state| *state == wanted),
+    )
+    .await
+    .unwrap();
+}
+
+/// Waits until the session attached on its `n`th socket.
+async fn attached_on(session: &MuxSession, n: u64) {
+    until(|| session.counters().sockets_opened == n).await;
+    attached(session).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_leaves_cleanly_and_dials_nothing() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    assert!(pause.pause());
+    reaches(&session, MuxState::Paused).await;
+    relay.wait_until(|relay| relay.sockets_open() == 0).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(relay.sockets_made(), 1);
+    assert_eq!(*session.state().borrow(), MuxState::Paused);
+    assert_eq!(session.last_error(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_attaches_on_the_first_attempt() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    let resumed_at = tokio::time::Instant::now();
+    assert!(pause.resume());
+    attached_on(&session, 2).await;
+    assert!(resumed_at.elapsed() < Duration::from_secs(1));
+    assert_eq!(relay.sockets_made(), 2);
+    assert_eq!(session.counters().signatures, 1);
+}
+
+/// Connects to `inner`, except that the first connect never ends.
+struct HangFirst {
+    inner: Arc<dyn Connector>,
+    tries: AtomicUsize,
+}
+
+impl Connector for HangFirst {
+    fn connect<'a>(
+        &'a self,
+        endpoint: &'a RelayEndpoint,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn RelayStream>>> + Send + 'a>> {
+        if self.tries.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(std::future::pending());
+        }
+        self.inner.connect(endpoint)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_connect_or_backoff_holds() {
+    // During the connect.
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let hang = Arc::new(HangFirst {
+        inner: relay.connector(),
+        tries: AtomicUsize::new(0),
+    });
+    let (session, _) = start_with_pause(Arc::clone(&hang) as Arc<dyn Connector>, &pause);
+    until(|| hang.tries.load(Ordering::SeqCst) == 1).await;
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(hang.tries.load(Ordering::SeqCst), 1);
+    pause.resume();
+    attached(&session).await;
+    assert_eq!(hang.tries.load(Ordering::SeqCst), 2);
+
+    // During the backoff after a lost socket.
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    relay.drop_sockets();
+    let mut state = session.state();
+    within(
+        Duration::from_secs(5),
+        state.wait_for(|state| matches!(state, MuxState::Waiting { .. })),
+    )
+    .await
+    .unwrap();
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(relay.sockets_made(), 1);
+    let resumed_at = tokio::time::Instant::now();
+    pause.resume();
+    attached_on(&session, 2).await;
+    assert!(resumed_at.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_during_the_greeting_holds_without_a_loss() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    relay.ignore_greeting(true);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    until(|| relay.received("ClientDetails") == 1).await;
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    relay.wait_until(|relay| relay.sockets_open() == 0).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(*session.state().borrow(), MuxState::Paused);
+    assert_eq!(session.last_error(), None);
+    assert_eq!(relay.received("ClientDetails"), 1);
+
+    relay.ignore_greeting(false);
+    pause.resume();
+    attached_on(&session, 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_and_resume_between_polls_reconnects() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    // Both before the session runs again: it sees only that the switch moved.
+    pause.pause();
+    pause.resume();
+    attached_on(&session, 2).await;
+    assert_eq!(relay.sockets_made(), 2);
+    relay.wait_until(|relay| relay.sockets_open() == 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_closes_and_dials_at_once() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    let asked_at = tokio::time::Instant::now();
+    pause.reconnect();
+    attached_on(&session, 2).await;
+    assert!(asked_at.elapsed() < Duration::from_secs(1));
+    relay.wait_until(|relay| relay.sockets_open() == 1).await;
+    assert_eq!(session.last_error(), None);
+
+    // Nothing while paused.
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    pause.reconnect();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(relay.sockets_made(), 2);
+    assert_eq!(*session.state().borrow(), MuxState::Paused);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_during_the_backoff_dials_at_once() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, _) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    relay.drop_sockets();
+    let mut state = session.state();
+    within(
+        Duration::from_secs(5),
+        state.wait_for(|state| matches!(state, MuxState::Waiting { .. })),
+    )
+    .await
+    .unwrap();
+    let asked_at = tokio::time::Instant::now();
+    pause.reconnect();
+    attached_on(&session, 2).await;
+    assert!(asked_at.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mail_waiting_at_the_relay_arrives_after_the_resume() {
+    let relay = MuxMockRelay::new(Network::Mainnet);
+    let pause = NetworkPause::new();
+    let (session, recorder) = start_with_pause(relay.connector(), &pause);
+    attached(&session).await;
+    pause.pause();
+    reaches(&session, MuxState::Paused).await;
+    relay.wait_until(|relay| relay.sockets_open() == 0).await;
+    let id = post(&relay, ALICE, "while paused");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(recorder.count(), 0);
+    pause.resume();
+    relay.wait_until(|relay| relay.is_acked(&id)).await;
+    assert_eq!(recorder.texts(), ["while paused"]);
 }

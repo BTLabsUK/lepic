@@ -115,6 +115,10 @@ impl StoredIds {
 
 /// Why a socket was given up.
 pub(super) enum Lost {
+    /// The socket did not open: the relay was never greeted.
+    Connect(ClientError),
+    /// The socket opened, and the mux/1 greeting failed.
+    Handshake(ClientError),
     Client(ClientError),
     /// Waiting mail was never pushed.
     Stalled,
@@ -125,6 +129,10 @@ pub(super) enum Lost {
     RateLimited {
         retry_after: Duration,
     },
+    /// The app paused the network.
+    Paused,
+    /// The app asked every socket to dial again.
+    Reconnect,
 }
 
 impl From<ClientError> for Lost {
@@ -136,10 +144,14 @@ impl From<ClientError> for Lost {
 impl fmt::Display for Lost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Client(error) => write!(f, "{}", ErrorChain(error)),
+            Self::Connect(error) | Self::Handshake(error) | Self::Client(error) => {
+                write!(f, "{}", ErrorChain(error))
+            }
             Self::Stalled => f.write_str("waiting mail was not pushed"),
             Self::Shutdown => f.write_str("relay is shutting down"),
             Self::Rerouted => f.write_str("route changed"),
+            Self::Paused => f.write_str("network paused"),
+            Self::Reconnect => f.write_str("reconnect asked"),
             Self::RateLimited { retry_after } => {
                 write!(f, "relay rate limited the session for {retry_after:?}")
             }

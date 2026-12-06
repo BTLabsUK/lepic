@@ -3,7 +3,7 @@
 //!
 //! Spent: a refresh that finds outputs this wallet held unspent gone from the chain, with no
 //! transaction of its own spending them, records them as one outgoing entry per account and
-//! refresh, "sent from another wallet": its debit is their value, its fee is unknown, and a
+//! tip, "sent from another wallet": its debit is their value, its fee is unknown, and a
 //! scan over the blocks where the spend can lie credits it with the outputs it finds there,
 //! taken to be the spend's change. Until that scan completes the entry is unverified: only the
 //! node's answers back it. The entry is first dated by the tip and time of the refresh; change
@@ -144,8 +144,10 @@ pub(crate) fn mark_inputs_lost(
 }
 
 /// Records `spent`, outputs another wallet spent above `after` and at or below `tip`, as one
-/// confirmed outgoing entry per account, open for a scan to credit its change. Returns the
-/// entries made.
+/// confirmed outgoing entry per account and tip, open for a scan to credit its change: the
+/// outputs join the open entry of their account that ends at `tip`, as when one refresh finds
+/// some gone from the chain and ends a send for the others, and make a new entry when there is
+/// none. Returns the entries made or extended.
 pub(crate) fn record(
     repos: &mut dyn Repositories,
     spent: &[OutputRecord],
@@ -166,33 +168,63 @@ pub(crate) fn record(
             .iter()
             .try_fold(Amount::ZERO, |sum, output| sum.checked_add(output.amount))
             .map_err(|_| corrupt("other wallet spend amount"))?;
-        let tx_id = repos.insert_transaction(&TransactionEntry {
-            account,
-            direction: TxDirection::Outgoing,
-            state: TxState::Confirmed,
-            slate_id: None,
-            transport: None,
-            amount_credited: Amount::ZERO,
-            amount_debited: debited,
-            fee: None,
-            created_at: now,
-            updated_at: now,
-        })?;
-        repos.set_confirmed_height(tx_id, tip)?;
-        repos.put_other_wallet_spend(
-            tx_id,
-            &OtherWalletSpend {
-                after,
-                to: tip,
-                open: true,
-                spent: outputs
-                    .iter()
-                    .map(|output| *output.id.commitment.as_bytes())
-                    .collect(),
-                change: Vec::new(),
-            },
-        )?;
-        info!(tx_id = %tx_id, count = outputs.len(), "spend by another wallet recorded");
+        let commitments = outputs
+            .iter()
+            .map(|output| *output.id.commitment.as_bytes());
+        let mut joined = None;
+        for (tx_id, spend) in open_entries(repos)? {
+            if spend.to != tip {
+                continue;
+            }
+            if let Some(entry) = repos.transaction(tx_id)?
+                && entry.account == account
+            {
+                joined = Some((tx_id, spend, entry));
+                break;
+            }
+        }
+        let tx_id = if let Some((tx_id, mut spend, mut entry)) = joined {
+            entry.amount_debited = entry
+                .amount_debited
+                .checked_add(debited)
+                .map_err(|_| corrupt("other wallet spend amount"))?;
+            entry.updated_at = now;
+            repos.update_transaction(tx_id, &entry)?;
+            spend.after = spend.after.min(after);
+            spend.spent.extend(commitments);
+            repos.put_other_wallet_spend(tx_id, &spend)?;
+            info!(tx_id = %tx_id, count = outputs.len(), "spend by another wallet extended");
+            tx_id
+        } else {
+            let tx_id = crate::state::insert_entry(
+                repos,
+                &TransactionEntry {
+                    account,
+                    direction: TxDirection::Outgoing,
+                    state: TxState::Confirmed,
+                    slate_id: None,
+                    transport: None,
+                    amount_credited: Amount::ZERO,
+                    amount_debited: debited,
+                    fee: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )?;
+            repos.set_confirmed_height(tx_id, tip)?;
+            repos.put_other_wallet_spend(
+                tx_id,
+                &OtherWalletSpend {
+                    after,
+                    to: tip,
+                    open: true,
+                    spent: commitments.collect(),
+                    change: Vec::new(),
+                },
+            )?;
+            info!(tx_id = %tx_id, count = outputs.len(), "spend by another wallet recorded");
+            tx_id
+        };
         changes.push(StateChange {
             tx_id,
             from: TxState::Confirmed,
@@ -457,6 +489,130 @@ mod tests {
                 Ok::<_, StoreError>(changes[0].tx_id)
             })
             .unwrap()
+    }
+
+    /// The entries of another wallet's spend, with their account and debit.
+    fn spends(store: &MemoryStore) -> Vec<(AccountIndex, Amount, OtherWalletSpend)> {
+        store
+            .read(|repos| {
+                let mut spends = Vec::new();
+                for (tx_id, spend) in repos.other_wallet_spends()? {
+                    let entry = repos.transaction(tx_id)?.unwrap();
+                    spends.push((entry.account, entry.amount_debited, spend));
+                }
+                Ok::<_, StoreError>(spends)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn outputs_spent_in_one_account_up_to_one_tip_make_one_entry() {
+        let store = store();
+        store
+            .write(|repos| {
+                repos.put_account(&lepic_store::AccountRecord {
+                    index: AccountIndex(1),
+                    label: "second".to_owned(),
+                    next_child: 0,
+                })
+            })
+            .unwrap();
+        let now = Timestamp::from_second(1_790_000_000).unwrap();
+        let first = output(0, 5_000, OutputStatus::Spent, 2);
+        let second = output(1, 3_000, OutputStatus::Spent, 6);
+        let later = output(2, 2_000, OutputStatus::Spent, 3);
+        let other = OutputRecord {
+            account: AccountIndex(1),
+            ..output(3, 1_000, OutputStatus::Spent, 4)
+        };
+        let calls = [
+            (&first, 10, 20),
+            (&second, 5, 20),
+            (&later, 20, 30),
+            (&other, 10, 20),
+        ];
+        let made: Vec<TxId> = calls
+            .iter()
+            .map(|&(spent, after, tip)| {
+                store
+                    .write(|repos| {
+                        let changes = record(
+                            repos,
+                            std::slice::from_ref(spent),
+                            Height::new(after),
+                            Height::new(tip),
+                            now,
+                        )?;
+                        assert_eq!(changes.len(), 1);
+                        Ok::<_, StoreError>(changes[0].tx_id)
+                    })
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(made[0], made[1], "the second call extends the first entry");
+        assert_ne!(made[2], made[0]);
+        assert_ne!(made[3], made[0]);
+        let bytes = |output: &OutputRecord| *output.id.commitment.as_bytes();
+        assert_eq!(
+            spends(&store),
+            [
+                (
+                    ACCOUNT,
+                    Amount::new(8_000),
+                    OtherWalletSpend {
+                        after: Height::new(5),
+                        to: Height::new(20),
+                        open: true,
+                        spent: vec![bytes(&first), bytes(&second)],
+                        change: Vec::new(),
+                    }
+                ),
+                (
+                    ACCOUNT,
+                    Amount::new(2_000),
+                    OtherWalletSpend {
+                        after: Height::new(20),
+                        to: Height::new(30),
+                        open: true,
+                        spent: vec![bytes(&later)],
+                        change: Vec::new(),
+                    }
+                ),
+                (
+                    AccountIndex(1),
+                    Amount::new(1_000),
+                    OtherWalletSpend {
+                        after: Height::new(10),
+                        to: Height::new(20),
+                        open: true,
+                        spent: vec![bytes(&other)],
+                        change: Vec::new(),
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            store.read(|repos| repos.confirmed_height(made[0])).unwrap(),
+            Some(Height::new(20))
+        );
+    }
+
+    #[test]
+    fn outputs_spent_up_to_the_tip_of_a_closed_entry_make_a_new_one() {
+        let store = store();
+        let first = output(0, 5_000, OutputStatus::Spent, 2);
+        let closed = recorded(&store, &first);
+        store
+            .write(|repos| close_scanned(repos, Height::new(11), Height::new(20)))
+            .unwrap();
+
+        let second = output(1, 3_000, OutputStatus::Spent, 2);
+        let made = recorded(&store, &second);
+
+        assert_ne!(made, closed, "a scan credits only an open entry");
+        assert!(store.read(|repos| is_unverified(repos, made)).unwrap());
+        assert!(!store.read(|repos| is_unverified(repos, closed)).unwrap());
     }
 
     #[test]

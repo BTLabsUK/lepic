@@ -1268,7 +1268,7 @@ impl<H: Host> Run<'_, H> {
             _ => {
                 let done = wallet
                     .contact_book()
-                    .sealed_finalize(&text, super::propagation(args.fluff.fluff))
+                    .sealed_finalize(&text, super::propagation(wallet, args.fluff.fluff))
                     .await?;
                 ("finalized", done.tx_id, done.slate, None)
             }

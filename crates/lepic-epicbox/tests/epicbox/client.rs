@@ -1039,3 +1039,186 @@ async fn requeueing_a_token_not_handed_out_fails() {
     assert_eq!(relay.deliveries(&id), 1);
     bob.stop().await.unwrap();
 }
+
+/// A listener on `pause` that waits ten minutes between attempts, so a dial within a second is
+/// the resume or the reconnect and not the backoff.
+fn listen_with_pause(
+    relay: &MockRelay,
+    pause: &lepic_epicbox::NetworkPause,
+) -> lepic_epicbox::Subscription {
+    let mut patient = settings();
+    patient.pause = pause.clone();
+    patient.backoff.initial = Duration::from_secs(600);
+    patient.backoff.max = Duration::from_secs(600);
+    client_with(relay, BOB, patient).listen().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_listener_unsubscribes_and_dials_nothing() {
+    let relay = MockRelay::new(Network::Mainnet);
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+
+    pause.pause();
+    reach(&bob, |s| s == ConnectionState::Paused).await;
+    assert_eq!(relay.received("Unsubscribe"), 1);
+    until(|| relay.connections() == 0).await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(relay.connections_made(), 1);
+    assert_eq!(*bob.state().borrow(), ConnectionState::Paused);
+    assert!(bob.last_disconnect().is_none());
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_listener_subscribes_at_once_and_gets_the_waiting_mail() {
+    let relay = MockRelay::new(Network::Mainnet);
+    let pause = lepic_epicbox::NetworkPause::new();
+    pause.pause();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| s == ConnectionState::Paused).await;
+    relay.store(
+        &address(ALICE),
+        &address(BOB),
+        &sealed(ALICE, BOB, "waited out the pause"),
+    );
+    assert!(next(&bob).await.is_none());
+    assert_eq!(relay.connections_made(), 0);
+
+    let resumed = Instant::now();
+    pause.resume();
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    assert!(resumed.elapsed() < ONE_SECOND);
+    within(LONG, bob.delivery_available()).await;
+    assert_eq!(text(&next(&bob).await.unwrap()), "waited out the pause");
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_acknowledgement_during_a_pause_fails_not_connected_and_the_subscription_survives() {
+    let relay = MockRelay::new(Network::Mainnet);
+    relay.store(
+        &address(ALICE),
+        &address(BOB),
+        &sealed(ALICE, BOB, "slate one"),
+    );
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    let envelope = next(&bob).await.unwrap();
+
+    pause.pause();
+    reach(&bob, |s| s == ConnectionState::Paused).await;
+    let refused = within(LONG, bob.acknowledge(envelope.ack_token())).await;
+    let Err(TransportError::Backend { source, .. }) = refused else {
+        panic!("expected a backend error, got {refused:?}");
+    };
+    assert!(matches!(
+        source.downcast_ref::<ClientError>(),
+        Some(ClientError::NotConnected)
+    ));
+
+    pause.resume();
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    within(LONG, bob.acknowledge(envelope.ack_token()))
+        .await
+        .unwrap();
+    assert_eq!(relay.pending(&address(BOB)), 0);
+    assert!(next(&bob).await.is_none());
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listener_pause_and_resume_between_polls_reconnects() {
+    let relay = MockRelay::new(Network::Mainnet);
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+
+    pause.pause();
+    pause.resume();
+    until(|| relay.connections_made() == 2).await;
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    until(|| relay.connections() == 1).await;
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listener_reconnect_dials_at_once_and_not_while_paused() {
+    let relay = MockRelay::new(Network::Mainnet);
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+
+    let asked = Instant::now();
+    pause.reconnect();
+    until(|| relay.connections_made() == 2).await;
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    assert!(asked.elapsed() < ONE_SECOND);
+    until(|| relay.connections() == 1).await;
+
+    pause.pause();
+    reach(&bob, |s| s == ConnectionState::Paused).await;
+    pause.reconnect();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(relay.connections_made(), 2);
+    assert_eq!(*bob.state().borrow(), ConnectionState::Paused);
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listener_reconnect_during_the_backoff_dials_at_once_as_a_first_attempt() {
+    let relay = MockRelay::new(Network::Mainnet);
+    relay.set_refusing(true);
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| matches!(s, ConnectionState::Waiting { .. })).await;
+
+    let mut state = bob.state();
+    state.borrow_and_update();
+    let asked = Instant::now();
+    pause.reconnect();
+    within(LONG, state.changed()).await.unwrap();
+    let waiting = *within(
+        LONG,
+        state.wait_for(|s| matches!(s, ConnectionState::Waiting { .. })),
+    )
+    .await
+    .unwrap();
+    assert!(asked.elapsed() < ONE_SECOND);
+    assert!(matches!(
+        waiting,
+        ConnectionState::Waiting { attempt: 1, .. }
+    ));
+
+    relay.set_refusing(false);
+    let asked = Instant::now();
+    pause.reconnect();
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    assert!(asked.elapsed() < ONE_SECOND);
+    bob.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_goes_out_while_the_network_is_paused() {
+    let relay = MockRelay::new(Network::Mainnet);
+    let pause = lepic_epicbox::NetworkPause::new();
+    let bob = listen_with_pause(&relay, &pause);
+    reach(&bob, |s| s == ConnectionState::Subscribed).await;
+    pause.pause();
+    reach(&bob, |s| s == ConnectionState::Paused).await;
+
+    let mut paused = settings();
+    paused.pause = pause.clone();
+    within(
+        LONG,
+        client_with(&relay, ALICE, paused).post(&address(BOB), "slate"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(relay.received("PostSlate"), 1);
+    assert_eq!(relay.pending(&address(BOB)), 1);
+    assert_eq!(*bob.state().borrow(), ConnectionState::Paused);
+    bob.stop().await.unwrap();
+}

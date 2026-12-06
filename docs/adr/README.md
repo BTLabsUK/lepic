@@ -20,7 +20,7 @@ they were written, and the file names do not change.
 | [0003](0003-transport-format-policy.md) | Transports declare the slate formats they speak | accepted; file row superseded by 0015 |
 | [0004](0004-epicbox-client.md) | Async Epicbox client with listen and drain modes, acknowledge after store | accepted |
 | [0005](0005-storage.md) | SQLite storage, platform keystore for secrets, legacy seed import | accepted; database-import bullet superseded by 0019 |
-| [0006](0006-tls-and-http.md) | rustls with ring, hyper for HTTP, tokio-tungstenite for websockets | accepted |
+| [0006](0006-tls-and-http.md) | rustls with aws-lc-rs, hyper for HTTP, tokio-tungstenite for websockets | accepted |
 | [0007](0007-mobile-bindings.md) | Mobile bindings with flutter_rust_bridge for the Flutter frontend | accepted; secrets line superseded by 0014, delivery by 0023 |
 | [0008](0008-logging-and-errors.md) | tracing everywhere, host-installed subscribers, typed errors | accepted |
 | [0009](0009-conformance.md) | Conformance workspace and golden vectors | accepted; version table superseded by 0020 |
@@ -34,7 +34,7 @@ they were written, and the file names do not change.
 | [0017](0017-foreign-api-over-http.md) | The wallet foreign API over HTTP in its own crate | accepted |
 | [0018](0018-tor-on-desktop.md) | Tor through a bundled tor child process | accepted; onion key superseded by 0044 |
 | [0019](0019-import-epic-wallet-history.md) | Import the transaction history of an epic-wallet wallet | accepted |
-| [0020](0020-reference-epic-wallet-4-1.md) | Reference wallet and node at epic-wallet v4.1.0 | accepted; node pin of the interop images and `upstream.toml` superseded by 0038 |
+| [0020](0020-reference-epic-wallet-4-1.md) | Reference wallet and node at epic-wallet v4.1.0 | accepted |
 | [0021](0021-epicbox-over-tor.md) | Epicbox over Tor | accepted |
 | [0022](0022-node-over-tor.md) | Node over Tor | accepted |
 | [0023](0023-binding-in-its-own-repository.md) | The Flutter binding lives in its own repository | accepted |
@@ -52,7 +52,7 @@ they were written, and the file names do not change.
 | [0035](0035-restore-from-a-start-height.md) | A restore may start its scan at a height the caller picks | accepted |
 | [0036](0036-policy-values-are-host-parameters.md) | Policy values are host parameters | accepted |
 | [0037](0037-one-send-to-self.md) | One send-to-self primitive | accepted |
-| [0038](0038-reference-node-4-1-2.md) | The interop stacks run the Epic node at v4.1.2 | accepted; conformance line superseded by 0059 |
+| [0038](0038-reference-node-4-1-2.md) | The interop stacks run the Epic node at v4.1.2 | accepted; conformance line superseded by 0059, node pin by 0073 |
 | [0039](0039-the-host-applies-a-relay-move.md) | The host applies a contact's mailbox move | accepted |
 | [0040](0040-contact-check-and-own-relay-move.md) | The contact check, and moving one's own home mailbox | accepted |
 | [0041](0041-the-owners-profile-in-the-feature-word.md) | The owner's profile is the upper half of the feature word | accepted |
@@ -64,16 +64,16 @@ they were written, and the file names do not change.
 | [0047](0047-the-mailbox-is-the-default-between-paired-contacts.md) | The mailbox is the default route between paired contacts | accepted; plain fallback superseded by 0062 |
 | [0048](0048-block-rewards-for-this-computer.md) | Block rewards are served to this computer unless the host opens them | accepted |
 | [0049](0049-keeping-messages-that-cannot-be-taken-yet.md) | Keeping messages that cannot be taken yet | accepted |
-| [0050](0050-one-wallet-api.md) | One wallet API, served by `lepic serve` | proposed; paths, generated document, bodies and TLS clients superseded by 0055 |
+| [0050](0050-one-wallet-api.md) | One wallet API, served by `lepic serve` | accepted; paths, generated document, bodies and TLS clients superseded by 0055 |
 | [0051](0051-transaction-methods-in-one-crate.md) | Transaction methods live in one crate, outside the engine | accepted; the `lepic-methods` edge to `lepic-peer` superseded by 0062 |
 | [0052](0052-legacy-at-the-edge-native-between-lepic-wallets.md) | Epic compatibility at the edge, a native protocol between LEPIC wallets | accepted; marker, `check_version` advert, origin pins and sealed slates on the payments address superseded by 0062; proof key, link slots and the mailbox in a link by 0063 |
 | [0053](0053-cli-commands-through-a-running-serve.md) | CLI commands reach a running `lepic serve` through its socket | accepted; route mapping superseded by 0055 |
-| [0054](0054-epic1-over-carriers-derived-mailboxes-short-links.md) | epic1 over carriers: derived slots and a short link | proposed; mailbox pool, pool bits, mailbox list and drain schedule superseded by 0062; the proof key, derived link slots, link fields and the reply route (sections 1 to 6) by 0063 |
+| [0054](0054-epic1-over-carriers-derived-mailboxes-short-links.md) | epic1 over carriers: derived slots and a short link | accepted; mailbox pool, pool bits, mailbox list and drain schedule superseded by 0062; the proof key, derived link slots, link fields and the reply route (sections 1 to 6) by 0063 |
 | [0055](0055-the-wallet-api-v1.md) | The wallet API v1, served from one hand-written document | accepted; pair requests and peers removed by 0062 and 0063; address creates and link ids by 0066 |
 | [0056](0056-payment-files-in-qr-as-native-slates.md) | Payment files in QR codes as native slates | superseded by 0057 |
 | [0057](0057-payment-qr-codes-as-deflated-text.md) | Payment QR codes carry deflated slate text only | accepted |
 | [0058](0058-service-wallet-api.md) | Serve for service wallets: boost, webhooks, and payment fields | accepted; `Relays` poller for native mailboxes superseded by 0062; link ids and per-request addresses by 0063, then 0066 |
-| [0059](0059-conformance-node-4-1-2.md) | Conformance and vectors on epic v4.1.2 | accepted |
+| [0059](0059-conformance-node-4-1-2.md) | Conformance and vectors on epic v4.1.2 | accepted; node pin superseded by 0073 |
 | [0060](0060-epicbox-310-cancel.md) | Epicbox 3.1.0 transaction cancel and the txcancel/1 mux extension | accepted; local-only API cancel superseded by 0062 |
 | [0061](0061-cancel-domain-separation.md) | A domain-separated cancel signature, epicbox-cancel/1 | accepted |
 | [0062](0062-the-address-decides-the-protocol.md) | The address decides the protocol, and native mail arrives by push | accepted; `epicbox` link entries, link bounds and two tests superseded by 0063; invoices and pair requests to an epic1 address by 0063; the native mailbox setting and the mux/1 refusal by 0065; kept addresses and the migration by 0063 and 0066; the new openapi version by 0066 |
@@ -85,5 +85,6 @@ they were written, and the file names do not change.
 | [0068](0068-invoices-the-payer-opens-need-no-pairing.md) | Invoices the payer opens need no pairing: the invoice rule, checkout requests, links need a checked domain | accepted |
 | [0069](0069-epic1-payment-proofs.md) | Payment proofs for epic1 payments, signed by a tweak of the delivery key | accepted |
 | [0070](0070-coinbase-candidates-by-block.md) | Coinbase candidates are checked by block, and a reward a reorganisation takes expires | accepted |
-| [0071](0071-reorged-send-inputs.md) | A send whose inputs a reorganisation took waits for them | proposed |
+| [0071](0071-reorged-send-inputs.md) | A send whose inputs a reorganisation took waits for them | accepted |
 | [0072](0072-matching-payments-to-orders.md) | Matching payments to orders: invoices and the payment check on every lane | accepted |
+| [0073](0073-interop-and-conformance-node-4-1-3.md) | Interop and conformance on epic v4.1.3 | accepted |

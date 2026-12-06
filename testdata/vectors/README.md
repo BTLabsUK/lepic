@@ -61,7 +61,7 @@ paths and amounts. A grid lists its entries under `expected` in a fixed order.
   "generator": "conformance/vectors/smoke",
   "upstream": {
     "repo": "https://github.com/EpicCash/epic",
-    "commit": "bd3a8c8c5e957e57574364326dfb17051d0096ae"
+    "commit": "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344"
   },
   "inputs": { },
   "expected": { }

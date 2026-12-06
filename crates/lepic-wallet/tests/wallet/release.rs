@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::{SignedDuration, Timestamp};
 use lepic_node::mock::{ChainOutput, MockFailure};
-use lepic_node::{LocatedKernel, NodeError, Propagation, RejectionKind};
+use lepic_node::{LocatedKernel, NodeError, Propagation};
 use lepic_primitives::amount::{Amount, Height};
 use lepic_primitives::output::OutputFeatures;
 use lepic_primitives::params::Network;
@@ -121,10 +121,10 @@ impl Releasing {
     /// does not post it either.
     fn refused() -> Self {
         let releasing = Self::answered();
-        releasing.harness.node.fail_every(
-            "push_transaction",
-            MockFailure::Rejected(RejectionKind::Internal),
-        );
+        releasing
+            .harness
+            .node
+            .fail_every("push_transaction", MockFailure::PoolRefused);
         let error = releasing.finalize().unwrap_err();
         assert!(
             matches!(error, FinalizeError::NotPosted { .. }),
@@ -529,7 +529,9 @@ impl Releasing {
     }
 
     fn cancel(&self) -> Result<(), WalletError> {
-        self.harness.block_on(self.wallet.cancel(self.tx_id))
+        self.harness
+            .block_on(self.wallet.cancel(self.tx_id))
+            .map(drop)
     }
 
     fn history(&self) -> Vec<lepic_wallet::details::TransactionDetails> {
@@ -570,7 +572,11 @@ fn refuses_a_cancel_when_the_node_pool_cannot_be_asked() {
     let error = releasing.cancel().unwrap_err();
 
     assert!(
-        matches!(error, WalletError::Node(NodeError::Connect(_))),
+        matches!(
+            error,
+            WalletError::PoolUnread { tx_id, error: NodeError::Connect(_) }
+                if tx_id == releasing.tx_id
+        ),
         "{error:?}"
     );
     releasing.assert_untouched(TxState::Finalized, &outputs);

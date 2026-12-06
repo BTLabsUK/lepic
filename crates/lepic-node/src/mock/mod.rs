@@ -32,6 +32,7 @@ pub use chain::{ChainOutput, ChainState};
 pub use recorded::RecordedChain;
 pub use recording::{FixtureError, Recording};
 
+use crate::api::Propagation;
 use crate::client::{CallPolicy, NodeClient, RetryPolicy, RpcTransport};
 use crate::error::{NodeError, RejectionKind};
 use crate::wire::WireTransaction;
@@ -63,6 +64,10 @@ pub enum MockFailure {
     Timeout,
     /// The node's handler returned an internal error with this text.
     Internal(&'static str),
+    /// The node's pool is full: "Failed to update pool: Over capacity".
+    OverCapacity,
+    /// The node took the pushed transaction, then the connection dropped before its answer.
+    TakenThenDropped,
 }
 
 #[derive(Debug)]
@@ -89,8 +94,19 @@ struct State {
     invalid_pushes: InvalidPushes,
     unexpected_refusals: Vec<&'static str>,
     pushed: Vec<Transaction>,
+    pushed_as: Vec<Propagation>,
     failures: VecDeque<(String, MockFailure)>,
     standing: Vec<(String, MockFailure)>,
+    changes: Vec<(String, ChainChange)>,
+}
+
+/// A change [`MockNode::after_next`] applies to the chain once a call of its method is answered.
+struct ChainChange(Box<dyn FnOnce(&mut ChainState) + Send>);
+
+impl std::fmt::Debug for ChainChange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ChainChange")
+    }
 }
 
 /// A mock node. Clones share one state, so a test keeps a handle while a client owns another.
@@ -138,8 +154,10 @@ impl MockNode {
                 invalid_pushes: InvalidPushes::Unexpected,
                 unexpected_refusals: Vec::new(),
                 pushed: Vec::new(),
+                pushed_as: Vec::new(),
                 failures: VecDeque::new(),
                 standing: Vec::new(),
+                changes: Vec::new(),
             })),
         }
     }
@@ -170,6 +188,15 @@ impl MockNode {
         let mut state = self.lock();
         state.standing.retain(|(failing, _)| failing != method);
         state.standing.push((method.to_owned(), failure));
+    }
+
+    /// Once the next call of `method` is answered, changes the scripted chain, as a node that
+    /// moves between two calls of the wallet does. Several changes for one method apply to its
+    /// next calls in order. Has no effect on a recorded session.
+    pub fn after_next(&self, method: &str, change: impl FnOnce(&mut ChainState) + Send + 'static) {
+        self.lock()
+            .changes
+            .push((method.to_owned(), ChainChange(Box::new(change))));
     }
 
     /// Ends the failure [`Self::fail_every`] set for `method`.
@@ -227,6 +254,11 @@ impl MockNode {
         self.lock().pushed.clone()
     }
 
+    /// How each transaction in [`Self::pushed_transactions`] was pushed, in the same order.
+    pub fn pushed_propagations(&self) -> Vec<Propagation> {
+        self.lock().pushed_as.clone()
+    }
+
     fn respond(&self, body: &[u8]) -> Result<Vec<u8>, NodeError> {
         let mut state = self.lock();
         let request: IncomingRequest = match serde_json::from_slice(body) {
@@ -279,6 +311,18 @@ impl MockNode {
                 MockFailure::Internal(text) => {
                     Ok(rejected_response(&request.id, &json!({"Internal": text})))
                 }
+                MockFailure::OverCapacity => Ok(rejected_response(
+                    &request.id,
+                    &json!({"Internal": "Failed to update pool: Over capacity"}),
+                )),
+                MockFailure::TakenThenDropped => {
+                    if request.method == "push_transaction" {
+                        state.push(&request.params);
+                    }
+                    Err(NodeError::Connect(Box::new(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))))
+                }
             };
         }
         if request.method == "get_tip"
@@ -311,11 +355,23 @@ impl MockNode {
                 error_response(&request.id, VIOLATION_CODE)
             }
         };
+        state.apply_change(&request.method);
         Ok(response)
     }
 }
 
 impl State {
+    /// Applies the first change [`MockNode::after_next`] queued for `method`, once its call is
+    /// answered.
+    fn apply_change(&mut self, method: &str) {
+        if let Some(position) = self.changes.iter().position(|(queued, _)| queued == method) {
+            let (_, ChainChange(change)) = self.changes.remove(position);
+            if let Source::Chain(chain) = &mut self.source {
+                change(chain);
+            }
+        }
+    }
+
     fn push(&mut self, params: &Value) -> Answer {
         let chain = match &mut self.source {
             Source::Recording(recording) => return recording.answer("push_transaction", params),
@@ -343,10 +399,18 @@ impl State {
             }
             return Answer::Rejected(error);
         }
-        if chain.pool_pushes {
+        let stem = params.get(1).and_then(Value::as_bool) == Some(false);
+        if chain.pool_pushes && chain.stem_pushes && stem {
+            chain.stempool.push(transaction.clone());
+        } else if chain.pool_pushes {
             chain.pool.push(transaction.clone());
         }
         self.pushed.push(transaction);
+        self.pushed_as.push(if stem {
+            Propagation::Stem
+        } else {
+            Propagation::Fluff
+        });
         Answer::Ok(Value::Null)
     }
 }
@@ -372,8 +436,8 @@ impl RpcTransport for MockNode {
         self.respond(&body)
     }
 
-    fn node_label(&self) -> &str {
-        "mock"
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
+        "mock".into()
     }
 }
 

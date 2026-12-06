@@ -249,3 +249,77 @@ fn an_encrypted_open_of_a_plain_file_is_refused_and_leaves_it() {
     assert!(matches!(result, Err(StoreError::WrongKey)), "{result:?}");
     assert_eq!(folder(dir.path()), before);
 }
+
+/// The fixture in `testdata/store-encrypted/sqlite3mc-2.6.1`: a database written by SQLite3MC
+/// 2.6.1, every page then sealed again by that version's ChaCha20 on a block counter that wraps
+/// (README there). Opening it shows the current build reads the pages old builds wrote.
+const FIXTURE_261: &str = "../../testdata/store-encrypted/sqlite3mc-2.6.1";
+const FIXTURE_KEY: u8 = 0x5a;
+const FIXTURE_SETTINGS: usize = 300;
+
+fn fixture_value(index: usize) -> String {
+    format!("{index:04}-").repeat(24)
+}
+
+/// Writes the fixture's database with the build of the day. Run with
+/// `LEPIC_FIXTURE_OUT=<dir> cargo test -p lepic-store --test store -- --ignored write_fixture_261`
+/// on a build that links SQLite3MC 2.6.1 (sqlite3mc-src 206.1.0), then seal its pages again with
+/// `generator/wrap_pages.c` as the README says.
+#[test]
+#[ignore = "generates testdata/store-encrypted/sqlite3mc-2.6.1"]
+fn write_fixture_261() {
+    let out = PathBuf::from(std::env::var_os("LEPIC_FIXTURE_OUT").unwrap());
+    fs::create_dir_all(&out).unwrap();
+    let path = encrypted_path(&out);
+    let store = open(&path, &store_key(FIXTURE_KEY)).unwrap();
+    store
+        .write(|repos| {
+            repos.put_account(&account(0, "default"))?;
+            repos.put_setting("counterparty", MARKER)?;
+            for index in 0..FIXTURE_SETTINGS {
+                repos.put_setting(&format!("fixture.{index:04}"), &fixture_value(index))?;
+            }
+            Ok::<(), StoreError>(())
+        })
+        .unwrap();
+    drop(store);
+}
+
+#[test]
+fn a_database_written_by_sqlite3mc_2_6_1_opens_with_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_261);
+    for name in ["wallet.enc.sqlite3", "wallet.enc.sqlite3.check"] {
+        fs::copy(fixture.join(name), dir.path().join(name)).unwrap();
+    }
+    let path = encrypted_path(dir.path());
+
+    for _ in 0..2 {
+        let store = open(&path, &store_key(FIXTURE_KEY)).unwrap();
+        assert_eq!(
+            store
+                .read(|repos| repos.setting("counterparty"))
+                .unwrap()
+                .as_deref(),
+            Some(MARKER)
+        );
+        assert_eq!(store.read(|repos| repos.accounts()).unwrap().len(), 1);
+        let settings = store
+            .read(|repos| repos.settings_with_prefix("fixture."))
+            .unwrap();
+        assert_eq!(settings.len(), FIXTURE_SETTINGS);
+        for (index, (key, value)) in settings.iter().enumerate() {
+            assert_eq!(key, &format!("fixture.{index:04}"));
+            assert_eq!(value, &fixture_value(index));
+        }
+        // A write after the read seals pages the current way; the next round reads both kinds.
+        store
+            .write(|repos| repos.put_setting("reopened", "yes"))
+            .unwrap();
+        drop(store);
+    }
+    assert!(matches!(
+        open(&path, &store_key(FIXTURE_KEY ^ 1)),
+        Err(StoreError::WrongKey)
+    ));
+}

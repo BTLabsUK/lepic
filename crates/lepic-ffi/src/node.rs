@@ -114,10 +114,10 @@ impl RpcTransport for SwitchableBackend {
         }
     }
 
-    // The label is borrowed from the backend, which a switch may replace while it is
-    // borrowed; the switch logs the host it moves to instead.
-    fn node_label(&self) -> &str {
-        "configured node"
+    // The label of the backend in use now; a switch may replace it, so it is copied out.
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        std::borrow::Cow::Owned(current.0.node_label().into_owned())
     }
 }
 
@@ -152,10 +152,10 @@ impl RpcTransport for NodeBackend {
         }
     }
 
-    fn node_label(&self) -> &str {
+    fn node_label(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Http(http) => http.node_label(),
-            Self::Offline => "offline",
+            Self::Offline => "offline".into(),
             #[cfg(feature = "mock")]
             Self::Mock(mock) => mock.node_label(),
         }
@@ -528,6 +528,22 @@ mod tests {
             .await
             .unwrap();
         println!("tip height {}", tip.height.value());
+    }
+
+    #[test]
+    fn the_switchable_backend_logs_the_node_it_uses_now() {
+        let backend = SwitchableBackend::new(NodeBackend::Offline);
+        assert_eq!(backend.node_label(), "offline");
+        let http = HttpTransport::new(
+            "https://node.example",
+            &shipped().node_http(None),
+            webpki_tls_config().unwrap(),
+        )
+        .unwrap();
+
+        backend.replace(NodeBackend::Http(Box::new(http)));
+
+        assert_eq!(backend.node_label(), "node.example");
     }
 
     #[tokio::test]

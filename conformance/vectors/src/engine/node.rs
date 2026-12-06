@@ -312,6 +312,8 @@ fn owner_status(chain: &Arc<Chain>) -> Value {
         Status::from_tip_and_peers(
             head,
             0,
+            0,
+            0,
             "no_sync".to_owned(),
             None,
             consensus::fast_total_supply(height) / consensus::EPIC_BASE,

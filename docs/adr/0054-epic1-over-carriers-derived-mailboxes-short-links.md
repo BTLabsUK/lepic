@@ -1,6 +1,6 @@
 # 0054 epic1 over carriers: derived slots and a short link
 
-Status: proposed; superseded in part by [ADR 0062](0062-the-address-decides-the-protocol.md):
+Status: accepted; superseded in part by [ADR 0062](0062-the-address-decides-the-protocol.md):
 section 4 (the mailbox pool, pool bits, shared mailbox list) and section 6 (the drain schedule of link
 slots); superseded in part by
 [ADR 0063](0063-the-epic1-address-carries-its-own-mailbox.md): section 1 (the proof key in the

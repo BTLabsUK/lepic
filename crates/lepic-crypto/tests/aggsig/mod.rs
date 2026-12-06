@@ -11,7 +11,7 @@ use lepic_crypto::aggsig::{
 use lepic_crypto::{Commitment, CryptoError, Message, PublicKey, SecretKey, Signature};
 use serde_json::Value;
 
-const UPSTREAM_NODE: &str = "bd3a8c8c5e957e57574364326dfb17051d0096ae";
+const UPSTREAM_NODE: &str = "9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344";
 
 fn vector(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

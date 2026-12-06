@@ -19,6 +19,7 @@ use crate::session::deadline_after;
 
 use super::counters::bump;
 use super::link::{Link, Lost, PendingKind};
+use super::loss;
 use super::manager::Manager;
 use super::{Delivery, MuxCancelOutcome, MuxError, MuxEvent, MuxPostError, MuxWaiting};
 
@@ -195,6 +196,7 @@ impl Manager {
         }
         let mut unwanted = Vec::new();
         let mut unbound = Vec::new();
+        let (mut accepted, mut refused) = (0_usize, 0_usize);
         for entry in &frame.mailboxes {
             let Some(&index) = self.keys.get(&entry.mailbox) else {
                 if entry.ok {
@@ -204,6 +206,7 @@ impl Manager {
             };
             link.asked.insert(index);
             if entry.ok {
+                accepted = accepted.saturating_add(1);
                 link.attached.insert(index);
                 link.attach_backoff.remove(&index);
                 self.emit(MuxEvent::Attached {
@@ -217,13 +220,9 @@ impl Manager {
             } else if entry.code == Some(MuxCode::Internal) {
                 // A store error: the relay may even have attached it. Not a refusal; the same
                 // socket asks again after a back-off.
-                let wait = link.retry_attach_later(index, INTERNAL_RETRY, INTERNAL_RETRY_MAX);
-                info!(
-                    mailbox = index,
-                    retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                    "epicbox relay could not attach a mailbox, retrying"
-                );
+                self.retry_attach_later(link, index);
             } else if !resumed {
+                refused = refused.saturating_add(1);
                 let code = or_unspecified(entry.code.clone());
                 warn!(mailbox = index, code = %code, "epicbox relay refused a mailbox");
                 self.emit(MuxEvent::Refused {
@@ -232,6 +231,15 @@ impl Manager {
                 });
             }
         }
+        info!(
+            group = self.shared.group(),
+            mailbox_host = %self.mailbox_host(),
+            mailboxes = accepted,
+            replaced = self.replaced.len(),
+            refused,
+            via = if resumed { "resume" } else { "attach" },
+            "epicbox mux attached"
+        );
         if !unbound.is_empty() {
             info!(
                 mailboxes = unbound.len(),
@@ -331,6 +339,19 @@ impl Manager {
         }
     }
 
+    /// Attaches mailbox `index` again after the relay answered `internal`, after a back-off.
+    fn retry_attach_later(&self, link: &mut Link, index: usize) {
+        let wait = link.retry_attach_later(index, INTERNAL_RETRY, INTERNAL_RETRY_MAX);
+        info!(
+            mailbox = index,
+            group = self.shared.group(),
+            mailbox_host = %self.mailbox_host(),
+            code = "internal",
+            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "epicbox relay could not attach a mailbox, retrying"
+        );
+    }
+
     fn on_detached(&mut self, link: &mut Link, detached: &DetachedFrame) -> Result<(), Lost> {
         let index = self.keys.get(&detached.mailbox).copied();
         match &detached.reason {
@@ -347,7 +368,11 @@ impl Manager {
                     link.forget_mailbox(index);
                     self.shared.purge(Some(index));
                     info!(
+                        loss = loss::REPLACED,
                         mailbox = index,
+                        group = self.shared.group(),
+                        mailbox_host = %self.mailbox_host(),
+                        hold_s = self.options.replaced_hold_off.as_secs(),
                         "epicbox mailbox replaced by another socket"
                     );
                     self.emit(MuxEvent::Replaced { mailbox: index });
@@ -409,13 +434,7 @@ impl Manager {
                 }
                 if code == Some(MuxCode::Internal) {
                     for index in indexes {
-                        let wait =
-                            link.retry_attach_later(index, INTERNAL_RETRY, INTERNAL_RETRY_MAX);
-                        info!(
-                            mailbox = index,
-                            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                            "epicbox relay could not attach a mailbox, retrying"
-                        );
+                        self.retry_attach_later(link, index);
                     }
                     self.mark_ready(link);
                     return Ok(());

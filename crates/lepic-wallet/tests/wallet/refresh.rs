@@ -15,11 +15,14 @@
 use crate::send_support;
 use crate::support;
 
+use lepic_keychain::proof::create_output;
+use lepic_keychain::{Identifier, ProofBuilder, SwitchCommitment};
 use lepic_legacy_slate::v3_json::LEGACY_V3_JSON;
 use lepic_node::LocatedKernel;
 use lepic_node::mock::{ChainOutput, MockFailure};
 use lepic_primitives::amount::{Amount, Fee, Height};
 use lepic_primitives::output::OutputFeatures;
+use lepic_primitives::params::Network;
 use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_store::WalletStore;
 use lepic_store::{
@@ -31,6 +34,7 @@ use lepic_wallet::WalletError;
 use lepic_wallet::details::{ExpiredReason, TransactionDetails};
 use lepic_wallet::event::{Event, TransactionState};
 use lepic_wallet::refresh::{RefreshError, RefreshOutcome, RefreshSummary};
+use lepic_wallet::scan::{ScanCancel, ScanOptions};
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
 use send_support::{ACCOUNT, FUNDING, PEER, Sender, TIP, legacy_codecs};
@@ -313,8 +317,8 @@ fn an_answered_send_never_finalized_expires_as_not_mined() {
     );
 }
 
-both_stores!(never_expires_a_send_without_a_ttl_or_one_already_posted);
-fn never_expires_a_send_without_a_ttl_or_one_already_posted() {
+both_stores!(never_expires_a_send_without_a_ttl_but_expires_a_posted_one_past_it);
+fn never_expires_a_send_without_a_ttl_but_expires_a_posted_one_past_it() {
     let (sender, funding) = funded();
     let without_ttl = sender
         .harness
@@ -353,16 +357,16 @@ fn never_expires_a_send_without_a_ttl_or_one_already_posted() {
     set_tip(&sender, TIP + 50);
     let summary = refresh(&sender);
 
-    assert_eq!(summary.expired_transactions, 0);
+    assert_eq!(summary.expired_transactions, 1);
     assert_eq!(state(&sender, without_ttl.tx_id), TxState::Sent);
-    assert_eq!(state(&sender, posted.tx_id), TxState::Posted);
+    assert_eq!(state(&sender, posted.tx_id), TxState::Expired);
     assert_eq!(
         output(&sender, &funding).unwrap().status,
         OutputStatus::Locked
     );
     assert_eq!(
         output(&sender, &funding_9).unwrap().status,
-        OutputStatus::Locked
+        OutputStatus::Unspent
     );
 }
 
@@ -395,6 +399,7 @@ fn confirms_a_send_once_its_change_is_on_chain_and_reports_the_balance() {
             spent_outputs: 1,
             confirmed_transactions: 1,
             expired_transactions: 0,
+            skipped_payments: 0,
         }
     );
     assert_eq!(state(&sender, sent.tx_id), TxState::Confirmed);
@@ -504,8 +509,8 @@ fn confirms_a_send_without_change_once_its_kernel_is_on_chain() {
     assert_eq!(sender.harness.node.violations(), []);
 }
 
-both_stores!(leaves_a_send_with_change_to_its_change_output_instead_of_its_kernel);
-fn leaves_a_send_with_change_to_its_change_output_instead_of_its_kernel() {
+both_stores!(confirms_a_posted_send_with_change_by_its_kernel);
+fn confirms_a_posted_send_with_change_by_its_kernel() {
     let (sender, _) = funded();
     let (tx_id, kernel) = posted_with_final_slate(&sender, Amount::new(1));
     sender.harness.node.update_chain(|chain| {
@@ -515,10 +520,10 @@ fn leaves_a_send_with_change_to_its_change_output_instead_of_its_kernel() {
 
     let summary = refresh(&sender);
 
-    assert_eq!(summary.confirmed_transactions, 0);
-    assert_eq!(state(&sender, tx_id), TxState::Posted);
+    assert_eq!(summary.confirmed_transactions, 1);
+    assert_eq!(state(&sender, tx_id), TxState::Confirmed);
     assert!(
-        !sender
+        sender
             .harness
             .node
             .calls()
@@ -883,6 +888,88 @@ fn a_kernel_the_chain_takes_back_reopens_its_confirmed_send() {
         details(&sender, tx_id).confirmed_height,
         Some(kernel.height)
     );
+}
+
+/// The entries recorded for another wallet's spend: outgoing, with no slate.
+fn other_wallet_spends(sender: &Sender) -> usize {
+    sender
+        .transactions()
+        .iter()
+        .filter(|stored| {
+            stored.entry.direction == TxDirection::Outgoing && stored.entry.slate_id.is_none()
+        })
+        .count()
+}
+
+// An output a refresh took as spent by another wallet is unspent again once a scan finds it on
+// the chain, and the entry recorded for that spend is gone.
+both_stores!(an_output_taken_for_another_wallets_spend_is_unspent_again_once_a_scan_finds_it);
+fn an_output_taken_for_another_wallets_spend_is_unspent_again_once_a_scan_finds_it() {
+    let (sender, _) = funded();
+    // A plain output: an immature coinbase output never counts as another wallet's spend.
+    let funding = send_support::output(&sender.keychain, 0, FUNDING, OutputFeatures::Plain);
+    sender
+        .store
+        .write(|repos| repos.put_output(&funding))
+        .unwrap();
+    sender.harness.node.update_chain(|chain| {
+        chain
+            .outputs
+            .retain(|output| output.commitment != funding.id.commitment);
+        chain.outputs.insert(0, on_chain(&funding, 1, 1));
+    });
+    refresh(&sender);
+    assert_eq!(
+        output(&sender, &funding).unwrap().status,
+        OutputStatus::Unspent
+    );
+    sender.harness.node.update_chain(|chain| {
+        chain
+            .outputs
+            .retain(|output| output.commitment != funding.id.commitment);
+        chain.tip.height = Height::new(TIP + 1);
+    });
+    refresh(&sender);
+    assert_eq!(
+        output(&sender, &funding).unwrap().status,
+        OutputStatus::Spent
+    );
+    assert_eq!(other_wallet_spends(&sender), 1);
+
+    // The chain holds the output again, with a proof the wallet can rewind.
+    let key_id = Identifier::new(3, [0, 0, 0, 0]).unwrap();
+    let built = create_output(
+        &sender.keychain,
+        &ProofBuilder::new(&sender.keychain).unwrap(),
+        FUNDING,
+        &key_id,
+        SwitchCommitment::Regular,
+    )
+    .unwrap();
+    assert_eq!(built.commitment, funding.id.commitment);
+    sender.harness.node.update_chain(|chain| {
+        chain.outputs.insert(
+            0,
+            ChainOutput {
+                proof: built.proof,
+                ..on_chain(&funding, 1, 1)
+            },
+        );
+    });
+    let scanned = sender
+        .harness
+        .block_on(
+            sender
+                .wallet
+                .scan(ScanOptions::update(Network::Floonet), &ScanCancel::new()),
+        )
+        .unwrap();
+    assert_eq!(scanned.revived, 1, "{scanned:?}");
+    assert_eq!(
+        output(&sender, &funding).unwrap().status,
+        OutputStatus::Unspent
+    );
+    assert_eq!(other_wallet_spends(&sender), 0);
 }
 
 both_stores!(details_of_an_unknown_transaction_fail);

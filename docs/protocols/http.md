@@ -130,7 +130,7 @@ the same method over another client, and `is_direct(transport)` is true for `htt
 answers.
 
 `RpcClient` holds `ClientSettings { connect_timeout, request_timeout, max_response_bytes }` and a
-rustls configuration. `webpki_tls_config()` builds one with the ring provider and the Mozilla
+rustls configuration. `webpki_tls_config()` builds one with the aws-lc-rs provider and the Mozilla
 roots. The client follows no redirects. `RpcClient::to_other_computers` refuses an address that
 resolves to loopback or unspecified; private and link-local addresses are allowed.
 
@@ -161,7 +161,7 @@ connection counts as one address, as every sender does behind an onion.
 | `Exposure` | Binds |
 |---|---|
 | `LocalOnly` | `127.0.0.1` |
-| `Internet` | `0.0.0.0`, every IPv4 interface, for a port forwarded from the internet |
+| `Internet` | `[::]` dual-stack (IPv6 and IPv4, `IPV6_V6ONLY` off), or `0.0.0.0` on a host without IPv6, for a port forwarded from the internet |
 
 `ListenSettings::new(exposure, port, limits)` takes a `ListenLimits`; port 0 picks a free port.
 

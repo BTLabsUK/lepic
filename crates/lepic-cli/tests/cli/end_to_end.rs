@@ -204,7 +204,7 @@ fn a_finalized_transaction_the_node_refused_names_its_recovery() {
         .json();
     host.node.fail_next(
         "push_transaction",
-        lepic_node::mock::MockFailure::Rejected(lepic_node::RejectionKind::Internal),
+        lepic_node::mock::MockFailure::PoolRefused,
     );
 
     let outcome = sender.run(&host, &["tx", "finalize", text(&received, "reply_file")]);
@@ -510,6 +510,7 @@ fn a_posted_send_is_not_cancelled_and_has_no_release() {
     assert!(posted.get("releasable_from").is_none(), "{posted}");
     assert!(posted.get("releasable").is_none(), "{posted}");
 
+    host.clock.advance(support::PAST_STEM_WINDOW);
     let refused = sender.run(&host, &["tx", "cancel", &tx_id]);
     assert_eq!(refused.code, 7, "{refused:?}");
     assert_eq!(refused.json()["error"]["kind"], "rejected", "{refused:?}");
@@ -526,6 +527,55 @@ fn a_posted_send_is_not_cancelled_and_has_no_release() {
     assert_ne!(gone.code, 0, "{gone:?}");
     let shown = sender.run(&host, &["tx", "show", &tx_id]).ok().json();
     assert_eq!(shown["state"], "posted", "{shown}");
+}
+
+/// A finalized send whose push the node left unanswered may be with the node: its `recovery`
+/// lists the spend back, and past the stem window its cancel is refused as a posted send's is,
+/// naming the recovery.
+#[test]
+fn a_finalized_send_pushed_unanswered_is_not_cancelled() {
+    let (host, sender, receiver) = two_wallets();
+    let slate = sender.path("pushed.slate");
+    let sent = sender
+        .run(
+            &host,
+            &["tx", "send", "1", "--to-file", slate.to_str().unwrap()],
+        )
+        .ok()
+        .json();
+    let tx_id = sent["tx_id"].to_string();
+    let received = receiver
+        .run(&host, &["tx", "receive", slate.to_str().unwrap()])
+        .ok()
+        .json();
+    host.node.fail_every(
+        "push_transaction",
+        lepic_node::mock::MockFailure::Unreachable,
+    );
+    let finalized = sender.run(&host, &["tx", "finalize", text(&received, "reply_file")]);
+    assert_eq!(finalized.code, 11, "{finalized:?}");
+    assert_eq!(
+        finalized.json()["error"]["recovery"],
+        serde_json::json!([
+            format!("lepic tx post {tx_id}"),
+            format!("lepic tx recover {tx_id}")
+        ]),
+        "{finalized:?}"
+    );
+
+    host.clock.advance(support::PAST_STEM_WINDOW);
+    let mut env = sender.env();
+    env.retain(|(name, _)| name != "LEPIC_OUTPUT");
+    env.push(("LEPIC_OUTPUT".to_owned(), "human".to_owned()));
+    let told = sender.run_with(&host, &["tx", "cancel", &tx_id], env, "");
+
+    assert_eq!(told.code, 7, "{told:?}");
+    assert!(
+        told.stderr.contains(&format!("`lepic tx recover {tx_id}`")),
+        "{told:?}"
+    );
+    let shown = sender.run(&host, &["tx", "show", &tx_id]).ok().json();
+    assert_eq!(shown["state"], "finalized", "{shown}");
 }
 
 #[test]
@@ -985,7 +1035,7 @@ fn listen_shows_each_slate_it_receives() {
 #[test]
 fn the_cli_takes_short_passwords_and_long_expiries_and_refuses_an_empty_password() {
     let host = TestHost::new();
-    let short = Instance::new("a b");
+    let short = Instance::new("4 z");
     short.run(&host, &["wallet", "init"]).ok();
     short.run(&host, &["wallet", "info"]).ok();
 

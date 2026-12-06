@@ -79,6 +79,9 @@ pub enum ConnectionState {
     Drained,
     /// Ended with an error.
     Failed,
+    /// The app paused the network ([`crate::NetworkPause`]): a listener holds without a
+    /// connection, and connects at once when it resumes.
+    Paused,
 }
 
 impl ConnectionState {

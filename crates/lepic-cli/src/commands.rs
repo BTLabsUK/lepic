@@ -23,7 +23,7 @@ use lepic_primitives::amount::{Fee, Height};
 use lepic_primitives::params::Network;
 use lepic_store::{
     ChainCheck, ContactId, ImportedKind, OutboxStatus, OutputStatus, Recovery, RecoveryState,
-    Repositories, SlateStage, StoredTransaction, TxDirection, TxId, TxState, WalletStore,
+    Repositories, SlateStage, StoredTransaction, TxDirection, TxId, WalletStore,
 };
 use lepic_transport::error::TransportError;
 use lepic_transport::file::{FILE, FileTransport, response_path};
@@ -39,14 +39,17 @@ use lepic_wallet::inbox::{InboxSummary, ListenHandle};
 use lepic_wallet::invoice::{InvoiceError, InvoiceRequest, PayRequest};
 use lepic_wallet::legacy_history::{ImportWorkDir, LegacyImportStatus, TxOrigin};
 use lepic_wallet::method::{Method, MethodLookup};
-use lepic_wallet::refresh::{BalanceCategory, OutputDetails, RefreshError, RefreshOutcome};
+use lepic_wallet::refresh::{
+    BalanceCategory, OutputDetails, RecoverOutcome, RefreshError, RefreshOutcome,
+};
 use lepic_wallet::relay_cancel::RelayCancelResult;
-use lepic_wallet::scan::{ScanCancel, ScanOptions, ScanStart, ScanSummary};
+use lepic_wallet::scan::{
+    ConflictAction, ScanCancel, ScanOptions, ScanReport as EngineScanReport, ScanStart, ScanSummary,
+};
 use lepic_wallet::selection::SelectionStrategy;
-use lepic_wallet::self_send::SELF;
 use lepic_wallet::send::{Delivery, SendError, SendRequest, SentSlate};
 use lepic_wallet::slate::WireSlate;
-use lepic_wallet::state::{InvalidTransition, state_name};
+use lepic_wallet::state::state_name;
 use lepic_wallet::{
     Event, Password, Ports, ProofKey, ReceiveRequest, Received, SharedRng, Wallet, WalletConfig,
     WalletError, WalletName, WordCount,
@@ -76,10 +79,11 @@ use crate::output::{
     AccountReport, AddressReport, CancelReport, EpicboxStatusReport, ExpiredReport, FinalizeReport,
     HttpListenReport, ImportHistoryReport, ImportedReport, InboxReport, InfoReport, InitReport,
     InvoiceIssueReport, InvoiceListReport, InvoicePayReport, ListingReport, MessageReport,
-    NodeStatusReport, OutputReport, OutputsReport, ParkedInvoiceReport, PasswordReport, PostReport,
-    ReceiveReport, RecoverReport, Report, ResendReport, RestoreReport, ScanReport, SendReport,
-    TorAddressReport, TorListenReport, TxDeliveryReport, TxListReport, TxRecoveryReport, TxReport,
-    WalletScanReport, printable, recovery_state_name,
+    NodeStatusReport, OnChainReport, OutputReport, OutputsReport, ParkedInvoiceReport,
+    PasswordReport, PostReport, ReceiveReport, RecoverReport, Report, ResendReport, RestoreReport,
+    ScanConflictReport, ScanPaymentsReport, ScanReport, SendReport, TorAddressReport,
+    TorListenReport, TxDeliveryReport, TxListReport, TxRecoveryReport, TxReport, WalletScanReport,
+    cancel_outcome_name, kept_open_name, printable, recovery_state_name,
 };
 use crate::progress::Progress;
 use crate::secret::NEW_PASSWORD_FILE_ENV;
@@ -400,7 +404,10 @@ impl<H: Host> Run<'_, H> {
             TxCommand::Post(PostArgs { tx, fluff }) => {
                 let opened = self.open().await?;
                 let tx_id = TxId(tx.tx_id);
-                let posted = opened.wallet.post(tx_id, propagation(fluff.fluff)).await?;
+                let posted = opened
+                    .wallet
+                    .post(tx_id, propagation(&opened.wallet, fluff.fluff))
+                    .await?;
                 Ok(Report::Post(post_report(tx_id, posted)))
             }
             TxCommand::Cancel(args) => {
@@ -414,20 +421,35 @@ impl<H: Host> Run<'_, H> {
                 } else {
                     relay_cancel(&opened, tx_id).await
                 };
-                if let Err(error) = opened.wallet.cancel(tx_id).await {
-                    return Err(cancel_error(&opened, tx_id, error).await);
-                }
+                let outcome = match opened.wallet.cancel(tx_id).await {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Err(cancel_error(&opened, error).await),
+                };
                 Ok(Report::Cancel(CancelReport {
                     tx_id: tx_id.0,
+                    outcome: cancel_outcome_name(outcome).to_owned(),
                     state: "cancelled".to_owned(),
                     relay: relay.as_ref().map(|outcome| outcome.name().to_owned()),
                     relay_error: relay.and_then(RelayAsk::into_error),
                 }))
             }
-            TxCommand::Recover(args) => {
+            TxCommand::Recover(PostArgs { tx, fluff }) => {
                 let opened = self.open().await?;
-                let recovery = opened.wallet.recover(TxId(args.tx_id)).await?;
-                recover_report(recovery).map(Report::Recover)
+                let tx_id = TxId(tx.tx_id);
+                let propagation = propagation(&opened.wallet, fluff.fluff);
+                match opened.wallet.recover_as(tx_id, propagation).await? {
+                    RecoverOutcome::Recovering(recovery) => {
+                        recover_report(recovery).map(Report::Recover)
+                    }
+                    // Another wallet on the phrase spent an input, and the send is closed as
+                    // cancelled: there is nothing left to spend back.
+                    _ => Ok(Report::Recover(RecoverReport {
+                        tx_id: tx_id.0,
+                        outcome: "spent_elsewhere".to_owned(),
+                        recovery_tx_id: None,
+                        state: None,
+                    })),
+                }
             }
             TxCommand::List(args) => {
                 let opened = self.open().await?;
@@ -664,12 +686,13 @@ impl<H: Host> Run<'_, H> {
         let cancel = ScanCancel::new();
         let work = async {
             if args.reset_chain {
-                opened.wallet.reset_chain_position(options, &cancel).await
+                let summary = opened.wallet.reset_chain_position(options, &cancel).await?;
+                Ok((summary, None))
             } else {
-                opened.wallet.scan(options, &cancel).await
+                opened.wallet.scan_with_report(options, &cancel).await
             }
         };
-        let summary = self
+        let (summary, report) = self
             .until_interrupted(opened.wallet.subscribe(), work, || cancel.cancel())
             .await?;
         // The engine skips a start above the tip without storing anything; saying so beats a
@@ -690,6 +713,7 @@ impl<H: Host> Run<'_, H> {
             unlocked: summary.unlocked,
             deleted: summary.deleted,
             delete_unconfirmed: args.delete_unconfirmed,
+            report: report.as_ref().map(scan_payments_report),
         }))
     }
 
@@ -771,6 +795,7 @@ impl<H: Host> Run<'_, H> {
             Spend::from_args(&args.spend)?.with_default_local_ttl(self.settings.send_ttl_blocks);
         let (payee, destination) =
             self.payee(args.destination, args.plain_http.allow_plain_http)?;
+        refuse_fluff_without_answer(payee.transport(), args.fluff.fluff)?;
         let slate_id = args
             .slate_id
             .slate_id
@@ -888,6 +913,7 @@ impl<H: Host> Run<'_, H> {
             args.destination,
             args.plain_http.allow_plain_http,
         )?;
+        refuse_fluff_without_answer(transport, args.fluff.fluff)?;
         let opened = self.open().await?;
         if transport == TRANSPORT_ID {
             opened.epicbox.attach_wallet(&opened.wallet)?;
@@ -1455,6 +1481,9 @@ impl<H: Host> Run<'_, H> {
             domain: self.settings.domain.clone(),
         };
         let wallet = Wallet::new(config, ports)?;
+        if self.settings.fluff {
+            wallet.set_push_propagation(Propagation::Fluff);
+        }
         lepic_wallet_contacts::install(&wallet);
         Ok(Opened {
             wallet,
@@ -1861,6 +1890,23 @@ pub(crate) fn is_onion(address: &str) -> bool {
         || address.to_ascii_lowercase().contains(".onion")
 }
 
+/// Refuses `--fluff` on a send whose answer comes later: only a transport that brings the
+/// answer back in the same command (http, tor) lets the command push, so the flag would do
+/// nothing. Nothing is stored or delivered before this.
+pub(crate) fn refuse_fluff_without_answer(
+    transport: TransportId,
+    fluff: bool,
+) -> Result<(), CliError> {
+    if fluff && !lepic_methods::http::is_direct(transport) {
+        return Err(CliError::Arguments(
+            "--fluff has no use for a send whose answer comes later: the command that takes \
+             the answer posts the transaction, by its own --fluff or the fluff setting"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Finalizes the answer of a direct send, the one the transport kept, and posts it. Returns the
 /// state the send is reported in: `sent` for a transport whose answer comes later.
 async fn finalize_direct_reply<N: NodeApi + 'static>(
@@ -1884,7 +1930,7 @@ async fn finalize_direct_reply<N: NodeApi + 'static>(
         .ok_or(FinalizeError::UnknownTransport { transport })?;
     opened
         .wallet
-        .finalize(method, &reply, propagation(fluff))
+        .finalize(method, &reply, propagation(&opened.wallet, fluff))
         .await?;
     Ok("posted")
 }
@@ -2272,26 +2318,20 @@ fn post_report(tx_id: TxId, posted: Posted) -> PostReport {
     }
 }
 
-/// The error of a refused cancel of `tx_id`: a send the node took says so, so its hint can
-/// name the recovery; a recovery's own entries and every other refusal keep their error.
-async fn cancel_error<N: NodeApi + 'static>(
-    opened: &Opened<N>,
-    tx_id: TxId,
-    error: WalletError,
-) -> CliError {
-    let posted = matches!(
-        error,
-        WalletError::Transition(InvalidTransition {
-            from: TxState::Posted,
-            ..
-        })
-    );
-    if posted
-        && let Ok(details) = opened.wallet.transaction_details(tx_id).await
+/// The error of a refused cancel: a send pushed to the node says so, so its hint can
+/// name the recovery. The incoming entry of a send to the wallet itself names its outgoing
+/// one, which the recovery takes. A recovery's own entries and every other refusal keep their
+/// error.
+async fn cancel_error<N: NodeApi + 'static>(opened: &Opened<N>, error: WalletError) -> CliError {
+    let send = match &error {
+        WalletError::NeedsSpendBack(send) => *send,
+        _ => return error.into(),
+    };
+    if let Ok(details) = opened.wallet.transaction_details(send).await
         && details.transaction.entry.direction == TxDirection::Outgoing
-        && details.transaction.entry.transport.as_deref() != Some(SELF.as_str())
+        && details.recovery_of.is_none()
     {
-        return CliError::PostedSend { tx_id: tx_id.0 };
+        return CliError::PostedSend { tx_id: send.0 };
     }
     error.into()
 }
@@ -2307,9 +2347,59 @@ fn recover_report(recovery: Recovery) -> Result<RecoverReport, CliError> {
     }
     Ok(RecoverReport {
         tx_id: recovery.tx_id.0,
-        recovery_tx_id: recovery.sent_tx.0,
-        state: recovery_state_name(recovery.state).to_owned(),
+        outcome: "recovering".to_owned(),
+        recovery_tx_id: Some(recovery.sent_tx.0),
+        state: Some(recovery_state_name(recovery.state).to_owned()),
     })
+}
+
+/// The report of the payments a scan from height 0 left open.
+fn scan_payments_report(report: &EngineScanReport) -> ScanPaymentsReport {
+    ScanPaymentsReport {
+        decided: report.decided,
+        on_chain: report
+            .on_chain
+            .iter()
+            .map(|total| OnChainReport {
+                account: total.account.0,
+                amount: format_units(total.amount.value()),
+            })
+            .collect(),
+        conflicts: report
+            .conflicts
+            .iter()
+            .map(|conflict| {
+                let (action, outcome, recovery, reason) = match conflict.action {
+                    ConflictAction::Listed => ("listed", None, None, None),
+                    ConflictAction::Cancelled(outcome) => {
+                        ("cancelled", Some(cancel_outcome_name(outcome)), None, None)
+                    }
+                    ConflictAction::Confirmed => ("confirmed", None, None, None),
+                    ConflictAction::SpendingBack(state) => (
+                        "spending_back",
+                        None,
+                        Some(recovery_state_name(state)),
+                        None,
+                    ),
+                    ConflictAction::Kept(reason) => {
+                        ("kept", None, None, Some(kept_open_name(reason)))
+                    }
+                    // A later engine's action reads as kept: the scan did not end the payment.
+                    _ => ("kept", None, None, None),
+                };
+                ScanConflictReport {
+                    tx_id: conflict.tx_id.0,
+                    state: state_name(conflict.state).to_owned(),
+                    change: format_units(conflict.change.value()),
+                    locked: format_units(conflict.locked.value()),
+                    action: action.to_owned(),
+                    outcome: outcome.map(str::to_owned),
+                    recovery: recovery.map(str::to_owned),
+                    reason: reason.map(str::to_owned),
+                }
+            })
+            .collect(),
+    }
 }
 
 /// The line for a transaction a received slate created, or for a slate received before that
@@ -2655,7 +2745,7 @@ async fn finalize_slate<N: NodeApi + 'static>(
     wire: &WireSlate,
     fluff: bool,
 ) -> Result<Report, CliError> {
-    let propagation = propagation(fluff);
+    let propagation = propagation(&opened.wallet, fluff);
     // A reply a contact sealed is armored text.
     let armoured = matches!(
         wire.as_text()
@@ -2726,11 +2816,13 @@ fn password_from(mut secret: Zeroizing<String>) -> Password {
     Password::new(std::mem::take(&mut *secret))
 }
 
-const fn propagation(fluff: bool) -> Propagation {
+/// [`Propagation::Fluff`] for a command given `--fluff`, else the wallet's own (the `fluff`
+/// setting).
+fn propagation<N: NodeApi + 'static>(wallet: &CliWallet<N>, fluff: bool) -> Propagation {
     if fluff {
         Propagation::Fluff
     } else {
-        Propagation::Stem
+        wallet.push_propagation()
     }
 }
 
@@ -3113,6 +3205,45 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn fluff_is_refused_for_a_send_whose_answer_comes_later() {
+        for transport in [FILE, TRANSPORT_ID] {
+            let refused = refuse_fluff_without_answer(transport, true);
+            assert!(
+                matches!(&refused, Err(CliError::Arguments(text)) if text.starts_with("--fluff")),
+                "{transport}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fluff_passes_where_the_answer_comes_back_in_the_command() {
+        for transport in [
+            lepic_methods::http::TRANSPORT_ID,
+            lepic_methods::tor::TRANSPORT_ID,
+        ] {
+            assert!(
+                refuse_fluff_without_answer(transport, true).is_ok(),
+                "{transport}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_fluff_passes_everywhere() {
+        for transport in [
+            FILE,
+            TRANSPORT_ID,
+            lepic_methods::http::TRANSPORT_ID,
+            lepic_methods::tor::TRANSPORT_ID,
+        ] {
+            assert!(
+                refuse_fluff_without_answer(transport, false).is_ok(),
+                "{transport}"
+            );
+        }
+    }
+
     fn with_mode(mode: u32) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
@@ -3209,11 +3340,16 @@ mod tests {
         };
         let posted = recover_report(recovery(RecoveryState::Posted, None)).unwrap();
         assert_eq!(
-            (posted.tx_id, posted.recovery_tx_id, posted.state.as_str()),
-            (3, 8, "posted")
+            (
+                posted.tx_id,
+                posted.outcome.as_str(),
+                posted.recovery_tx_id,
+                posted.state.as_deref()
+            ),
+            (3, "recovering", Some(8), Some("posted"))
         );
         let confirming = recover_report(recovery(RecoveryState::Confirming, None)).unwrap();
-        assert_eq!(confirming.state, "confirming");
+        assert_eq!(confirming.state.as_deref(), Some("confirming"));
         let refused =
             recover_report(recovery(RecoveryState::Failed, Some("fee too low"))).unwrap_err();
         assert_eq!(refused.kind(), crate::exit::ErrorKind::Rejected);

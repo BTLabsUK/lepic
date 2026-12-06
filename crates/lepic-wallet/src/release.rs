@@ -22,7 +22,7 @@ use lepic_store::{
     StoreError, TransactionEntry, TxDirection, TxId, TxState, TxWatch, WalletStore,
     WatchPhase as StoredPhase, WatchedOutput,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::chain;
 use crate::codecs;
@@ -31,11 +31,10 @@ use crate::lifecycle::Session;
 use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::recover::end_for_mined_payment;
-use crate::refresh::{RefreshError, balance_height, stored_slate, ttl_cutoff, unless_refused};
+use crate::refresh::{RefreshError, Skips, balance_height, stored_slate, ttl_cutoff};
 use crate::self_send::SELF;
 use crate::state::{StateChange, confirm_released};
 use crate::wallet::Wallet;
-use lepic_primitives::error_chain::ErrorChain;
 
 /// Blocks after a release during which a refresh still looks for the send's kernel: a week of
 /// blocks. After it, a refresh looks for the send's change outputs instead; a send with no
@@ -472,6 +471,7 @@ where
         session: &Arc<Session<S::Store>>,
         tip: Height,
         now: Timestamp,
+        skips: &mut Skips,
     ) -> Result<Vec<StateChange>, RefreshError> {
         let (height, released) = {
             let session = Arc::clone(session);
@@ -502,25 +502,28 @@ where
                 continue;
             }
             let floor = chain::kernel_floor(send.min_height, until);
-            let answer = self
+            let answer = match self
                 .ports()
                 .node
                 .get_kernel(&send.excess, Some(floor), Some(until))
-                .await;
-            let Some(kernel) = unless_refused(watched.tx_id, answer)? else {
-                continue;
+                .await
+            {
+                Ok(Some(kernel)) => chain::check_kernel_height(kernel.height, floor, until)
+                    .map(|()| Some(kernel.height))
+                    .map_err(RefreshError::from),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.into()),
             };
-            match kernel {
-                Some(kernel) => {
-                    chain::check_kernel_height(kernel.height, floor, until)?;
-                    debug!(tx_id = %watched.tx_id, height = %kernel.height, "released send found on chain");
-                    mined.push((watched, kernel.height));
+            match skips.answer([watched.tx_id], "watch", answer)? {
+                Some(Some(at)) => {
+                    debug!(tx_id = %watched.tx_id, height = %at, "released send found on chain");
+                    mined.push((watched, at));
                 }
-                None if height >= send.watched_until(window) => kernel_ended.push(watched),
-                None => {}
+                Some(None) if height >= send.watched_until(window) => kernel_ended.push(watched),
+                Some(None) | None => {}
             }
         }
-        mined.extend(self.find_late(session, late, height).await?);
+        mined.extend(self.find_late(session, late, height, skips).await?);
         let session = Arc::clone(session);
         let (changes, recoveries) = self
             .blocking(move |_, config| {
@@ -571,6 +574,7 @@ where
         session: &Arc<Session<S::Store>>,
         late: Vec<Watched>,
         height: Height,
+        skips: &mut Skips,
     ) -> Result<Vec<(Watched, Height)>, RefreshError> {
         if late.is_empty() {
             return Ok(Vec::new());
@@ -605,19 +609,17 @@ where
         let mut found = stored;
         if !asked.is_empty() {
             let request: Vec<Commitment> = asked.iter().copied().collect();
-            match self.ports().node.get_outputs(&request).await {
-                Ok(locations) => {
-                    for location in locations {
-                        // A node that reports an output above the confirmed tip is not
-                        // believed yet.
-                        if location.height <= height && asked.contains(&location.commitment) {
-                            found.insert(location.commitment, location.height);
-                        }
-                    }
-                }
-                // The rest of the refresh goes on; a later refresh asks again.
-                Err(error) => {
-                    warn!(error = %ErrorChain(&error), "outputs of ended transactions not looked up");
+            let ids: Vec<TxId> = late.iter().map(|watched| watched.tx_id).collect();
+            let answer = self.ports().node.get_outputs(&request).await;
+            // The rest of the refresh goes on; a later refresh asks again.
+            for location in skips
+                .answer(ids, "outputs", answer.map_err(RefreshError::from))?
+                .into_iter()
+                .flatten()
+            {
+                // A node that reports an output above the confirmed tip is not believed yet.
+                if location.height <= height && asked.contains(&location.commitment) {
+                    found.insert(location.commitment, location.height);
                 }
             }
         }

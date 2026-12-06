@@ -1,12 +1,11 @@
 # ADR 0020: Reference wallet and node at epic-wallet v4.1.0
 
-Status: accepted; the node pin of the interop images and `upstream.toml` is superseded by ADR 0038,
-and the node row below by ADR 0059 (`epic` `v4.1.2`)
+Status: accepted
 
 ## Context
 
 LEPIC's compatibility target is `epic-wallet` `v4.1.0`, the current public release, and the
-Epic node release that wallet links. The reference code, the golden vectors and the interop
+Epic node release the network runs. The reference code, the golden vectors and the interop
 images need one set of pins. The conformance workspace builds the reference crates from them
 (ADR 0009).
 
@@ -17,17 +16,19 @@ The reference code and the golden vectors use these public pins:
 | Upstream | Tag | Commit |
 |---|---|---|
 | `EpicCash/epic-wallet` | `v4.1.0` | `845b3fcf4df12ed0139929c62157015447a9d063` |
-| `EpicCash/epic` | `v4.1.0` | `82fa7e813dc3b9bf137b9dd523d847f4210f5ba4` |
+| `EpicCash/epic` | `v4.1.3` | `9eebde56ec2a8dfa3a5ab0ccfb474a543ae85344` |
 | `EpicCash/rust-secp256k1-zkp` | `master` | `1131a20920576413cd949e012a160561080324c1` |
 
-- The node and secp256k1-zkp commits are the ones `epic-wallet` `v4.1.0` records in its
-  `Cargo.lock`. `1131a209` descends from `42fcb29d`, the commit of the vendored wrapper
+- The secp256k1-zkp commit is the one `epic-wallet` `v4.1.0` records in its `Cargo.lock`.
+  The node is the release the network runs, not the `v4.1.0` that wallet records; the
+  conformance workspace builds the wallet against it with a `[patch]` (ADR 0059, ADR 0073).
+  `1131a209` descends from `42fcb29d`, the commit of the vendored wrapper
   (ADR 0010), and computes the same results on valid input. The product workspace keeps its
   own secp256k1-zkp pin, so the conformance workspace builds both copies, one under the
   reference crates and one under the LEPIC crates its differential tests link. Its pin test
   holds each copy to its own manifest.
-- The interop images take `epic-wallet` `v4.1.0` (`interop/pins.env`). The node of the interop
-  images and `upstream.toml`: see ADR 0038.
+- The interop images take `epic-wallet` `v4.1.0` and the same node (`interop/pins.env`), and
+  `upstream.toml` records the node commit (ADR 0073).
 - `epic-wallet` is built with Rust `1.89.0`, as its `rust-toolchain.toml` pins. The conformance
   workspace and the interop builds use the toolchains of `conformance/rust-toolchain.toml` and
   `interop/pins.env`. The Epicbox mailbox (`EPICBOX_COMMIT`) is pinned separately.

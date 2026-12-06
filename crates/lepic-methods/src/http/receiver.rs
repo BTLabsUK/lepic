@@ -187,7 +187,6 @@ pub fn refuse(error: &ReceiveError) -> Refusal {
             | WalletError::WalletSeedFile(_)
             | WalletError::Account(_)
             | WalletError::Transition(_)
-            | WalletError::PartnerPosted { .. }
             | WalletError::OnChain(_)
             | WalletError::InPool(_)
             | WalletError::ChangedDuringCancel(_)

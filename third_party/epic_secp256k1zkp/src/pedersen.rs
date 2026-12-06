@@ -30,7 +30,7 @@ use crate::aggsig::ZERO_256;
 use crate::constants;
 use crate::ffi;
 use crate::key::{self, PublicKey, SecretKey};
-use rand::{Rng, rng};
+use rand::{RngExt, rng};
 use serde::{de, ser};
 
 const MAX_WIDTH: usize = 1 << 20;
@@ -1176,7 +1176,7 @@ mod tests {
     use crate::constants;
     use crate::key::{ONE_KEY, PublicKey, SecretKey, ZERO_KEY};
 
-    use rand::{Rng, rng};
+    use rand::{RngExt, rng};
 
     use crate::pedersen::tests::chrono::prelude::*;
 

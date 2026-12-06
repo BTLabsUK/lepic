@@ -1051,18 +1051,21 @@ pub(crate) fn store_s1(
     let total_change = plan.change.iter().try_fold(Amount::ZERO, |total, change| {
         total.checked_add(change.amount)
     })?;
-    let tx_id = repos.insert_transaction(&TransactionEntry {
-        account: request.account,
-        direction: TxDirection::Outgoing,
-        state: TxState::Sent,
-        slate_id: Some(slate_uuid),
-        transport: Some(storage.transport.as_str().to_owned()),
-        amount_credited: total_change,
-        amount_debited: selection.total,
-        fee: Some(selection.fee),
-        created_at: storage.now,
-        updated_at: storage.now,
-    })?;
+    let tx_id = crate::state::insert_entry(
+        repos,
+        &TransactionEntry {
+            account: request.account,
+            direction: TxDirection::Outgoing,
+            state: TxState::Sent,
+            slate_id: Some(slate_uuid),
+            transport: Some(storage.transport.as_str().to_owned()),
+            amount_credited: total_change,
+            amount_debited: selection.total,
+            fee: Some(selection.fee),
+            created_at: storage.now,
+            updated_at: storage.now,
+        },
+    )?;
     record_local_cutoff(repos, tx_id, local_cutoff)?;
     for input in &plan.inputs {
         repos.put_output(&OutputRecord {
@@ -1218,7 +1221,9 @@ fn record_undelivered(
     Ok(repos.update_outbox(delivered.id, &delivered.entry)?)
 }
 
-/// The slate id of `tx_id` while it is a send waiting for its answer.
+/// The slate id of `tx_id` while it is a send waiting for its answer. A payment the user started
+/// spending back ([`Wallet::recover`]) waits for nothing: it is not handed out again, even
+/// once its recovery failed.
 fn waiting_send(repos: &dyn Repositories, tx_id: TxId) -> Result<Uuid, SendError> {
     let entry = repos
         .transaction(tx_id)?
@@ -1228,6 +1233,9 @@ fn waiting_send(repos: &dyn Repositories, tx_id: TxId) -> Result<Uuid, SendError
     else {
         return Err(SendError::NotResendable { tx_id });
     };
+    if repos.recovery(tx_id)?.is_some() {
+        return Err(SendError::NotResendable { tx_id });
+    }
     Ok(slate_uuid)
 }
 
@@ -1594,11 +1602,11 @@ where
     /// names for its key.
     ///
     /// Fails with [`SendError::Wallet`] carrying [`WalletError::UnknownTransaction`],
-    /// [`SendError::NotResendable`] when the
-    /// transaction is not an outgoing one in state `sent`, [`SendError::PayeeMismatch`] when the
-    /// payment of a parked invoice would go anywhere but its sender's allowed address over
-    /// Epicbox, the transport errors of [`Wallet::send`], or [`SendError::Undelivered`] when
-    /// the transport fails again.
+    /// [`SendError::NotResendable`] when the transaction is not an outgoing one in state `sent`
+    /// or is a payment the user started spending back with [`Wallet::recover`],
+    /// [`SendError::PayeeMismatch`] when the payment of a parked invoice would go anywhere but
+    /// its sender's allowed address over Epicbox, the transport errors of [`Wallet::send`], or
+    /// [`SendError::Undelivered`] when the transport fails again.
     #[instrument(skip_all, fields(
         wallet = %self.config().name,
         transport = %method.id(),

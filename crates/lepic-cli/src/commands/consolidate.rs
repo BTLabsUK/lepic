@@ -3,7 +3,6 @@
 
 use std::num::NonZeroUsize;
 
-use lepic_node::Propagation;
 use lepic_store::AccountIndex;
 use lepic_wallet::selection::{
     Commitment, SelectionOptions, SelfInputs, SelfOutputs, SelfSendRequest,
@@ -42,9 +41,10 @@ impl<H: Host> Run<'_, H> {
                 None,
             )));
         }
+        let propagation = super::propagation(&opened.wallet, args.fluff.fluff);
         let sent = opened
             .wallet
-            .send_to_self_as(options, request, Propagation::Fluff, slate_id)
+            .send_to_self_as(options, request, propagation, slate_id)
             .await;
         let sent = match sent.map_err(CliError::from) {
             // A consolidation of the account under the same slate id ran before, or at the

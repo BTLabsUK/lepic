@@ -55,7 +55,7 @@ impl OwnerTls {
             certificate.pem().as_bytes(),
         )
         .map_err(CliError::io("write api-tls.pem"))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(ListedClients {
             data_dir: data_dir.to_owned(),
             algorithms: provider.signature_verification_algorithms,

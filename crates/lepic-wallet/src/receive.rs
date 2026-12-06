@@ -868,18 +868,21 @@ fn store_response(
 ) -> Result<TxId, ReceiveError> {
     let slate = &response.slate;
     let slate_id = Uuid::from_bytes(*slate.id().as_bytes());
-    let tx_id = repos.insert_transaction(&TransactionEntry {
-        account: response.account,
-        direction: TxDirection::Incoming,
-        state: TxState::Received,
-        slate_id: Some(slate_id),
-        transport: Some(transport.as_str().to_owned()),
-        amount_credited: slate.amount(),
-        amount_debited: lepic_primitives::amount::Amount::ZERO,
-        fee: None,
-        created_at: now,
-        updated_at: now,
-    })?;
+    let tx_id = crate::state::insert_entry(
+        repos,
+        &TransactionEntry {
+            account: response.account,
+            direction: TxDirection::Incoming,
+            state: TxState::Received,
+            slate_id: Some(slate_id),
+            transport: Some(transport.as_str().to_owned()),
+            amount_credited: slate.amount(),
+            amount_debited: lepic_primitives::amount::Amount::ZERO,
+            fee: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )?;
     repos.insert_output(&OutputRecord {
         id: response.output.identifier(),
         key_id: KeyId(response.key_id.to_bytes()),

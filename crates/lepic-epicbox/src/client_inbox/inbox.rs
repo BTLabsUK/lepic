@@ -187,7 +187,9 @@ impl InboxState {
             ConnectionState::Stopped | ConnectionState::Drained => Some(Ok(None)),
             ConnectionState::Failed => Some(Err(ClientError::Ended)),
             ConnectionState::Subscribed if !self.expecting => Some(Ok(None)),
-            ConnectionState::Waiting { .. } if mode == Mode::Listen => Some(Ok(None)),
+            ConnectionState::Waiting { .. } | ConnectionState::Paused if mode == Mode::Listen => {
+                Some(Ok(None))
+            }
             _ => None,
         }
     }

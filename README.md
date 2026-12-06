@@ -78,8 +78,8 @@ Formats: [protocols](docs/protocols/README.md). Settings: [configuration](docs/c
 
 LEPIC reimplements the transaction, key and slate logic of the Epic node and `epic-wallet` instead
 of linking their code. The reference releases are `epic-wallet` `v4.1.0`
-([ADR 0020](docs/adr/0020-reference-epic-wallet-4-1.md)) and the Epic node `v4.1.2`
-([ADR 0038](docs/adr/0038-reference-node-4-1-2.md)), at exact commits.
+([ADR 0020](docs/adr/0020-reference-epic-wallet-4-1.md)) and the Epic node `v4.1.3`
+([ADR 0073](docs/adr/0073-interop-and-conformance-node-4-1-3.md)), at exact commits.
 
 - [`upstream.toml`](upstream.toml) records the upstream files each ported module follows.
   `cargo xtask upstream-drift` lists upstream commits to those files after the recorded ones.

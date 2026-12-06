@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::error::WalletError;
 use crate::ports::{SecretVault, StoreOpener};
+use crate::refresh::CancelOutcome;
 use crate::state::is_final;
 use crate::wallet::Wallet;
 use lepic_primitives::error_chain::ErrorChain;
@@ -251,13 +252,14 @@ where
     /// method this wallet does not hold, asks nothing, and a relay that cannot be reached, that
     /// answers with an error or that cannot cancel is logged.
     ///
-    /// Fails as [`Wallet::cancel`] fails.
+    /// Answers what the local cancel did, and fails, as [`Wallet::cancel`] does.
     #[instrument(skip_all, fields(wallet = %self.config().name, tx_id = %tx_id))]
-    pub async fn cancel_with_relay(&self, tx_id: TxId) -> Result<(), WalletError> {
-        if self.cancel_inner(tx_id).await? {
+    pub async fn cancel_with_relay(&self, tx_id: TxId) -> Result<CancelOutcome, WalletError> {
+        let outcome = self.cancel_inner(tx_id).await?;
+        if outcome != CancelOutcome::AlreadyCancelled {
             self.end_on_relay(tx_id).await;
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// Cancels the transaction `tx_id`, which this wallet just ended, on the relay it is filed

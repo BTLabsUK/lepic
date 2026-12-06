@@ -229,8 +229,8 @@ fn engine(error: &WalletError) -> Option<&'static str> {
         | WalletError::Account(_)
         | WalletError::UnknownTransaction(_)
         | WalletError::Transition(_)
+        | WalletError::NeedsSpendBack(_)
         | WalletError::MinimumConfirmationsOutOfRange { .. }
-        | WalletError::PartnerPosted { .. }
         | WalletError::InvalidListing => "invalid_argument",
         WalletError::WalletExists => "wallet_already_exists",
         WalletError::NoWallet => "wallet_not_found",
@@ -241,7 +241,9 @@ fn engine(error: &WalletError) -> Option<&'static str> {
         WalletError::Mnemonic(_) => "invalid_mnemonic",
         WalletError::Store(error) => store(error),
         WalletError::SecretVault(_) | WalletError::SecretStore(_) => "secret_store",
-        WalletError::Implausible(_) | WalletError::Node(_) => "node_unreachable",
+        WalletError::Implausible(_) | WalletError::Node(_) | WalletError::PoolUnread { .. } => {
+            "node_unreachable"
+        }
         WalletError::RestoreScanRequired => "restore_scan_required",
         WalletError::ChangedDuringCancel(_) => "changed_during_cancel",
         WalletError::OnChain(_) => "on_chain",

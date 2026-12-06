@@ -8,6 +8,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use lepic_epicbox::pause::Switch;
 use lepic_epicbox::sessions::{Owner, PushedConfig, SessionEvent};
 use lepic_epicbox::{MuxOptions, MuxState};
 use lepic_methods::epicbox::Epicbox;
@@ -120,18 +121,28 @@ impl Session {
     }
 
     /// One tick of the delivery layer in the mode the app set, `Online` when it set none, after
-    /// any tick under way. `Online` first points the contacts sessions at their group. Fails
-    /// with `ContactsOffline` before connecting, as the mode says, and with
-    /// `Unsupported` when no relay is configured.
+    /// any tick under way. `Online` first points the contacts sessions at their group, and with
+    /// `Open` or `Pull` (open, unlock, resume or pull to refresh) wakes the push sessions,
+    /// ending a rest; the loop's `Foreground` tick and a `Push` keep it. Fails with
+    /// `ContactsOffline` before connecting, as the mode says, and with `Unsupported` when no
+    /// relay is configured. A tick that starts while the app paused the network does nothing
+    /// and reports nothing done; one already running finishes.
     pub(crate) async fn delivery_tick(
         &self,
         trigger: CollectTrigger,
     ) -> Result<CollectReport, WalletError> {
         let _tick = self.delivery.tick.lock().await;
+        if self.network_paused() {
+            return Ok(CollectReport::default());
+        }
         let mode = lock(&self.delivery.mode).unwrap_or(ContactRelayMode::Online);
         let relays = self.contact_relays(mode)?;
         if mode == ContactRelayMode::Online {
-            self.point_contacts_sessions(&self.epicbox()?);
+            let epicbox = self.epicbox()?;
+            self.point_contacts_sessions(&epicbox);
+            if matches!(trigger, CollectTrigger::Open | CollectTrigger::Pull) {
+                epicbox.pushed().wake();
+            }
         }
         Ok(self
             .engine
@@ -168,14 +179,16 @@ impl Session {
         *lock(&self.delivery.group) = config.group;
     }
 
-    /// The contacts sessions' config: their own group while tor runs; without tor, the group
-    /// of the listener when it reads through a session, else the shared group.
+    /// The contacts sessions' config: their own group while the relay goes through tor;
+    /// without tor, the group of the listener when it reads through a session, else the shared
+    /// group. The route is set from the open, before tor runs, so the first tick picks the
+    /// group the sessions keep and no socket is opened for a group they leave.
     fn contacts_config(&self) -> PushedConfig {
         #[cfg(feature = "tor")]
-        if self.tor_running() {
+        if self.relay_through_tor() {
             return PushedConfig {
                 group: CONTACTS_GROUP.to_owned(),
-                options: MuxOptions::default(),
+                options: MuxOptions::default().with_rest_unreachable(true),
             };
         }
         // Read before `listen_via`, in the order a listener claim takes them.
@@ -188,11 +201,11 @@ impl Session {
         via.map_or_else(
             || PushedConfig {
                 group: SHARED_GROUP.to_owned(),
-                options: MuxOptions::default(),
+                options: MuxOptions::default().with_rest_unreachable(true),
             },
             |via| PushedConfig {
                 group: via.group,
-                options: via.options,
+                options: via.options.with_rest_unreachable(true),
             },
         )
     }
@@ -214,18 +227,22 @@ fn push_due(collected: Instant) -> Instant {
 /// with `Open`, the others with `Foreground` at the tuned interval. A push runs a tick with
 /// `Push` [`PUSH_FLOOR`] after the last one ended, and so do a tick that completed a pairing,
 /// which claims the new contact's mailboxes, and a relay switch, which moves the watch of the
-/// sessions to the new relay and claims the mailboxes there. Holds the session only for a tick.
+/// sessions to the new relay and claims the mailboxes there. No tick runs while the app paused
+/// the network, and one runs when it resumes. Holds the session only for a tick.
 /// When the future drops and the app wants no loop, it lets go of the contacts' push sessions.
 async fn run(session: Weak<Session>) {
     let _release = ReleaseOnDrop(Weak::clone(&session));
-    let Some((mut switched, mut boosted, base, group)) = session.upgrade().map(|session| {
-        (
-            session.pushed.epoch.subscribe(),
-            session.boosts().changed(),
-            session.tuning.collect_every(),
-            Arc::clone(&session.delivery.group),
-        )
-    }) else {
+    let Some((mut switched, mut boosted, base, group, mut pause)) =
+        session.upgrade().map(|session| {
+            (
+                session.pushed.epoch.subscribe(),
+                session.boosts().changed(),
+                session.tuning.collect_every(),
+                Arc::clone(&session.delivery.group),
+                session.net_pause.watch(),
+            )
+        })
+    else {
         return;
     };
     let wake = Arc::new(Notify::new());
@@ -240,8 +257,10 @@ async fn run(session: Weak<Session>) {
         let follow = follow_pushes(epicbox, Arc::clone(&group), Arc::clone(&wake));
         tokio::pin!(follow);
         loop {
+            // A peek, so a pause and resume during a tick still end `switched` below.
+            let running = pause.peek() == Switch::Running;
             tokio::select! {
-                () = tokio::time::sleep_until(next) => {
+                () = tokio::time::sleep_until(next), if running => {
                     let Some(held) = session.upgrade() else {
                         return;
                     };
@@ -280,6 +299,14 @@ async fn run(session: Weak<Session>) {
                     }
                     next = next.min(push_due(collected));
                     break;
+                }
+                () = pause.switched() => {
+                    // A pause holds the tick that this makes due; a resume or a reconnect runs
+                    // it, as the sessions dial again.
+                    if trigger != CollectTrigger::Open {
+                        trigger = CollectTrigger::Push;
+                    }
+                    next = next.min(push_due(collected));
                 }
                 () = &mut follow => {}
             }

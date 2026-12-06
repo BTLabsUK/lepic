@@ -96,8 +96,9 @@ LEPIC matches the formats of the reference wallet and node. Each note describes 
 - [epic-wallet database](compat/epic-wallet-db.md): importing a reference wallet's history.
 - [App data files](compat/wfeh.md): the `WFEH` file format.
 - [The secp256k1-zkp fork](compat/secp256k1-zkp-fork.md).
-- Upstream releases [4.1.0](compat/upstream-4.1.0-review.md) and
-  [4.1.2](compat/upstream-4.1.2-review.md): what LEPIC takes from each.
+- Upstream releases [4.1.0](compat/upstream-4.1.0-review.md),
+  [4.1.2](compat/upstream-4.1.2-review.md) and [4.1.3](compat/upstream-4.1.3-review.md): what
+  LEPIC takes from each.
 
 ## Working on LEPIC
 

@@ -6,7 +6,7 @@ strictly and checked against the request that was made before the engine sees it
 
 ## Where it fits
 
-- Depends on `lepic-crypto` and `lepic-primitives`, and on hyper, rustls (ring provider) and
+- Depends on `lepic-crypto` and `lepic-primitives`, and on hyper, rustls (aws-lc-rs provider) and
   Tokio for the HTTP transport (ADR 0006).
 - Used by `lepic-wallet`, `lepic-methods`, `lepic-wallet-contacts`, `lepic-cli` and `lepic-ffi`.
 - Feature `mock`: `MockNode`, an in-memory node for engine, CLI and binding tests.

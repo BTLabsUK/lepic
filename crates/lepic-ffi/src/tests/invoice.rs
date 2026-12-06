@@ -10,7 +10,9 @@ use crate::api::error::WalletErrorKind;
 use crate::api::runtime::LepicRuntime;
 use crate::api::secret_store::AppSecretStore;
 use crate::api::testing::MockChain;
-use crate::api::types::{Chain, SlateStage, TxDirection, TxFlow, TxStatus, WalletConfig};
+use crate::api::types::{
+    Chain, Propagation, SlateStage, TxDirection, TxFlow, TxStatus, WalletConfig,
+};
 use crate::api::wallet::{EpicWallet, inspect_slate};
 
 const EPIC: u64 = 100_000_000;
@@ -78,6 +80,17 @@ impl World {
         wallet.session().scan_to_tip().await;
         wallet
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pushes_by_stem_until_the_app_sets_fluff() {
+    let mut world = World::new();
+    let wallet = world.wallet().await;
+    assert_eq!(wallet.push_propagation(), Propagation::Stem);
+    wallet.set_push_propagation(Propagation::Fluff);
+    assert_eq!(wallet.push_propagation(), Propagation::Fluff);
+    wallet.set_push_propagation(Propagation::Stem);
+    assert_eq!(wallet.push_propagation(), Propagation::Stem);
 }
 
 /// `json` with its amount replaced, in the form the slate gives it.
@@ -288,10 +301,14 @@ async fn an_unpaid_invoice_by_file_is_withdrawn_and_a_late_payment_refused() {
         WalletErrorKind::InvalidArgument
     );
     assert_eq!(world.chain.pushed_count(), 0);
-    ben.cancel_transaction(paid.tx_id).await.unwrap();
+    // Ben signed the payment, so only a spend back ends it on his side.
+    assert_eq!(
+        kind(ben.cancel_transaction(paid.tx_id).await),
+        WalletErrorKind::NeedsSpendBack
+    );
     assert_eq!(
         ben.transaction(paid.tx_id).await.unwrap().status,
-        TxStatus::Cancelled
+        TxStatus::Sent
     );
 
     assert_eq!(

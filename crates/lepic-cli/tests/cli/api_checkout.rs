@@ -424,6 +424,7 @@ fn a_failed_cancel_leaves_the_request_unrefused() {
         .find(|tx| tx["slate_id"] == slate.as_str())
         .map(|tx| tx["tx_id"].to_string())
         .unwrap();
+    later.clock.advance(support::PAST_STEM_WINDOW);
     shop.run(&later, &["tx", "cancel", "--local-only", &tx_id])
         .ok();
     serving(later, &shop, |socket, _| {

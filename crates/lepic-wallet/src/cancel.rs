@@ -5,10 +5,11 @@
 
 //! Cancelling a transaction that is not confirmed, as `epic-wallet`'s `cancel_tx` does: its
 //! unconfirmed outputs are dropped, the inputs it locked become spendable again, and its private
-//! context and pending deliveries are dropped with it. A posted transaction is not cancelled, nor
-//! is one the peer may complete without this wallet whose kernel the node's chain or pool
-//! already holds. Such a transaction stays watched after the cancel, so a refresh confirms it
-//! and restores its outputs if the peer still completes it.
+//! context and pending deliveries are dropped with it. A send that left the wallet, posted, pushed
+//! to the node or a paid invoice, is not cancelled, nor is one the peer may complete without this
+//! wallet whose kernel the node's chain or pool already holds. Such a transaction stays watched
+//! after the cancel, so a refresh confirms it and restores its outputs if the peer still completes
+//! it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -17,23 +18,24 @@ use jiff::Timestamp;
 use lepic_crypto::Commitment;
 use lepic_node::{NodeApi, NodeError};
 use lepic_primitives::amount::Height;
+use lepic_primitives::error_chain::ErrorChain;
 use lepic_slate::registry::CodecRegistry;
 use lepic_store::{
-    OutboxStatus, OutputRecord, OutputStatus, ParticipantId, Repositories, StoreError,
+    OutboxStatus, OutputRecord, OutputStatus, ParticipantId, Repositories, SlateStage, StoreError,
     StoredTransaction, TransactionEntry, TxDirection, TxId, TxState, WalletStore,
 };
 use tracing::{debug, info, instrument};
 
-use crate::chain;
 use crate::codecs;
 use crate::error::WalletError;
 use crate::ports::{SecretVault, StoreOpener};
+use crate::post_retry::refused_every_time;
 use crate::recover::{check_no_recovery, open_recovery};
-use crate::refresh::{forget_receive_seen, pending_kernel};
+use crate::refresh::{CancelOutcome, Resolved, forget_receive_seen, pending_kernel, wallet_error};
 use crate::release::record_watch;
 use crate::self_send::SELF;
 use crate::send::SENDER_CONTEXT;
-use crate::state::{InvalidTransition, StateChange, apply_transition, check_transition, is_final};
+use crate::state::{StateChange, apply_transition, check_transition, is_final};
 use crate::wallet::Wallet;
 
 /// The private context of the party that adds only an output, under the participant id
@@ -58,38 +60,53 @@ where
     /// whose answer was finalized here, a `cancelled` one; a failure to send either is logged
     /// and not returned.
     ///
+    /// The chain decides first, as a refresh decides ([`Wallet::resolve_payment`]): a payment
+    /// whose kernel the chain holds is confirmed and the cancel fails with
+    /// [`WalletError::OnChain`]; one another wallet on the phrase spent an input of, whose
+    /// kernel neither the node's pool nor its chain holds, is closed and the cancel returns
+    /// [`CancelOutcome::SpentElsewhere`]; one whose kernel the pool holds fails with
+    /// [`WalletError::InPool`]. A send that left the wallet ([`left_the_wallet`]), posted,
+    /// finalized with a push the node did not refuse, or a payment of an invoice this wallet
+    /// signed (its I2 stored), is not cancelled, since it may still be mined: the cancel fails
+    /// with [`WalletError::NeedsSpendBack`], and [`Wallet::recover`] spends its inputs back. A
+    /// finalized send never pushed, or refused at every push, is cancelled, its kernel
+    /// watched. An invoice payment not yet signed, and an invoice this wallet issued, are
+    /// cancelled. The two entries of a send to the wallet itself are one
+    /// payment here: a cancel of either fails with [`WalletError::NeedsSpendBack`], naming the
+    /// outgoing entry, when that one left the wallet.
+    ///
     /// The peer may complete a transaction without this wallet once it holds this wallet's
     /// signature: a finalized one, whose post may have reached the node even though it failed,
-    /// an invoice payment once its I2 exists, and a received payment once its S2 exists. Its
-    /// kernel is looked up first, in the node's transaction pool and then in its chain up to
-    /// the node's tip, which must be plausible; the node must be reachable to cancel one. The
-    /// pool comes first, so a transaction that leaves the pool for a block between the two
-    /// lookups is found by the second. A posted transaction, which includes one the node's
-    /// pool answered it already holds, counts as on chain and is not cancelled. After the
+    /// and a received payment once its S2 exists. Its
+    /// kernel is looked up in the node's transaction pool and then in its chain up to the
+    /// node's tip, which must be plausible; the node must be reachable to cancel one. After the
     /// cancel, a refresh up to [`crate::release::ENDED_RECEIVE_WATCH_BLOCKS`] past that tip for
     /// a received payment, [`crate::release::RELEASED_WATCH_BLOCKS`] for a send, still looks the
     /// kernel up, and after that asks the node for the outputs the cancel dropped, with no end:
     /// either found confirms the transaction and stores those outputs as unspent
-    /// ([`Wallet::refresh`]).
+    /// ([`Wallet::refresh`]). A payment nobody else can complete is cancelled even when the
+    /// node cannot be asked.
     ///
-    /// Fails with [`WalletError::Locked`], [`WalletError::UnknownTransaction`],
-    /// [`WalletError::Transition`] when the transaction is posted, confirmed or expired,
-    /// [`WalletError::PartnerPosted`] when the other entry of a send to the wallet itself is
-    /// posted, [`WalletError::RecoveryOpen`] while the payment or the recovery it belongs to
-    /// is being recovered,
+    /// Returns [`CancelOutcome::Cancelled`], [`CancelOutcome::AlreadyCancelled`] when it was
+    /// cancelled already, or [`CancelOutcome::SpentElsewhere`]. Fails with
+    /// [`WalletError::Locked`], [`WalletError::UnknownTransaction`],
+    /// [`WalletError::NeedsSpendBack`] when the send, or the send to the wallet itself the entry
+    /// belongs to, left the wallet, [`WalletError::Transition`] when it is confirmed or expired,
+    /// [`WalletError::RecoveryOpen`] while the payment or the recovery it belongs to is being
+    /// recovered,
     /// [`WalletError::OnChain`] when the node's chain holds the kernel, [`WalletError::InPool`]
     /// when the node's pool holds it, [`WalletError::Node`] or [`WalletError::Implausible`]
     /// when the node cannot be asked, and [`WalletError::ChangedDuringCancel`] when another
     /// operation moved the transaction on after its state was read; cancelling again then
     /// decides from the new state.
     #[instrument(skip_all, fields(wallet = %self.config().name, tx_id = %tx_id))]
-    pub async fn cancel(&self, tx_id: TxId) -> Result<(), WalletError> {
-        self.cancel_inner(tx_id).await.map(|_| ())
+    pub async fn cancel(&self, tx_id: TxId) -> Result<CancelOutcome, WalletError> {
+        self.cancel_inner(tx_id).await
     }
 
-    /// Cancels as [`Wallet::cancel`] does and returns whether the transaction changed: `false`
-    /// when it was cancelled already. Sends the peer its `withdrawn` or `cancelled` notice.
-    pub(crate) async fn cancel_inner(&self, tx_id: TxId) -> Result<bool, WalletError> {
+    /// Cancels as [`Wallet::cancel`] does. Sends the peer its `withdrawn` or `cancelled`
+    /// notice.
+    pub(crate) async fn cancel_inner(&self, tx_id: TxId) -> Result<CancelOutcome, WalletError> {
         let session = self.session()?;
         let posting = self.posting_turn().await;
         let codecs = codecs::legacy(self.config().network.params().default_base_fee());
@@ -102,53 +119,51 @@ where
             })
             .await?
         };
-        let mut watch = None;
-        if let Some((excess, min_height)) = lookup {
-            let node = &self.ports().node;
-            // The pool is asked before the chain: a transaction that leaves the pool for a
-            // block between the two lookups is then found by the second.
-            let pooled = pool_holds(node, &excess).await.map_err(WalletError::Node)?;
-            if pooled {
-                debug!("kernel found in the node pool");
-                return Err(WalletError::InPool(tx_id));
+        // The chain decides first. Without a kernel nobody else can complete the payment, so a
+        // node that cannot be asked does not stop its cancel.
+        let resolved = match self.resolve_payment(tx_id).await {
+            Ok(resolved) => resolved,
+            Err(error) if lookup.is_some() => return Err(wallet_error(error)),
+            Err(error) => {
+                debug!(error = %ErrorChain(&error), "chain not asked before the cancel");
+                Resolved::Open { watch: None }
             }
-            let tip = node.get_tip().await.map_err(WalletError::Node)?.height;
-            self.check_plausible_tip(&session, tip).await?;
-            let floor = chain::kernel_floor(min_height, tip);
-            let kernel = node
-                .get_kernel(&excess, Some(floor), Some(tip))
-                .await
-                .map_err(WalletError::Node)?;
-            if let Some(kernel) = kernel {
-                debug!(height = %kernel.height, "kernel found on chain");
-                return Err(WalletError::OnChain(tx_id));
+        };
+        let (outcome, watch) = match resolved {
+            Resolved::OnChain => return Err(WalletError::OnChain(tx_id)),
+            Resolved::InPool => return Err(WalletError::InPool(tx_id)),
+            Resolved::SpentElsewhere => (CancelOutcome::SpentElsewhere, None),
+            Resolved::Open { watch } => {
+                let watch = watch.map(|(excess, min_height, ended_at)| Watch {
+                    excess,
+                    min_height,
+                    ended_at,
+                });
+                (CancelOutcome::Cancelled, watch)
             }
-            watch = Some(Watch {
-                excess,
-                min_height: floor,
-                ended_at: tip,
-            });
+        };
+        if outcome == CancelOutcome::Cancelled {
+            let changes = self
+                .blocking(move |ports, _| {
+                    let now = ports.clock.now();
+                    session
+                        .store
+                        .write(|repos| cancel_transaction(repos, tx_id, observed, watch, now))
+                })
+                .await?;
+            if changes.is_empty() {
+                debug!("transaction already cancelled");
+                return Ok(CancelOutcome::AlreadyCancelled);
+            }
+            info!("transaction cancelled");
+            for change in changes {
+                self.emit(change.into());
+            }
         }
-        let changes = self
-            .blocking(move |ports, _| {
-                let now = ports.clock.now();
-                session
-                    .store
-                    .write(|repos| cancel_transaction(repos, tx_id, observed, watch, now))
-            })
-            .await?;
         drop(posting);
-        if changes.is_empty() {
-            debug!("transaction already cancelled");
-            return Ok(false);
-        }
-        info!("transaction cancelled");
-        for change in changes {
-            self.emit(change.into());
-        }
         let _ = self.notify_withdrawn(tx_id).await;
         let _ = self.notify_cancelled(tx_id, true).await;
-        Ok(true)
+        Ok(outcome)
     }
 }
 
@@ -208,15 +223,11 @@ fn cancel_transaction(
     let entry = repos
         .transaction(tx_id)?
         .ok_or(WalletError::UnknownTransaction(tx_id))?;
-    // A posted transaction may still be mined, so releasing its inputs and dropping its change
-    // would show funds the chain may already have spent. Upstream refuses it as well once the
-    // mempool has seen it.
-    if entry.state == TxState::Posted {
-        return Err(InvalidTransition {
-            from: TxState::Posted,
-            to: TxState::Cancelled,
-        }
-        .into());
+    // A send that left the wallet may still be mined, so releasing its inputs and dropping its
+    // change would show funds the chain may already have spent. Upstream refuses it as well
+    // once the mempool has seen it.
+    if left_the_wallet(repos, tx_id, &entry)? {
+        return Err(WalletError::NeedsSpendBack(tx_id));
     }
     if check_transition(tx_id, entry.state, TxState::Cancelled)?.is_none() {
         return Ok(Vec::new());
@@ -226,7 +237,9 @@ fn cancel_transaction(
     }
     check_no_recovery(repos, tx_id)?;
     let partner = self_send_partner(repos, &entry)?;
-    check_partner(tx_id, partner.as_ref())?;
+    if let Some(send) = partner_left(repos, tx_id, &entry, partner.as_ref())? {
+        return Err(WalletError::NeedsSpendBack(send));
+    }
     if let Some(watch) = watch {
         record_watch(repos, tx_id, watch.excess, watch.min_height, watch.ended_at)?;
     }
@@ -248,7 +261,7 @@ fn cancel_transaction(
 pub(crate) fn self_send_partner(
     repos: &dyn Repositories,
     entry: &TransactionEntry,
-) -> Result<Option<StoredTransaction>, WalletError> {
+) -> Result<Option<StoredTransaction>, StoreError> {
     let is_self = entry.transport.as_deref() == Some(SELF.as_str());
     let Some(slate_id) = entry.slate_id.filter(|_| is_self) else {
         return Ok(None);
@@ -263,21 +276,79 @@ pub(crate) fn self_send_partner(
         }))
 }
 
-/// Refuses to end `tx_id` while its self-send partner is posted: the chain may still spend
-/// the inputs, so neither entry is cancelled. Check it before anything is written.
-pub(crate) fn check_partner(
+/// Whether the send left the wallet: posted, finalized with a push the node may have taken,
+/// one the node accepted, left unanswered, or that has a stamp and no outcome yet
+/// ([`crate::post_retry::stamp_push`]), or a payment of an invoice this wallet signed
+/// ([`signed_invoice_payment`]). The node, or the invoice's issuer, may still complete it, so
+/// the chain may still spend its inputs: only a spend back ([`Wallet::recover`]) ends it, never
+/// a cancel. A finalized send never pushed, or refused by the node at every push
+/// ([`refused_every_time`]), is held by this wallet alone.
+pub(crate) fn left_the_wallet(
+    repos: &dyn Repositories,
     tx_id: TxId,
+    entry: &TransactionEntry,
+) -> Result<bool, StoreError> {
+    Ok(match entry.state {
+        TxState::Posted => true,
+        TxState::Finalized if entry.direction == TxDirection::Outgoing => repos
+            .node_post(tx_id)?
+            .is_some_and(|post| !refused_every_time(&post)),
+        TxState::Sent => signed_invoice_payment(repos, entry)?,
+        _ => false,
+    })
+}
+
+/// Whether `entry` is this wallet's open payment of an invoice: outgoing and sent, with the I2
+/// that carries this wallet's signature stored. The issuer can finalize and post it without
+/// this wallet.
+pub(crate) fn signed_invoice_payment(
+    repos: &dyn Repositories,
+    entry: &TransactionEntry,
+) -> Result<bool, StoreError> {
+    let Some(slate_id) = entry.slate_id else {
+        return Ok(false);
+    };
+    Ok(entry.direction == TxDirection::Outgoing
+        && entry.state == TxState::Sent
+        && repos.slate(slate_id, SlateStage::Invoice2)?.is_some())
+}
+
+/// The outgoing entry to spend back when the self-send partner of `tx_id` left the wallet
+/// ([`left_the_wallet`]): the chain may still spend the inputs, so neither entry is cancelled,
+/// and a recovery of the outgoing entry ends both. `None` when there is no partner or it is
+/// held by this wallet alone. Check it before anything is written.
+pub(crate) fn partner_left(
+    repos: &dyn Repositories,
+    tx_id: TxId,
+    entry: &TransactionEntry,
     partner: Option<&StoredTransaction>,
-) -> Result<(), WalletError> {
-    match partner {
-        Some(partner) if partner.entry.state == TxState::Posted => {
-            Err(WalletError::PartnerPosted {
-                tx_id,
-                partner: partner.id,
-            })
-        }
-        _ => Ok(()),
+) -> Result<Option<TxId>, WalletError> {
+    let Some(partner) = partner else {
+        return Ok(None);
+    };
+    if !left_the_wallet(repos, partner.id, &partner.entry)? {
+        return Ok(None);
     }
+    Ok(Some(if entry.direction == TxDirection::Incoming {
+        partner.id
+    } else {
+        tx_id
+    }))
+}
+
+/// The outgoing entry a cancel of `transaction` names when it fails with
+/// [`WalletError::NeedsSpendBack`]: the transaction itself when it left the wallet, or the
+/// outgoing entry of its send to the wallet itself when that one did, by the same checks
+/// [`cancel_transaction`] runs. `None` when a cancel does not refuse it for that.
+pub(crate) fn spend_back_target(
+    repos: &dyn Repositories,
+    transaction: &StoredTransaction,
+) -> Result<Option<TxId>, WalletError> {
+    if left_the_wallet(repos, transaction.id, &transaction.entry)? {
+        return Ok(Some(transaction.id));
+    }
+    let partner = self_send_partner(repos, &transaction.entry)?;
+    partner_left(repos, transaction.id, &transaction.entry, partner.as_ref())
 }
 
 /// Ends the other entry of a self-send with the one being cancelled: its outputs are dropped,
@@ -372,7 +443,8 @@ pub(crate) fn erase_declined_send(
 mod tests {
     use lepic_primitives::amount::Amount;
     use lepic_store::{
-        AccountIndex, AccountRecord, CONTEXT_KEY_LEN, MemoryStore, StoreKeys, TransactionEntry,
+        AccountIndex, AccountRecord, CONTEXT_KEY_LEN, MemoryStore, NodeOutcome, NodePost,
+        StoreKeys, TransactionEntry,
     };
 
     use super::*;
@@ -518,21 +590,52 @@ mod tests {
             .unwrap();
     }
 
+    /// A finalized send left the wallet unless its record shows pushes the node refused, every
+    /// one: a record that counts no push, as no writer here stores one, may hide a push too.
     #[test]
-    fn refuses_an_entry_whose_self_send_partner_is_posted_naming_the_partner() {
-        let (store, tx_id, partner) = self_send_with(TxState::Received, TxState::Posted);
+    fn a_finalized_send_left_the_wallet_unless_every_counted_push_was_refused() {
+        let (store, tx_id) = store_with(TxState::Finalized);
+        let post = |attempts, last_outcome, unreachable_once| NodePost {
+            tx_id,
+            attempts,
+            last_at: at(),
+            last_height: Height::new(10),
+            last_outcome,
+            last_error: None,
+            accepted_once: false,
+            unreachable_once,
+        };
+        let cases = [
+            (post(0, NodeOutcome::Refused, false), true),
+            // A stamp with no answer yet, as `stamp_push` stores it.
+            (post(1, NodeOutcome::Unreachable, false), true),
+            (post(2, NodeOutcome::Refused, true), true),
+            (post(2, NodeOutcome::Refused, false), false),
+        ];
+        for (post, left) in cases {
+            let answer = store
+                .write(|repos| {
+                    repos.put_node_post(&post)?;
+                    let entry = repos.transaction(tx_id)?.unwrap();
+                    left_the_wallet(repos, tx_id, &entry)
+                })
+                .unwrap();
+            assert_eq!(answer, left, "{post:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_the_incoming_entry_of_a_posted_self_send_naming_the_send_to_spend_back() {
+        let (store, send, received) = self_send_with(TxState::Posted, TxState::Received);
 
         let result =
-            store.write(|repos| cancel_transaction(repos, tx_id, TxState::Received, None, at()));
+            store.write(|repos| cancel_transaction(repos, received, TxState::Received, None, at()));
 
         assert!(
-            matches!(
-                result,
-                Err(WalletError::PartnerPosted { tx_id: id, partner: p }) if id == tx_id && p == partner
-            ),
+            matches!(result, Err(WalletError::NeedsSpendBack(id)) if id == send),
             "{result:?}"
         );
-        assert_eq!(state(&store, tx_id), TxState::Received);
-        assert_eq!(state(&store, partner), TxState::Posted);
+        assert_eq!(state(&store, received), TxState::Received);
+        assert_eq!(state(&store, send), TxState::Posted);
     }
 }

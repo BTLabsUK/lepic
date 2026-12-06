@@ -93,6 +93,10 @@ impl Session {
         false
     }
 
+    pub(crate) fn relay_through_tor(&self) -> bool {
+        false
+    }
+
     /// Accepts any list and keeps none: without tor no connection goes to an onion.
     #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn set_onion_routes(&self, _routes: Vec<OnionRoute>) -> Result<(), WalletError> {

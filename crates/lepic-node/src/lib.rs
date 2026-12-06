@@ -25,7 +25,9 @@ pub use api::{
 };
 pub use client::{CallPolicy, NodeClient, RetryPolicy, RpcTransport};
 pub use dial::{DialFuture, NodeDialer, NodeStream, connect_tcp};
-pub use error::{FieldProblem, JsonProblem, NodeError, NodeRejection, RejectionKind};
+pub use error::{
+    FieldProblem, JsonProblem, NodeError, NodeRejection, RejectionClass, RejectionKind,
+};
 pub use http::{
     HttpSettings, HttpTransport, MAX_RESPONSE_BYTES, is_loopback_host, webpki_tls_config,
 };

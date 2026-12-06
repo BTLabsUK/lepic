@@ -2134,7 +2134,7 @@ where
             &slate,
             &body,
             carried_receipt.as_ref(),
-            Propagation::Stem,
+            self.wallet.push_propagation(),
         )
         .await?;
         Ok(true)

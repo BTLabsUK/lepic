@@ -29,6 +29,7 @@ use lepic_contact::{
     Purpose, SigningKey, armor, seal,
 };
 use lepic_epicbox::{Domain, EpicboxAddress, Identity, MailboxClient, Network as RelayNetwork};
+use lepic_node::Propagation;
 use lepic_primitives::amount::Amount;
 use lepic_store::{ContactId, ContactOutboxState, MailClass, SlateStage, TxState, WalletStore};
 use lepic_wallet::Event;
@@ -752,6 +753,59 @@ fn a_withdrawal_through_the_mailbox_is_received_and_answered_through_the_outbox(
     assert_eq!(world.tx_state(&world.payer, sent.tx_id), TxState::Posted);
 }
 
+/// The issuer pushes the paid invoice it finalizes as it arrives as the host chose.
+#[test]
+fn a_paid_contact_invoice_is_pushed_as_the_issuer_chose() {
+    let world = World::new();
+    let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+    world.issuer.wallet.set_push_propagation(Propagation::Fluff);
+    let issued = world.invoice_contact(shop_side, "deposit-17");
+    world.collect(&world.payer);
+    world.pay_contact(&issued);
+
+    world.collect(&world.issuer);
+
+    assert_eq!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
+    assert_eq!(world.node.pushed_propagations(), [Propagation::Fluff]);
+}
+
+/// The sender pushes the payment it finalizes as the contact's answer arrives as it chose.
+#[test]
+fn a_contact_answer_is_pushed_as_the_sender_chose() {
+    let world = World::new();
+    let (_, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    world.payer.wallet.set_push_propagation(Propagation::Fluff);
+    let sent = world
+        .block_on(world.payer.wallet.send(
+            &crate::support::file(),
+            SendRequest {
+                minimum_confirmations: 1,
+                strategy: SelectionStrategy::Smallest,
+                ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
+            },
+            Delivery::Export {
+                to: lepic_transport::transport::Location::File(
+                    tempfile::tempdir().unwrap().keep().join("s1.tx"),
+                ),
+            },
+        ))
+        .unwrap();
+    world
+        .block_on(world.payer.wallet.contact_book().contact_post_slate(
+            &relays(&world.payer),
+            ben_side,
+            sent.tx_id,
+            Some(Purpose::Withdrawal),
+        ))
+        .unwrap();
+    world.collect(&world.issuer);
+
+    world.collect(&world.payer);
+
+    assert_eq!(world.tx_state(&world.payer, sent.tx_id), TxState::Posted);
+    assert_eq!(world.node.pushed_propagations(), [Propagation::Fluff]);
+}
+
 /// A wallet that refuses payments nobody asked for (ADR 0045) receives nothing from a contact's
 /// S1 and answers with a sealed `declined`. The send never happened: the sender erases it, frees
 /// its inputs, raises one event and tells no one.
@@ -970,6 +1024,59 @@ fn a_decline_for_a_send_under_an_open_recovery_changes_nothing() {
         .block_on(world.payer.wallet.send_declined_at(slate_id))
         .unwrap();
     assert!(declined.is_none(), "nothing is recorded");
+}
+
+/// A paid contact invoice the payer spends back is handed to nobody: its queued answer is not
+/// posted once the relay takes mail again, and "Send again" refuses it.
+#[test]
+fn a_contact_invoice_payment_spent_back_is_not_delivered() {
+    let world = World::new();
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world.invoice_contact(shop_side, "spent-back");
+    world.collect(&world.payer);
+    world.relay.set_refusing(true);
+    let paid = world.pay_contact(&issued);
+    let entry = |world: &World| {
+        world
+            .block_on(world.payer.wallet.contact_book().contact_outbox(ben_side))
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(entry(&world).state, ContactOutboxState::Queued);
+
+    let recovery = world
+        .block_on(world.payer.wallet.recover(paid.tx_id))
+        .unwrap();
+    crate::recover::recovering(recovery);
+    world.relay.set_refusing(false);
+    world.payer.clock.advance(Duration::from_secs(31));
+    let report = world
+        .block_on(
+            world
+                .payer
+                .wallet
+                .contact_book()
+                .contacts_outbox_deliver(&relays(&world.payer)),
+        )
+        .unwrap();
+
+    assert_eq!(report.delivered, 0);
+    let ended = entry(&world);
+    assert_eq!(ended.state, ContactOutboxState::Stuck);
+    assert!(matches!(
+        world.block_on(
+            world
+                .payer
+                .wallet
+                .contact_book()
+                .contact_outbox_resend(&relays(&world.payer), ended.id)
+        ),
+        Err(ContactError::UnknownTransaction)
+    ));
+    world.collect(&world.issuer);
+    assert_ne!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
+    // The node saw the spend back alone.
+    assert_eq!(world.node.pushed_transactions().len(), 1);
 }
 
 /// `party` holds nothing of the send `tx_id`: no entry, no output that names it, and no coins
@@ -1805,9 +1912,9 @@ fn address_invoice_calls_never_act_on_a_contact_invoice() {
     ));
 }
 
-/// R2-15: "Send again" refuses a payment that was cancelled meanwhile.
+/// "Send again" refuses a payment that ended meanwhile.
 #[test]
-fn send_again_refuses_a_cancelled_payment() {
+fn send_again_refuses_a_payment_that_ended() {
     let world = World::new();
     let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
     let issued = world.invoice_contact(shop_side, "paid");
@@ -1817,9 +1924,12 @@ fn send_again_refuses_a_cancelled_payment() {
         .into_iter()
         .find(|stored| stored.entry.payment_id.as_bytes() == issued.slate_id.as_bytes())
         .unwrap();
-    world
-        .block_on(world.payer.wallet.cancel(paid.tx_id))
-        .unwrap();
+    // A signed payment is not cancelled; it ends as its expiry leaves it.
+    world.payer.write(|repos| {
+        let mut ended = repos.transaction(paid.tx_id)?.unwrap();
+        ended.state = TxState::Expired;
+        repos.update_transaction(paid.tx_id, &ended)
+    });
 
     assert!(matches!(
         world.block_on(world.payer.wallet.contact_book().contact_outbox_resend(

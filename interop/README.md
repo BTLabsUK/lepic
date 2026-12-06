@@ -70,7 +70,7 @@ starts when the first ends.
 ## Pins
 
 `pins.env` holds the pinned inputs: the repository and commit of the reference node
-(`epic` v4.1.2), `epic-wallet` (v4.1.0), the legacy `epic-wallet` (v4.0.2) and the Epicbox relay (`EpicCash/epic-epicbox-docker`),
+(`epic` v4.1.3), `epic-wallet` (v4.1.0), the legacy `epic-wallet` (v4.0.2) and the Epicbox relay (`EpicCash/epic-epicbox-docker`),
 and the Rust toolchains. `REFERENCE_RUST` builds the upstream sources, `NODE_RUST` the node and
 the miner, and `LEPIC_RUST` `lepic`.
 

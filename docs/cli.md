@@ -205,6 +205,10 @@ These go before or after the command group. Each has a variable and a config.tom
 
 A flag beats its variable, the variable beats config.toml, and config.toml beats the default.
 
+Every transaction the wallet pushes to the node goes through the stem phase unless the setting
+`fluff` (`LEPIC_FLUFF=true`) is on: then every push of the command, or of `lepic serve`, goes to
+all peers at once. `--fluff` does the same for one command. On `tx send` and `tx resend` it applies when the recipient answers at once (an http or onion address) and is refused otherwise. Nothing is stored in the wallet.
+
 The examples leave out `--data-dir`; add it, or set `LEPIC_DATA_DIR`, to use another wallet.
 
 ### Floonet
@@ -282,7 +286,7 @@ Common options:
 | `wallet info [--update]` | Refreshes against the node and shows accounts and balances; `--update` also runs the short update scan, so an output another install of the recovery phrase received or spent is current |
 | `wallet address [--qr]` | Shows the Epicbox address |
 | `wallet outputs [-a LABEL]` | Lists the outputs, spent ones included |
-| `wallet consolidate [--max-inputs N \| --input COMMITMENT...] [--outputs K] [--min-confirmations C] [-a LABEL] [--slate-id UUID] [--dry-run]` | Spends the wallet's outputs to itself as fewer outputs |
+| `wallet consolidate [--max-inputs N \| --input COMMITMENT...] [--outputs K] [--min-confirmations C] [-a LABEL] [--slate-id UUID] [--fluff] [--dry-run]` | Spends the wallet's outputs to itself as fewer outputs |
 | `wallet password` | Changes the password |
 | `wallet backup DIR` | Copies the vault and the database to the new folder `DIR`, also while the wallet is in use |
 | `wallet scan` | Scans the chain and brings the wallet in line with it |
@@ -326,6 +330,15 @@ opens is opened as it is.
 - `--reset-chain` forgets the stored chain heights and scans from genesis, for a wallet ahead of
   its node. It cannot be combined with `--start-height`.
 
+A scan from height 0 also reports what the chain decided: the amount each account holds on
+chain, and each payment still open that holds coins, with what the scan did about it (`report`
+in JSON). `action` is `listed` (`--delete-unconfirmed` would cancel it), `cancelled` (with its
+cancel `outcome`), `confirmed` (its kernel is on chain), `spending_back` (with the `recovery`
+state) or `kept` (with the `reason`: `in_pool`, `pool_unread`, `node_unread`, `recovery_open`,
+`spend_back_refused`, `spend_back_failed` or `changed`). Both entries of a send to the wallet
+itself show the action taken on the pair. `decided` is false when the node could not answer for
+every payment, so a later refresh may still close some.
+
 `wallet consolidate` spends the account's outputs to the wallet itself as fewer outputs, for the
 usual fee:
 
@@ -341,6 +354,7 @@ usual fee:
 - `--slate-id UUID` makes a repeat return the stored transaction instead of spending again. A
   run under a slate id that a consolidation of the account already used reports that
   consolidation and spends nothing, whatever the other flags say.
+- `--fluff` pushes the consolidation by Fluff, as for `tx post`.
 
 A consolidation links its inputs to each other on chain.
 
@@ -496,7 +510,7 @@ To an epic1 address or link the send is the payment `epic1 pay` makes, with its 
 report. A bare address is paid as a link without an amount. `AMOUNT` may be left out when
 the link asks an amount; another amount is paid as given.
 `--allow-plain-http`, `--tor-binary` and `--fluff` have no use there and are refused with exit
-code 2. `--require-proof` is for these payments only; see [Payment proofs](#payment-proofs).
+code 2. `--fluff` is refused the same way for a send to a file, a contact or a mailbox address, whose answer comes later: the command that takes the answer posts the transaction. `--require-proof` is for these payments only; see [Payment proofs](#payment-proofs).
 
 Over Epicbox the payee's answer is finalized and posted by the next `epicbox listen` or `epicbox
 drain`. With a file, the payer runs `lepic tx finalize FILE.response` on the reply, plain V3 or
@@ -514,7 +528,7 @@ sealed.
 | `--selection smallest\|all` | Fewest small outputs that cover the amount, or every eligible output; default `smallest` |
 | `--ttl-blocks N` | Blocks after which the payee must refuse the slate. A V2 slate (Epicbox, HTTP) has no TTL field: the wallet keeps the height and expires the send at refresh if it is still unanswered. Without it the wallet keeps `send_ttl_blocks`, 10,080, as its own cutoff and the slate carries none, so `tx resend` can deliver it by any route |
 | `--purpose P` | `payment`, `deposit`, `withdrawal`, `refund` or `request`; only with `--to-contact` |
-| `--fluff` | Broadcast to all peers at once instead of through the stem phase |
+| `--fluff` | Broadcast to all peers at once instead of through the stem phase. Only for a recipient that answers at once (http or onion address); refused with exit code 2 otherwise. Without it the setting `fluff` (`LEPIC_FLUFF`) decides; default stem |
 
 </details>
 
@@ -563,24 +577,29 @@ Common options:
 | `tx resend TX_ID --to ... \| --to-file ...` | Delivers the first slate again after exit code 11 |
 | `tx finalize FILE [--fluff]` | Finalizes a reply slate file and posts the transaction |
 | `tx post TX_ID [--fluff]` | Posts a finalized transaction again at once; a refresh also pushes it again until it is mined or its cutoff passes |
-| `tx cancel TX_ID [--local-only]` | Cancels a transaction that is not posted; for a posted send it is exit code 7 with a hint naming `tx recover` |
-| `tx recover TX_ID` | Spends a send's inputs back to this wallet, as a last resort |
+| `tx cancel TX_ID [--local-only]` | Cancels a transaction that did not leave the wallet; for a send that did, posted or finalized with a push the node did not refuse, or a payment of an invoice this wallet signed, it is exit code 7 with a hint naming `tx recover` |
+| `tx recover TX_ID [--fluff]` | Spends a send's inputs back to this wallet, as a last resort |
 
 `tx list` and `tx show` read the states the last refresh stored. An unknown transaction is exit
 code 6.
 
-`tx recover` takes a send that is finalized, posted, cancelled or expired and whose inputs are still
-held for it. It asks the node first and is refused while the node's pool or chain holds the send.
-The recovery is an ordinary send to this wallet that spends all of the send's inputs into one
-output, so the send can never be mined once the recovery is. It prints the recovery's transaction id
-and its state: `posted`, `confirming` when the node already holds it, or `uncertain` when the node
-could not be reached. `tx list` shows the recovery's two entries as a self-send. `tx show` of the
-send lists its `recovery`: `uncertain` (each refresh posts it again), `posted`, `confirming`, `done`
-or `failed`, with its confirmations. Once the recovery is `done`, a send still open ends cancelled;
-pay again only after that, since until then the send may still be mined. A recovery that ended
+`tx recover` takes a send that is finalized, posted, cancelled or expired, or a payment of an
+invoice this wallet signed, and whose inputs are still held for it. A signed invoice payment ends
+only this way, since the issuer may still post it. It asks the node first and is refused while the
+node's pool or chain holds the send. The recovery is an ordinary send to this wallet that spends all
+of the send's inputs into one output, so the send can never be mined once the recovery is. It prints
+the recovery's transaction id and its state: `posted`, `confirming` when the node already holds it,
+or `uncertain` when the node could not be reached. `tx list` shows the recovery's two entries as a
+self-send. `tx show` of the send lists its `recovery`: `uncertain` (each refresh posts it again),
+`posted`, `confirming`, `done` or `failed`, with its confirmations. Once the recovery is `done`, a
+send still open ends cancelled; pay again only after that, since until then the send may still be
+mined. A recovery that ended
 `failed`, because the node refused it or the chain mined the send first, is exit code 7 with the
 stored reason and changes nothing else. A second `tx recover` while a recovery is open, or of a
-transaction that cannot be recovered, is exit code 7 too.
+transaction that cannot be recovered, is exit code 7 too. A send another wallet on this phrase
+already spent an input of needs no recovery: it is closed as cancelled and `tx recover` says so
+with exit code 0 (`outcome` `spent_elsewhere` in JSON, else `recovering` with the recovery's
+`recovery_tx_id` and `state`).
 
 The recovery's fee is 0.004 EPIC for 1 input, 0.003 EPIC for 2, 0.002 EPIC for 3 and 0.001 EPIC
 for 4 or more. A send whose inputs total less than the fee cannot be recovered, and the node must
@@ -589,7 +608,9 @@ accept the recovery. `tx show --output json` of the send gives the recovery's `f
 `tx cancel` of a transaction filed on an Epicbox 3.1.0 relay asks the relay to cancel it first,
 so the other party's wallet cancels it too. The relay's answer is printed (`relay` in JSON:
 `cancelled`, `not_found_or_not_participant`, `unsupported`, `no_relay_id`, or `failed` with
-`relay_error`), and the transaction is then cancelled here whatever the relay said.
+`relay_error`), and the transaction is then cancelled here whatever the relay said. `outcome`
+in JSON is `cancelled`, `already_cancelled`, or `spent_elsewhere` when another wallet on this
+phrase spent an input of it, so it can never be mined.
 `--local-only` cancels it here only. A cancellation the relay reports from the other party
 changes nothing here: `epicbox listen` and `epicbox drain` acknowledge it and keep the
 transaction as it is. A send the relay refuses because the other party cancelled it there fails
@@ -641,6 +662,10 @@ payer's `contact invoices` shows the message.
 When the payer declines an invoice, the issuer's `tx show` of it shows when (`Payer  declined by
 the payer at …`, `payer_declined_at` in JSON); the invoice stays `received` until the issuer
 cancels it with `tx cancel`.
+
+Once `invoice pay` or `contact pay-invoice` signed an invoice, the payer's `tx cancel` of the
+payment is exit code 7: the issuer may still post it, so only `tx recover` ends it on the payer's
+side. An issued invoice, and a payment not yet signed, are cancelled plainly.
 
 Over Epicbox an invoice goes only between paired contacts, in the contact's mailbox; none goes
 to or is taken at a payments address. Invoice a contact with `lepic contact invoice`. The payer
@@ -1498,8 +1523,10 @@ text mode it prints the group's help on stderr. `--help` and `--version` still p
 An error about one stored transaction carries its `tx_id`. Exit code 11 also carries `recovery`,
 the commands that finish or give up that transaction, in the order to try them: an undelivered
 send lists `lepic tx resend N --to <ADDRESS>` and `lepic tx cancel N`, a finalized transaction the
-node did not take lists `lepic tx post N` and `lepic tx cancel N`, and an undelivered invoice lists
-only `lepic tx cancel N`. A payment still unanswered lists `lepic tx show --slate-id ID`. Any other
+node refused lists `lepic tx post N` and `lepic tx cancel N`, one whose push got any other answer
+lists `lepic tx post N` and `lepic tx recover N` (the node may hold it), and an undelivered invoice lists
+only `lepic tx cancel N`. A payment still unanswered lists `lepic tx show --slate-id ID`. A cancel
+refused with exit code 7 because the send left the wallet lists `lepic tx recover N`. Any other
 error has no list. The serve API's problem document does not carry `recovery`; the payment's
 `actions` tell a client what it may do:
 

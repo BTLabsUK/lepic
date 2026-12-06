@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use lepic_crypto::SecretKey;
-use lepic_node::{NodeApi, Propagation};
+use lepic_node::NodeApi;
 use lepic_primitives::error_chain::ErrorChain;
 use lepic_slate::codec::WireSlate;
 use lepic_slate::model::Slate;
@@ -33,9 +33,6 @@ const ADDRESS_INDEX: u32 = 0;
 
 /// The account whose address key is the wallet's address identity.
 const ADDRESS_ACCOUNT: AccountIndex = AccountIndex(0);
-
-/// `epic-wallet`'s Epicbox listener posts finalized transactions without fluff.
-const POST_PROPAGATION: Propagation = Propagation::Stem;
 
 /// Failures of receiving an S1 that the same message would meet again: the slate itself is
 /// wrong. Local and node failures pass.
@@ -469,14 +466,14 @@ where
             .finalize_from(
                 method,
                 envelope.wire(),
-                POST_PROPAGATION,
+                self.push_propagation(),
                 Answerer::From(reply_to.clone()),
             )
             .await;
         match finalized {
             Ok(_) => Ok(handled),
             Err(
-                FinalizeError::NotPosted { tx_id, source }
+                FinalizeError::NotPosted { tx_id, source, .. }
                 | FinalizeError::InputsReorged { tx_id, source },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "finalized transaction not posted");

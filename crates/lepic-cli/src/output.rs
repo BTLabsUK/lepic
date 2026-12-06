@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use lepic_store::RecoveryState;
+use lepic_wallet::refresh::CancelOutcome;
+use lepic_wallet::scan::KeptOpen;
 use lepic_wallet::selection::Selection;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
@@ -172,6 +174,57 @@ pub struct WalletScanReport {
     /// Whether `--delete-unconfirmed` ran, so human output names its counts.
     #[serde(skip)]
     pub delete_unconfirmed: bool,
+    /// What a scan from height 0 decided about the payments; absent for a scan from a later
+    /// height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<ScanPaymentsReport>,
+}
+
+/// The payments a scan from height 0 left open after the chain's decision.
+#[derive(Debug, Serialize)]
+pub struct ScanPaymentsReport {
+    /// The refresh the scan ran read every payment. False when the node was behind or a
+    /// lookup failed: a later refresh may still confirm or close the payments in `conflicts`.
+    pub decided: bool,
+    /// Per account, the value of its unspent and locked outputs: what a fresh restore of the
+    /// phrase finds, without the change of open payments.
+    pub on_chain: Vec<OnChainReport>,
+    /// The payments open after the chain's decision, in id order, and what the scan did to
+    /// each.
+    pub conflicts: Vec<ScanConflictReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OnChainReport {
+    pub account: u32,
+    pub amount: String,
+}
+
+/// A payment a scan from height 0 found open, and what the scan did to it.
+#[derive(Debug, Serialize)]
+pub struct ScanConflictReport {
+    pub tx_id: u32,
+    /// Its state after the chain's decision, before any cancel.
+    pub state: String,
+    /// The value of its unconfirmed outputs the balance counts.
+    pub change: String,
+    /// The value of the inputs it locks.
+    pub locked: String,
+    /// `listed` without `--delete-unconfirmed`, else `cancelled`, `confirmed` when the chain
+    /// holds its kernel, `spending_back` when it was posted, or `kept`.
+    pub action: String,
+    /// How the cancel ended, when `cancelled`: `cancelled`, `already_cancelled` or
+    /// `spent_elsewhere`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The state of its spend back, when `spending_back`: `posted` or `uncertain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+    /// Why it stays open, when `kept`: `in_pool`, `pool_unread`, `node_unread`,
+    /// `recovery_open`, `spend_back_refused`, `spend_back_failed` or `changed`. The second
+    /// entry of a send to the wallet itself is listed by what ending the first did to both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -382,17 +435,45 @@ pub struct PostReport {
     pub height: Option<u64>,
 }
 
-/// A recovery the node took, already held or could not be reached for; a failed one is an
-/// error.
+/// A recovery the node took, already held or could not be reached for, or a send another
+/// wallet on the phrase spent an input of; a failed recovery is an error.
 #[derive(Debug, Serialize)]
 pub struct RecoverReport {
     /// The send recovered.
     pub tx_id: u32,
-    /// The outgoing entry of the recovery's self-send pair.
-    pub recovery_tx_id: u32,
-    /// `posted`, `confirming` when the node already holds it, or `uncertain` when the node
-    /// could not be reached.
-    pub state: String,
+    /// `recovering`, or `spent_elsewhere` when another wallet on the phrase spent an input of
+    /// the send: it can never be mined and is closed as cancelled, with nothing to spend back.
+    pub outcome: String,
+    /// The outgoing entry of the recovery's self-send pair, when `recovering`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_tx_id: Option<u32>,
+    /// When `recovering`: `posted`, `confirming` when the node already holds it, or
+    /// `uncertain` when the node could not be reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// The name of how a cancel ended in reports.
+pub(crate) const fn cancel_outcome_name(outcome: CancelOutcome) -> &'static str {
+    match outcome {
+        CancelOutcome::AlreadyCancelled => "already_cancelled",
+        CancelOutcome::SpentElsewhere => "spent_elsewhere",
+        // A later engine's outcome reads as cancelled: the payment ended.
+        _ => "cancelled",
+    }
+}
+
+/// The name of why a scan left a payment open in reports.
+pub(crate) const fn kept_open_name(reason: KeptOpen) -> &'static str {
+    match reason {
+        KeptOpen::InPool => "in_pool",
+        KeptOpen::PoolUnread => "pool_unread",
+        KeptOpen::NodeUnread => "node_unread",
+        KeptOpen::RecoveryOpen => "recovery_open",
+        KeptOpen::SpendBackRefused => "spend_back_refused",
+        KeptOpen::SpendBackFailed => "spend_back_failed",
+        _ => "changed",
+    }
 }
 
 /// The name a recovery's state has in reports and in the API.
@@ -409,6 +490,9 @@ pub(crate) const fn recovery_state_name(state: RecoveryState) -> &'static str {
 #[derive(Debug, Serialize)]
 pub struct CancelReport {
     pub tx_id: u32,
+    /// `cancelled`, `already_cancelled`, or `spent_elsewhere` when another wallet on the
+    /// phrase spent an input of it: it can never be mined, and that input stays spent.
+    pub outcome: String,
     pub state: String,
     /// What the Epicbox relay said when asked to cancel the transaction for both parties:
     /// `cancelled`, `not_found_or_not_participant`, `unsupported`, `no_relay_id` or `failed`.
@@ -1844,7 +1928,11 @@ fn write_wallet_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<()>
             if r.delete_unconfirmed {
                 write!(out, ", {} unlocked, {} deleted", r.unlocked, r.deleted)?;
             }
-            writeln!(out, ".")
+            writeln!(out, ".")?;
+            match &r.report {
+                Some(report) => write_scan_payments(out, report),
+                None => Ok(()),
+            }
         }
         Report::Info(r) => {
             writeln!(out, "Network {}, chain height {}.", r.network, r.height)?;
@@ -1998,27 +2086,7 @@ fn write_transaction_human(out: &mut Vec<u8>, report: &Report) -> std::io::Resul
             _ => writeln!(out, "Transaction {} is {}.", r.tx_id, r.state),
         },
         Report::Cancel(r) => write_cancel(out, r),
-        Report::Recover(r) if r.state == recovery_state_name(RecoveryState::Uncertain) => writeln!(
-            out,
-            "The recovery of transaction {} is stored as transaction {}; the node could not be \
-             reached, and each refresh posts it again.",
-            r.tx_id, r.recovery_tx_id
-        ),
-        Report::Recover(r) if r.state == recovery_state_name(RecoveryState::Confirming) => {
-            writeln!(
-                out,
-                "The recovery of transaction {} is transaction {}, which the node already holds; \
-                 it is confirming. Once it is confirmed, transaction {} can never be mined; pay \
-                 again only after that.",
-                r.tx_id, r.recovery_tx_id, r.tx_id
-            )
-        }
-        Report::Recover(r) => writeln!(
-            out,
-            "The recovery of transaction {} is posted as transaction {}. Once it is confirmed, \
-             transaction {} can never be mined; pay again only after that.",
-            r.tx_id, r.recovery_tx_id, r.tx_id
-        ),
+        Report::Recover(r) => write_recover(out, r),
         Report::List(r) => write_list(out, r),
         Report::Show(tx) => write_show(out, tx),
         _ => Ok(()),
@@ -2056,9 +2124,99 @@ fn write_outputs(out: &mut Vec<u8>, r: &OutputsReport) -> std::io::Result<()> {
 }
 
 /// The transaction list of an account, one row per transaction.
+/// `tx recover`: the recovery as its push left it, or the send another wallet spent.
+fn write_recover(out: &mut Vec<u8>, r: &RecoverReport) -> std::io::Result<()> {
+    let Some(recovery_tx_id) = r.recovery_tx_id else {
+        return writeln!(
+            out,
+            "Transaction {} needs no recovery: another wallet on this phrase spent an input of \
+             it, so it can never be mined. It is closed as cancelled.",
+            r.tx_id
+        );
+    };
+    match r.state.as_deref() {
+        Some(state) if state == recovery_state_name(RecoveryState::Uncertain) => writeln!(
+            out,
+            "The recovery of transaction {} is stored as transaction {recovery_tx_id}; the node \
+             could not be reached, and each refresh posts it again.",
+            r.tx_id
+        ),
+        Some(state) if state == recovery_state_name(RecoveryState::Confirming) => writeln!(
+            out,
+            "The recovery of transaction {} is transaction {recovery_tx_id}, which the node \
+             already holds; it is confirming. Once it is confirmed, transaction {} can never be \
+             mined; pay again only after that.",
+            r.tx_id, r.tx_id
+        ),
+        _ => writeln!(
+            out,
+            "The recovery of transaction {} is posted as transaction {recovery_tx_id}. Once it is \
+             confirmed, transaction {} can never be mined; pay again only after that.",
+            r.tx_id, r.tx_id
+        ),
+    }
+}
+
+/// `wallet scan` from height 0: the value on chain per account, then each payment left open
+/// and what the scan did to it.
+fn write_scan_payments(out: &mut Vec<u8>, report: &ScanPaymentsReport) -> std::io::Result<()> {
+    for total in &report.on_chain {
+        writeln!(
+            out,
+            "Account {} holds {} on chain.",
+            total.account, total.amount
+        )?;
+    }
+    if !report.decided {
+        writeln!(
+            out,
+            "The node could not decide every payment; a later refresh may still confirm or \
+             close the ones below."
+        )?;
+    }
+    if report.conflicts.is_empty() {
+        return writeln!(out, "No payment is left open.");
+    }
+    writeln!(out, "Payments open after the chain's decision:")?;
+    for conflict in &report.conflicts {
+        write!(
+            out,
+            "  transaction {}, {}, {} locked, {} change: ",
+            conflict.tx_id, conflict.state, conflict.locked, conflict.change
+        )?;
+        let detail = conflict
+            .outcome
+            .as_deref()
+            .or(conflict.recovery.as_deref())
+            .or(conflict.reason.as_deref());
+        match (conflict.action.as_str(), detail) {
+            ("listed", _) => writeln!(out, "listed; --delete-unconfirmed cancels it"),
+            ("cancelled", Some("already_cancelled")) => writeln!(out, "already cancelled"),
+            ("cancelled", Some("spent_elsewhere")) => writeln!(
+                out,
+                "cancelled; another wallet on this phrase spent an input of it"
+            ),
+            ("confirmed", _) => writeln!(out, "confirmed; its kernel is on chain"),
+            ("spending_back", Some(state)) => writeln!(out, "spending it back, {state}"),
+            ("kept", Some(reason)) => writeln!(out, "kept open, {}", reason.replace('_', " ")),
+            (action, _) => writeln!(out, "{}", action.replace('_', " ")),
+        }?;
+    }
+    Ok(())
+}
+
 /// `tx cancel`: the local state, then what the Epicbox relay said when it was asked.
 fn write_cancel(out: &mut Vec<u8>, r: &CancelReport) -> std::io::Result<()> {
-    writeln!(out, "Transaction {} is {}.", r.tx_id, r.state)?;
+    match r.outcome.as_str() {
+        "already_cancelled" => writeln!(out, "Transaction {} was already cancelled.", r.tx_id),
+        "spent_elsewhere" => writeln!(
+            out,
+            "Transaction {} is cancelled: another wallet on this phrase spent an input of it, so \
+             it can never be mined.",
+            r.tx_id
+        ),
+        _ => writeln!(out, "Transaction {} is {}.", r.tx_id, r.state),
+    }?;
     match r.relay.as_deref() {
         None => Ok(()),
         Some("cancelled") => writeln!(
@@ -2985,6 +3143,7 @@ mod tests {
             unlocked: 3,
             deleted: 4,
             delete_unconfirmed,
+            report: None,
         }
     }
 
@@ -3010,6 +3169,57 @@ mod tests {
             resumed.starts_with("Continued an interrupted scan.\n"),
             "{resumed}"
         );
+    }
+
+    #[test]
+    fn a_scan_from_height_zero_lists_the_payments_it_left_open() {
+        let conflict =
+            |tx_id, action: &str, outcome: Option<&str>, reason: Option<&str>| ScanConflictReport {
+                tx_id,
+                state: text("posted"),
+                change: text("1.00000000"),
+                locked: text("2.00000000"),
+                action: text(action),
+                outcome: outcome.map(text),
+                recovery: None,
+                reason: reason.map(text),
+            };
+        let report = Report::Scan(WalletScanReport {
+            report: Some(ScanPaymentsReport {
+                decided: false,
+                on_chain: vec![OnChainReport {
+                    account: 0,
+                    amount: text("5.00000000"),
+                }],
+                conflicts: vec![
+                    conflict(2, "cancelled", Some("spent_elsewhere"), None),
+                    conflict(3, "kept", None, Some("in_pool")),
+                ],
+            }),
+            ..scan_report(true)
+        });
+        let human = render(&report, OutputFormat::Human).to_string();
+        assert_eq!(
+            human,
+            "Scanned heights 900 to 1000: 5 outputs found, 2 restored, 1 revived, 3 unlocked, \
+             4 deleted.\nAccount 0 holds 5.00000000 on chain.\nThe node could not decide every \
+             payment; a later refresh may still confirm or close the ones below.\nPayments open \
+             after the chain's decision:\n  transaction 2, posted, 2.00000000 locked, 1.00000000 \
+             change: cancelled; another wallet on this phrase spent an input of it\n  \
+             transaction 3, posted, 2.00000000 locked, 1.00000000 change: kept open, in pool\n"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(render(&report, OutputFormat::Json).as_ref()).unwrap();
+        assert_eq!(json["report"]["decided"], false, "{json}");
+        assert_eq!(
+            json["report"]["on_chain"][0]["amount"], "5.00000000",
+            "{json}"
+        );
+        assert_eq!(json["report"]["conflicts"][0]["outcome"], "spent_elsewhere");
+        assert_eq!(json["report"]["conflicts"][1]["reason"], "in_pool");
+        assert!(json["report"]["conflicts"][1].get("outcome").is_none());
+        let partial = render(&Report::Scan(scan_report(false)), OutputFormat::Json).to_string();
+        assert!(!partial.contains("\"report\""), "{partial}");
     }
 
     #[test]
@@ -3227,28 +3437,40 @@ mod tests {
             (
                 Report::Cancel(CancelReport {
                     tx_id: 1,
+                    outcome: text("cancelled"),
                     state: text("cancelled"),
                     relay: None,
                     relay_error: None,
                 }),
-                vec!["state", "tx_id"],
+                vec!["outcome", "state", "tx_id"],
             ),
             (
                 Report::Cancel(CancelReport {
                     tx_id: 1,
+                    outcome: text("cancelled"),
                     state: text("cancelled"),
                     relay: Some(text("failed")),
                     relay_error: Some(text("relay unreachable")),
                 }),
-                vec!["relay", "relay_error", "state", "tx_id"],
+                vec!["outcome", "relay", "relay_error", "state", "tx_id"],
             ),
             (
                 Report::Recover(RecoverReport {
                     tx_id: 1,
-                    recovery_tx_id: 2,
-                    state: text("posted"),
+                    outcome: text("recovering"),
+                    recovery_tx_id: Some(2),
+                    state: Some(text("posted")),
                 }),
-                vec!["recovery_tx_id", "state", "tx_id"],
+                vec!["outcome", "recovery_tx_id", "state", "tx_id"],
+            ),
+            (
+                Report::Recover(RecoverReport {
+                    tx_id: 1,
+                    outcome: text("spent_elsewhere"),
+                    recovery_tx_id: None,
+                    state: None,
+                }),
+                vec!["outcome", "tx_id"],
             ),
             (
                 Report::Show(TxReport {
@@ -3958,8 +4180,9 @@ mod tests {
         let recover = |state: &str| {
             let report = Report::Recover(RecoverReport {
                 tx_id: 3,
-                recovery_tx_id: 8,
-                state: text(state),
+                outcome: text("recovering"),
+                recovery_tx_id: Some(8),
+                state: Some(text(state)),
             });
             render(&report, OutputFormat::Human).to_string()
         };
@@ -3978,6 +4201,17 @@ mod tests {
             "The recovery of transaction 3 is transaction 8, which the node already holds; it is \
              confirming. Once it is confirmed, transaction 3 can never be mined; pay again only \
              after that.\n"
+        );
+        let spent = Report::Recover(RecoverReport {
+            tx_id: 3,
+            outcome: text("spent_elsewhere"),
+            recovery_tx_id: None,
+            state: None,
+        });
+        assert_eq!(
+            render(&spent, OutputFormat::Human).to_string(),
+            "Transaction 3 needs no recovery: another wallet on this phrase spent an input of it, \
+             so it can never be mined. It is closed as cancelled.\n"
         );
 
         let show = |state: &str, error: Option<&str>| {
@@ -4013,6 +4247,7 @@ mod tests {
             render(
                 &Report::Cancel(CancelReport {
                     tx_id: 4,
+                    outcome: text("cancelled"),
                     state: text("cancelled"),
                     relay: relay.map(text),
                     relay_error: relay_error.map(text),
@@ -4022,6 +4257,28 @@ mod tests {
             .to_string()
         };
         assert_eq!(cancel(None, None), "Transaction 4 is cancelled.\n");
+        let ended = |outcome: &str| {
+            render(
+                &Report::Cancel(CancelReport {
+                    tx_id: 4,
+                    outcome: text(outcome),
+                    state: text("cancelled"),
+                    relay: None,
+                    relay_error: None,
+                }),
+                OutputFormat::Human,
+            )
+            .to_string()
+        };
+        assert_eq!(
+            ended("already_cancelled"),
+            "Transaction 4 was already cancelled.\n"
+        );
+        assert_eq!(
+            ended("spent_elsewhere"),
+            "Transaction 4 is cancelled: another wallet on this phrase spent an input of it, so \
+             it can never be mined.\n"
+        );
         assert_eq!(
             cancel(Some("cancelled"), None),
             "Transaction 4 is cancelled.\nThe epicbox relay cancelled it for the other party too.\n"

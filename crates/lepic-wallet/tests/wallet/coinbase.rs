@@ -898,6 +898,82 @@ fn a_scan_whose_kernel_lookup_fails_keeps_the_reward_and_completes() {
     assert_eq!(state_of(&sender, tx_id), TxState::Expired);
 }
 
+both_stores!(a_scan_keeps_a_reward_whose_kernel_one_answer_missed);
+fn a_scan_keeps_a_reward_whose_kernel_one_answer_missed() {
+    let sender = wallet();
+    let (coinbase, tx_id) = confirmed_reward(&sender);
+    mark_spent(&sender, &coinbase);
+    refresh_at(&sender, 6 + CONFIRMATION_RECHECK_BLOCKS);
+    let kernel = sender.harness.node.update_chain(|chain| {
+        chain
+            .kernels
+            .retain(|located| located.kernel.excess != coinbase.kernel.excess);
+    });
+    assert!(kernel);
+    // A node that had not indexed the kernel yet answers it on the next request.
+    let back = coinbase.kernel;
+    sender.harness.node.after_next("get_kernel", move |chain| {
+        chain.kernels.push(LocatedKernel {
+            kernel: back,
+            height: Height::new(5),
+            mmr_index: 3,
+        });
+    });
+
+    scan(&sender, false);
+
+    assert_eq!(state_of(&sender, tx_id), TxState::Confirmed);
+}
+
+both_stores!(a_scan_keeps_a_reward_while_the_node_is_behind_it);
+fn a_scan_keeps_a_reward_while_the_node_is_behind_it() {
+    let sender = wallet();
+    let (coinbase, tx_id) = confirmed_reward(&sender);
+    replace_block(&sender, &coinbase);
+    mark_spent(&sender, &coinbase);
+    let tip = 6 + CONFIRMATION_RECHECK_BLOCKS;
+    refresh_at(&sender, tip);
+    // The node falls back below the scan's tip once it answered the first lookup.
+    sender.harness.node.after_next("get_kernel", move |chain| {
+        chain.tip.height = Height::new(tip - 1);
+    });
+
+    scan(&sender, false);
+
+    assert_eq!(state_of(&sender, tx_id), TxState::Confirmed);
+    sender
+        .harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(tip));
+    scan(&sender, false);
+    assert_eq!(state_of(&sender, tx_id), TxState::Expired);
+}
+
+both_stores!(a_scan_keeps_a_reward_when_the_tip_cannot_be_read);
+fn a_scan_keeps_a_reward_when_the_tip_cannot_be_read() {
+    let sender = wallet();
+    let (coinbase, tx_id) = confirmed_reward(&sender);
+    replace_block(&sender, &coinbase);
+    mark_spent(&sender, &coinbase);
+    let tip = 6 + CONFIRMATION_RECHECK_BLOCKS;
+    refresh_at(&sender, tip);
+    // Once it answered the first lookup, the node reports a tip far above any it could reach
+    // since, which the wallet does not take as read.
+    sender.harness.node.after_next("get_kernel", move |chain| {
+        chain.tip.height = Height::new(tip + 1_000_000);
+    });
+
+    scan(&sender, false);
+
+    assert_eq!(state_of(&sender, tx_id), TxState::Confirmed);
+    sender
+        .harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(tip));
+    scan(&sender, false);
+    assert_eq!(state_of(&sender, tx_id), TxState::Expired);
+}
+
 #[test]
 fn a_locked_wallet_builds_no_coinbase() {
     let sender = wallet();

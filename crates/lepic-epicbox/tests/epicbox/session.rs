@@ -112,7 +112,7 @@ async fn tcp_connector_reaches_a_plain_relay() {
     let server = relay.serve(listener).unwrap();
 
     let tls = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -149,7 +149,7 @@ async fn tcp_connector_reaches_a_plain_relay() {
 
 fn connector_without_roots() -> TcpConnector {
     let tls = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

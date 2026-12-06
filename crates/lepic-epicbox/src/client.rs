@@ -24,6 +24,7 @@ use crate::frame::{
     RelayMessageId, WalletMode,
 };
 use crate::mux::{MuxCancelOutcome, MuxError, MuxSession};
+use crate::pause::NetworkPause;
 use crate::prefilter::Prefilter;
 use crate::session::{
     Answered, Connection, Connector, ProtocolVersion, RelayEndpoint, deadline_after,
@@ -260,6 +261,8 @@ pub struct ClientSettings {
     pub backoff: Backoff,
     /// The bound of a whole mailbox drain. Mailboxes not reached by then wait for the next one.
     pub drain_timeout: Duration,
+    /// The app's network pause. A fresh one by default; a wallet gives every client the same.
+    pub pause: NetworkPause,
 }
 
 /// The caller's timeouts and reconnect backoff for a relay client.
@@ -294,6 +297,7 @@ impl ClientSettings {
             ping_interval: timings.ping_interval,
             backoff: timings.backoff,
             drain_timeout: timings.drain_timeout,
+            pause: NetworkPause::new(),
         }
     }
 }

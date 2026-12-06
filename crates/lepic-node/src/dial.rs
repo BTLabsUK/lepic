@@ -33,7 +33,7 @@ pub type DialFuture<'a> =
     Pin<Box<dyn Future<Output = io::Result<Box<dyn NodeStream>>> + Send + 'a>>;
 
 /// Opens the stream for each new connection to the node. The dialer chooses where the bytes go
-/// and bounds the time it takes; `host` and `port` are those of the node's URL.
+/// and the transport bounds the time it takes by the connect timeout; `host` and `port` are those of the node's URL.
 pub trait NodeDialer: Send + Sync {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a>;
 }
@@ -42,7 +42,7 @@ pub trait NodeDialer: Send + Sync {
 #[derive(Clone)]
 pub(crate) enum NodeConnector {
     Direct(HttpConnector),
-    Dialed(Arc<dyn NodeDialer>),
+    Dialed(Arc<dyn NodeDialer>, Duration),
 }
 
 pub(crate) struct Dialed(TokioIo<Box<dyn NodeStream>>);
@@ -89,7 +89,7 @@ impl Service<Uri> for NodeConnector {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Self::Direct(http) => http.poll_ready(cx).map_err(io::Error::other),
-            Self::Dialed(_) => Poll::Ready(Ok(())),
+            Self::Dialed(..) => Poll::Ready(Ok(())),
         }
     }
 
@@ -104,11 +104,14 @@ impl Service<Uri> for NodeConnector {
                     ))
                 })
             }
-            Self::Dialed(dialer) => {
+            Self::Dialed(dialer, budget) => {
                 let dialer = Arc::clone(dialer);
+                let budget = *budget;
                 Box::pin(async move {
                     let (host, port) = dial_target(&uri)?;
-                    let stream = dialer.dial(&host, port).await?;
+                    let stream = timeout(budget, dialer.dial(&host, port))
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                     Ok(Dialed(TokioIo::new(stream)))
                 })
             }

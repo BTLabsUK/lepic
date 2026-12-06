@@ -45,6 +45,8 @@ pub enum NodeError {
         #[source]
         source: JsonProblem,
     },
+    #[error("node response to {method} is not json; a proxy or a captive portal may be answering")]
+    NotJson { method: &'static str },
     #[error("node response to {method} carries another request id")]
     IdMismatch { method: &'static str },
     #[error("node response to {method} has neither a result nor an error")]
@@ -56,7 +58,7 @@ pub enum NodeError {
         #[source]
         problem: FieldProblem,
     },
-    #[error("node returned json-rpc error {code} for {method}")]
+    #[error("node returned json-rpc error {code} ({}) for {method}", rpc_code_name(*.code))]
     Rpc { method: &'static str, code: i64 },
     #[error("node rejected {method}: {rejection}")]
     Rejected {
@@ -74,6 +76,10 @@ pub enum NodeError {
     /// answer. Not transient: a retry would go to the old node again.
     #[error("node request cut off: the wallet is moving to another node")]
     Switched,
+    /// The node said it does not take transactions yet: it is still syncing. Nothing was
+    /// sent. Not transient: the next refresh asks again.
+    #[error("node does not take transactions yet: it is still syncing")]
+    NotReady,
 }
 
 impl NodeError {
@@ -97,6 +103,18 @@ impl NodeError {
             field,
             problem,
         }
+    }
+}
+
+/// The name of a standard JSON-RPC 2.0 error code, `other` for any other.
+pub(crate) fn rpc_code_name(code: i64) -> &'static str {
+    match code {
+        -32700 => "parse error",
+        -32600 => "invalid request",
+        -32601 => "method not found",
+        -32602 => "invalid params",
+        -32603 => "internal error",
+        _ => "other",
     }
 }
 
@@ -175,6 +193,84 @@ impl fmt::Display for NodeRejection {
     }
 }
 
+impl NodeRejection {
+    /// The class of the node's text, if it gave one.
+    #[must_use]
+    pub fn class(&self) -> Option<RejectionClass> {
+        self.message.as_deref().map(RejectionClass::of)
+    }
+}
+
+/// The class of a node's rejection text: the one place that reads that untrusted text, for the
+/// log and for whoever decides on the answer. The pool's refusals come as `"Failed to update
+/// pool: {PoolError}"`, a failed read of its own chain as `"Failed to get chain head: ..."`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RejectionClass {
+    /// The pool holds this transaction already.
+    DuplicateTx,
+    /// An output of the transaction is in the pool or the chain already.
+    DuplicateCommitment,
+    LowFee,
+    Immature,
+    LockHeight,
+    Invalid,
+    /// The pool is full; it may take the transaction once blocks empty it.
+    OverCapacity,
+    /// The Dandelion relay refused; the node may take the transaction later.
+    Dandelion,
+    /// The node could not read its own chain head.
+    ChainHead,
+    /// The pool's general refusal, or a pool refusal this crate does not know by name.
+    PoolRefused,
+    NotFound,
+    /// A text this crate does not know.
+    Other,
+}
+
+impl RejectionClass {
+    /// The class of the node's text `text`.
+    #[must_use]
+    pub fn of(text: &str) -> Self {
+        let text = text.to_ascii_lowercase();
+        [
+            ("duplicate tx", Self::DuplicateTx),
+            ("duplicate", Self::DuplicateCommitment),
+            ("low fee", Self::LowFee),
+            ("immature", Self::Immature),
+            ("lock height", Self::LockHeight),
+            ("invalid", Self::Invalid),
+            ("over capacity", Self::OverCapacity),
+            ("dandelion", Self::Dandelion),
+            ("chain head", Self::ChainHead),
+            ("general pool error", Self::PoolRefused),
+            ("failed to update pool", Self::PoolRefused),
+            ("not found", Self::NotFound),
+        ]
+        .into_iter()
+        .find(|(needle, _)| text.contains(needle))
+        .map_or(Self::Other, |(_, class)| class)
+    }
+
+    /// The class's name in the log.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DuplicateTx | Self::DuplicateCommitment => "duplicate",
+            Self::LowFee => "low_fee",
+            Self::Immature => "immature",
+            Self::LockHeight => "lock_height",
+            Self::Invalid => "invalid",
+            Self::OverCapacity => "over_capacity",
+            Self::Dandelion => "dandelion",
+            Self::ChainHead => "chain_head",
+            Self::PoolRefused => "pool_refused",
+            Self::NotFound => "not_found",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// The variants of the node API's `Error` enum, plus one for shapes it does not define.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -206,6 +302,33 @@ impl fmt::Display for RejectionKind {
 mod tests {
     use super::*;
     use lepic_primitives::error_chain::ErrorChain;
+
+    #[test]
+    fn names_the_standard_rpc_codes() {
+        let names: Vec<_> = [-32700, -32600, -32601, -32602, -32603, 7]
+            .into_iter()
+            .map(rpc_code_name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "parse error",
+                "invalid request",
+                "method not found",
+                "invalid params",
+                "internal error",
+                "other"
+            ]
+        );
+        let error = NodeError::Rpc {
+            method: "m",
+            code: -32601,
+        };
+        assert_eq!(
+            error.to_string(),
+            "node returned json-rpc error -32601 (method not found) for m"
+        );
+    }
 
     #[test]
     fn error_chain_includes_sources() {

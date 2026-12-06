@@ -86,8 +86,6 @@ const BANNED: &[&str] = &[
     "native-tls",
     "tokio-native-tls",
     "hyper-tls",
-    "aws-lc-rs",
-    "aws-lc-sys",
     "cmake",
     "bindgen",
     "cxx",
@@ -101,6 +99,10 @@ const BANNED: &[&str] = &[
     "autocxx-build",
     "cpp_build",
 ];
+
+// Banned crates that the named crates may still depend on directly; mirrors `wrappers` in
+// deny.toml. aws-lc-sys builds with `cc` and keeps `cmake` only for builds LEPIC never makes.
+const BANNED_WRAPPERS: &[(&str, &[&str])] = &[("cmake", &["aws-lc-sys"])];
 
 // ADR 0010 allows these deeper in the graph but not as direct dependencies of
 // a workspace crate. cargo-deny cannot express that rule.
@@ -391,7 +393,7 @@ fn find_violations(policy: &EdgePolicy, metadata: &Metadata) -> Vec<Violation> {
     }
 
     for package in &metadata.packages {
-        if BANNED.contains(&package.name.as_str()) {
+        if BANNED.contains(&package.name.as_str()) && !only_wrappers_use(metadata, &package.name) {
             violations.push(Violation::BannedCrate {
                 name: package.name.clone(),
                 version: package.version.clone(),
@@ -399,6 +401,21 @@ fn find_violations(policy: &EdgePolicy, metadata: &Metadata) -> Vec<Violation> {
         }
     }
     violations
+}
+
+/// Whether `name` has wrappers in [`BANNED_WRAPPERS`], some package depends on it, and every
+/// package that depends on it is one of them.
+fn only_wrappers_use(metadata: &Metadata, name: &str) -> bool {
+    let Some((_, wrappers)) = BANNED_WRAPPERS.iter().find(|(banned, _)| *banned == name) else {
+        return false;
+    };
+    let mut dependents = metadata
+        .packages
+        .iter()
+        .filter(|package| package.dependencies.iter().any(|d| d.name == name))
+        .peekable();
+    dependents.peek().is_some()
+        && dependents.all(|package| wrappers.contains(&package.name.as_str()))
 }
 
 fn impurities(from: &str, dependency: &Dependency) -> Vec<Violation> {
@@ -576,6 +593,35 @@ lepic-telemetry   -> (external only)
             })
             .collect();
         assert_eq!(banned, ["cxx", "link-cplusplus"]);
+    }
+
+    #[test]
+    fn allows_a_banned_crate_only_under_its_wrapper() {
+        let fixture = Fixture::new();
+        fixture.external("cmake");
+        fixture.package(
+            "external/aws-lc-sys",
+            "aws-lc-sys",
+            "[build-dependencies]\ncmake = { path = \"../cmake\" }\n",
+        );
+        fixture.member(
+            "lepic-telemetry",
+            "[dependencies]\naws-lc-sys = { path = \"../../../external/aws-lc-sys\" }\n",
+        );
+        assert_eq!(fixture.violations(), []);
+
+        fixture.member(
+            "lepic-telemetry",
+            "[dependencies]\naws-lc-sys = { path = \"../../../external/aws-lc-sys\" }\n\
+             [build-dependencies]\ncmake = { path = \"../../../external/cmake\" }\n",
+        );
+        assert_eq!(
+            fixture.violations(),
+            [Violation::BannedCrate {
+                name: "cmake".to_owned(),
+                version: "0.1.0".to_owned(),
+            }]
+        );
     }
 
     #[test]
@@ -790,5 +836,27 @@ lepic-telemetry   -> (external only)
             .collect();
         let in_xtask: BTreeSet<&str> = BANNED.iter().copied().collect();
         assert_eq!(in_xtask, in_deny_toml);
+
+        let wrapped_in_deny_toml: BTreeSet<(&str, Vec<&str>)> = deny_toml
+            .lines()
+            .filter_map(|line| {
+                let name = line
+                    .trim()
+                    .strip_prefix("{ crate = \"")?
+                    .split('"')
+                    .next()?;
+                let wrappers = line.split_once("wrappers = [")?.1.split(']').next()?;
+                let wrappers = wrappers
+                    .split(',')
+                    .map(|w| w.trim().trim_matches('"'))
+                    .collect();
+                Some((name, wrappers))
+            })
+            .collect();
+        let wrapped_in_xtask: BTreeSet<(&str, Vec<&str>)> = BANNED_WRAPPERS
+            .iter()
+            .map(|(name, wrappers)| (*name, wrappers.to_vec()))
+            .collect();
+        assert_eq!(wrapped_in_xtask, wrapped_in_deny_toml);
     }
 }

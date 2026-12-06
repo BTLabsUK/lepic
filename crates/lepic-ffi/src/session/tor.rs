@@ -675,6 +675,11 @@ impl Session {
         matches!(&*slot, TorSlot::Running(_))
     }
 
+    /// Whether the relay connections go through tor now.
+    pub(crate) fn relay_through_tor(&self) -> bool {
+        *self.relay_tor.active().borrow()
+    }
+
     /// Wakes the running tor after a pause and, when `network_changed`, has it build new
     /// connections. Nothing to do while tor is still being started.
     pub(crate) async fn refresh_tor(&self, network_changed: bool) -> Result<(), WalletError> {
@@ -905,11 +910,6 @@ impl Session {
     #[cfg(all(test, unix))]
     pub(crate) fn send_through_tor(&self) -> bool {
         *self.send_tor.active().borrow()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn relay_through_tor(&self) -> bool {
-        *self.relay_tor.active().borrow()
     }
 
     #[cfg(all(test, unix))]

@@ -18,6 +18,7 @@ pub mod mock_mux;
 pub mod mock_relay;
 mod mux;
 mod mux_frame;
+pub mod pause;
 mod prefilter;
 mod session;
 pub mod sessions;
@@ -66,6 +67,7 @@ pub use mux_frame::{
     ATTACH_HOST_EXTENSION, ATTACH_SIGNATURE_PREFIX, MAX_ACK_IDS, MAX_ATTACH_PER_FRAME,
     MAX_HOLD_SECS, MAX_MAILBOXES_PER_SOCKET, MUX_EXTENSION, MuxCode, MuxLimits, TXCANCEL_EXTENSION,
 };
+pub use pause::NetworkPause;
 pub use prefilter::{Admission, Prefilter};
 pub use session::{
     Connector, DEFAULT_PLAIN_PORT, EndpointError, ProtocolVersion, RelayEndpoint, RelayStream,

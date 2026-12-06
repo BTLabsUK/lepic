@@ -733,7 +733,8 @@ async fn step<H: Host>(service: &Service<'_, H>, slate: &str) -> Result<(), Prob
                 .min()
         });
         if let Some(answer) = first {
-            finalize(service, slate, answer, Propagation::Stem).await?;
+            let propagation = service.held.wallet.push_propagation();
+            finalize(service, slate, answer, propagation).await?;
             events::payment(service, slate, Change::State(None)).await;
             return Ok(());
         }

@@ -54,6 +54,9 @@ pub struct ChainOutput {
 ///   already spends.
 /// - [`ChainState::coinbase_maturity`]: a coinbase output can be spent in a block at least this
 ///   many blocks after the one that holds it, as the node checks it against the next block.
+/// - [`ChainState::stem_pushes`]: a stem push goes into [`ChainState::stempool`], which
+///   `get_unconfirmed_transactions` does not list, until [`ChainState::fluff_stempool`] or
+///   [`ChainState::mine_block`] takes it.
 ///
 /// Output MMR indices are the outputs' own; `get_pmmr_indices` derives a height range's index
 /// range from the outputs in it, which matches the node whenever every block has an output.
@@ -69,6 +72,12 @@ pub struct ChainState {
     /// Whether a transaction the node takes enters [`Self::pool`], as with a real node. Off by
     /// default: a push then changes nothing and the test mines by hand.
     pub pool_pushes: bool,
+    /// Stem pushes the node took, unlisted, when [`Self::stem_pushes`] is set.
+    pub stempool: Vec<Transaction>,
+    /// Whether a stem push waits in [`Self::stempool`] instead of [`Self::pool`], as Epic node
+    /// 4.1.2 holds it for up to about 3.5 minutes before it fluffs it. Needs
+    /// [`Self::pool_pushes`]; off by default.
+    pub stem_pushes: bool,
     /// The coinbase maturity the node enforces on a push, in blocks. `None`, the default, does
     /// not check it.
     pub coinbase_maturity: Option<u64>,
@@ -96,6 +105,8 @@ impl ChainState {
             kernels: Vec::new(),
             pool: Vec::new(),
             pool_pushes: false,
+            stempool: Vec::new(),
+            stem_pushes: false,
             coinbase_maturity: None,
             genesis_time: Timestamp::from_second(DEFAULT_GENESIS_SECONDS)
                 .unwrap_or(Timestamp::UNIX_EPOCH),
@@ -126,12 +137,26 @@ impl ChainState {
         self
     }
 
-    /// Mines the pool into a block one above the tip, which becomes the tip: the inputs of each
+    /// A stempool like a real node's on top of its pool ([`Self::stem_pushes`]).
+    #[must_use]
+    pub fn with_stempool(mut self) -> Self {
+        self.pool_pushes = true;
+        self.stem_pushes = true;
+        self
+    }
+
+    /// Moves every stem transaction into the listed pool, as the node does when it fluffs them.
+    pub fn fluff_stempool(&mut self) {
+        self.pool.append(&mut self.stempool);
+    }
+
+    /// Mines the pool and the stempool into a block one above the tip, which becomes the tip: the inputs of each
     /// transaction are spent and its outputs and kernels added at the new height, then the pool
     /// is empty. A pool transaction whose inputs are no longer unspent is dropped, as the node
     /// drops it when a block makes it invalid. Returns the new tip height.
     pub fn mine_block(&mut self) -> Height {
         let height = Height::new(self.tip.height.value().saturating_add(1));
+        self.fluff_stempool();
         for transaction in std::mem::take(&mut self.pool) {
             let spendable = transaction.inputs().iter().all(|input| {
                 self.unspent()
@@ -436,9 +461,14 @@ impl PushRefusal {
 }
 
 impl ChainState {
+    /// The transactions of the pool and the stempool.
+    fn pooled(&self) -> impl Iterator<Item = &Transaction> {
+        self.pool.iter().chain(&self.stempool)
+    }
+
     pub(super) fn admit(&self, transaction: &Transaction) -> Result<(), PushRefusal> {
-        // The node looks for the same transaction in its pool before anything else.
-        if self.pool_pushes && self.pool.contains(transaction) {
+        // The node looks for the same transaction in its pools before anything else.
+        if self.pool_pushes && self.pooled().any(|pooled| pooled == transaction) {
             return Err(PushRefusal::Duplicate);
         }
         let threshold = transaction
@@ -473,7 +503,7 @@ impl ChainState {
         }
         let pooled_spend = self.pool_pushes
             && transaction.inputs().iter().any(|input| {
-                self.pool.iter().any(|pooled| {
+                self.pooled().any(|pooled| {
                     pooled
                         .inputs()
                         .iter()

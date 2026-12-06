@@ -25,6 +25,7 @@ use lepic_store::{
 };
 use lepic_wallet::details::CancelledReason;
 use lepic_wallet::finalize::FinalizeError;
+use lepic_wallet::refresh::RecoverOutcome;
 use lepic_wallet::scan::{ScanCancel, ScanOptions};
 use lepic_wallet::self_send::SelfSendError;
 use lepic_wallet::send::SendError;
@@ -36,6 +37,15 @@ fn recover(retrying: &Retrying) -> Result<Recovery, SelfSendError> {
         .sender
         .harness
         .block_on(retrying.sender.wallet.recover(retrying.tx_id))
+        .map(recovering)
+}
+
+/// The recovery a spend back started; the payment was still open.
+pub(crate) fn recovering(outcome: RecoverOutcome) -> Recovery {
+    match outcome {
+        RecoverOutcome::Recovering(recovery) => recovery,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn refused(result: Result<Recovery, SelfSendError>) -> WalletError {
@@ -187,8 +197,40 @@ fn recovers_a_payment_the_node_did_not_take_with_exactly_its_inputs() {
 }
 
 #[test]
+fn a_spend_back_is_pushed_as_the_host_chose() {
+    let retrying = Retrying::failing(MockFailure::PoolRefused);
+    retrying.node().stop_failing(PUSH);
+    retrying
+        .sender
+        .wallet
+        .set_push_propagation(Propagation::Fluff);
+
+    recover(&retrying).unwrap();
+
+    assert_eq!(retrying.node().pushed_propagations(), [Propagation::Fluff]);
+}
+
+#[test]
+fn a_spend_back_named_for_one_call_beats_the_wallet_propagation() {
+    let retrying = Retrying::failing(MockFailure::PoolRefused);
+    retrying.node().stop_failing(PUSH);
+
+    let wallet = &retrying.sender.wallet;
+    retrying
+        .sender
+        .harness
+        .block_on(wallet.recover_as(retrying.tx_id, Propagation::Fluff))
+        .map(recovering)
+        .unwrap();
+
+    assert_eq!(wallet.push_propagation(), Propagation::Stem);
+    assert_eq!(retrying.node().pushed_propagations(), [Propagation::Fluff]);
+}
+
+#[test]
 fn recovers_a_posted_payment_the_node_no_longer_holds() {
     let retrying = Retrying::posted();
+    retrying.sender.harness.pass_stem_window();
 
     let recovery = recover(&retrying).unwrap();
 
@@ -267,8 +309,38 @@ fn recovers_an_expired_payment_and_locks_its_inputs_for_it_again() {
     assert_eq!(retrying.state(), TxState::Expired);
 }
 
+/// An ended payment's kernel is looked up in the pool before a spend back: a pool the node
+/// does not answer for refuses the recovery with the typed answer that names the payment.
 #[test]
-fn refuses_a_payment_whose_kernel_the_node_holds_and_stores_nothing() {
+fn an_unread_pool_refuses_the_recovery_of_an_expired_payment_and_stores_nothing() {
+    let retrying = Retrying::failing(MockFailure::PoolRefused);
+    retrying.at(TIP + 50);
+    retrying.at(CUTOFF - 1);
+    retrying.at(CUTOFF);
+    assert_eq!(retrying.state(), TxState::Expired);
+    retrying.node().stop_failing(PUSH);
+    retrying
+        .node()
+        .fail_next("get_unconfirmed_transactions", MockFailure::Unreachable);
+    let before = stored(&retrying);
+    let pushes = retrying.pushes();
+
+    let error = refused(recover(&retrying));
+
+    assert!(
+        matches!(
+            error,
+            WalletError::PoolUnread { tx_id, error: NodeError::Connect(_) }
+                if tx_id == retrying.tx_id
+        ),
+        "{error:?}"
+    );
+    assert_eq!(stored(&retrying), before);
+    assert_eq!(retrying.pushes(), pushes);
+}
+
+#[test]
+fn refuses_a_payment_whose_kernel_the_node_holds_and_stores_no_recovery() {
     let retrying = Retrying::posted();
     let transaction = retrying.final_transaction();
     let before = stored(&retrying);
@@ -292,7 +364,11 @@ fn refuses_a_payment_whose_kernel_the_node_holds_and_stores_nothing() {
         "{error:?}"
     );
 
-    assert_eq!(stored(&retrying), before);
+    // The chain decided: the send is confirmed and its input spent, as a refresh would
+    // record it; no recovery is stored or pushed.
+    assert_eq!(retrying.state(), TxState::Confirmed);
+    assert_eq!(retrying.funding_status(), OutputStatus::Spent);
+    assert_eq!(stored(&retrying).recoveries, before.recoveries);
     assert_eq!(retrying.pushes(), pushes);
 }
 
@@ -334,20 +410,22 @@ fn an_offline_session_cannot_recover() {
 }
 
 #[test]
-fn a_payment_mined_before_its_recovery_confirms_and_the_recovery_ends() {
+fn a_payment_mined_above_the_node_tip_is_not_recovered_and_confirms_with_the_tip() {
     let retrying = Retrying::posted();
-    // A miner includes the payment in a block the node's tip does not show yet.
+    // The node's outputs show the payment mined in a block its tip does not show, even when
+    // asked again: its answers disagree, so the spend back decides nothing on them.
     retrying.mined_at(&retrying.final_transaction(), TIP + 1);
-    retrying.node().fail_next(PUSH, MockFailure::PoolRefused);
+    let before = stored(&retrying);
+    let pushes = retrying.pushes();
 
-    let recovery = recover(&retrying).unwrap();
+    let error = refused(recover(&retrying));
 
-    assert_eq!(recovery.state, RecoveryState::Failed);
-    assert!(recovery.last_error.is_some());
-    for id in [recovery.sent_tx, recovery.received_tx] {
-        assert_eq!(transaction(&retrying, id).entry.state, TxState::Cancelled);
-    }
-    assert_eq!(funding(&retrying).tx, Some(retrying.tx_id));
+    assert!(
+        matches!(error, WalletError::Node(NodeError::InvalidField { .. })),
+        "{error:?}"
+    );
+    assert_eq!(stored(&retrying), before);
+    assert_eq!(retrying.pushes(), pushes);
 
     retrying.at(TIP + 1);
 
@@ -361,9 +439,7 @@ fn a_payment_mined_before_its_recovery_confirms_and_the_recovery_ends() {
         .collect();
     assert_eq!(credited.len(), 1, "{credited:?}");
     assert_eq!(credited[0].tx, Some(retrying.tx_id));
-    for id in [recovery.sent_tx, recovery.received_tx] {
-        assert_eq!(transaction(&retrying, id).entry.state, TxState::Cancelled);
-    }
+    assert_eq!(retrying.sender.read(|repos| repos.recoveries()), []);
 }
 
 /// The answers of a node that refuses a push it cannot take into its pool.
@@ -1120,7 +1196,10 @@ fn a_recovery_whose_inputs_another_wallet_spent_fails_and_the_payment_ends() {
         assert_eq!(transaction(&retrying, id).entry.state, TxState::Cancelled);
     }
     assert_eq!(retrying.state(), TxState::Cancelled);
-    assert_eq!(retrying.details().cancelled_reason, None);
+    assert_eq!(
+        retrying.details().cancelled_reason,
+        Some(CancelledReason::SpentElsewhere)
+    );
     assert!(
         retrying
             .sender
