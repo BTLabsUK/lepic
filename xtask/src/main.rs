@@ -18,6 +18,7 @@ mod soak;
 mod sources;
 mod upstream;
 mod vectors;
+mod wasm;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ const USAGE: &str = "usage: cargo xtask <command>
 commands:
   budget      [--measurements <file.json>]: size, restore and drain against docs/budgets.md
   check       fmt, clippy, tests, cargo deny, deps-check, legacy-imports, ci-lint, repo-lint,
-              the conformance and fuzz lockfiles, vectors verify and no-legacy
+              the conformance and fuzz lockfiles, vectors verify, no-legacy and wasm-check
   ci-lint     workflow pins, read-only token permissions and checkout credentials
   deps-check  crate edges and banned crates against docs/architecture.md
   fuzz        (--smoke | --full) [--target <name>]... [--jobs <n>]: seed and run the fuzz targets
@@ -49,7 +50,8 @@ commands:
   soak        --iterations <n> [--seed <s>] [--jobs <j>]: randomized differential soak
   upstream-drift
               upstream commits since the ones recorded in upstream.toml
-  vectors     generate [--area <area>] golden vectors, or verify them";
+  vectors     generate [--area <area>] golden vectors, or verify them
+  wasm-check  build the pure crates for wasm32-unknown-unknown (needs clang and llvm-ar)";
 
 fn main() -> ExitCode {
     match run() {
@@ -85,6 +87,7 @@ fn run() -> Result<()> {
         "soak" => soak::run(&root, rest),
         "upstream-drift" => upstream::run(&root),
         "vectors" => vectors::run(&root, rest),
+        "wasm-check" => wasm::run(&root),
         other => bail!("unknown command `{other}`\n\n{USAGE}"),
     }
 }

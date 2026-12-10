@@ -321,6 +321,19 @@ impl ContactRelays {
         self.mailboxes.endpoints()
     }
 
+    /// The legacy Epicbox server, the host of the payments address a card names (tag 09); `None`
+    /// when the wallet has none. A host with no server is given as a name under `invalid`, the
+    /// top-level domain RFC 2606 reserves so that it never resolves.
+    pub fn legacy_endpoint(&self) -> Option<&RelayEndpoint> {
+        let endpoint = &self.epicbox.settings().endpoint;
+        let domain = endpoint
+            .domain()
+            .as_str()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        (domain != "invalid" && !domain.ends_with(".invalid")).then_some(endpoint)
+    }
+
     /// The mailbox an invite, a card or an in-person code names as the one home relay its
     /// field carries: the first of the list.
     pub(crate) fn home(&self) -> RelayEndpoint {

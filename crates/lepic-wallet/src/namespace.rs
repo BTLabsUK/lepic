@@ -68,6 +68,11 @@ pub const RECEIPT_PAYER_KEY_LABEL: &[u8] = b"lepic-wallet receipt payer key v1";
 /// ([`PostRole`]).
 pub const POST_KEY_LABEL: &[u8] = b"lepic-wallet post key v1";
 
+/// The key an account signs in to one site with (ADR 0074): context
+/// `account (u32 BE) || net || SHA-256(key origin) (32) || counter (u8)`, 38 bytes. The key
+/// origin is the site's origin, or the primary origin that lists it.
+pub const SIGN_IN_KEY_LABEL: &[u8] = b"lepic-wallet sign-in key v1";
+
 /// What a check code hashes: this tag, then the receiver's public excess (33 bytes, compressed).
 pub const CHECK_CODE_TAG: &[u8] = b"epic-check/1";
 
@@ -342,6 +347,22 @@ pub fn shared_reply_mailbox_key(
         seed,
         SHARED_REPLY_MAILBOX_LABEL,
         &[&account.to_be_bytes(), &[network.byte()]],
+    )
+}
+
+/// The sign-in key of `account` on `network` for the site whose key origin is `key_origin`
+/// (ADR 0074). Each origin gets its own key, so two sites cannot link one wallet's sign-ins.
+pub fn sign_in_key(
+    seed: &Seed,
+    account: u32,
+    network: Network,
+    key_origin: &str,
+) -> Result<SecretKey, WalletError> {
+    let origin_hash: [u8; 32] = Sha256::digest(key_origin.as_bytes()).into();
+    first_valid_key(
+        seed,
+        SIGN_IN_KEY_LABEL,
+        &[&account.to_be_bytes(), &[network.byte()], &origin_hash],
     )
 }
 
@@ -674,5 +695,30 @@ mod tests {
         let code = check_code(&excess);
         assert_eq!(code.len(), 4);
         assert_eq!(code.parse::<u32>().unwrap(), number % 10_000);
+    }
+
+    #[test]
+    fn a_sign_in_key_is_the_keyed_hash_of_account_network_and_origin_hash() {
+        let public = |account, network, origin: &str| {
+            PublicKey::from_secret_key(&sign_in_key(&seed(1), account, network, origin).unwrap())
+                .unwrap()
+        };
+        let origin = "https://shop.example";
+        let origin_hash: [u8; 32] = Sha256::digest(origin.as_bytes()).into();
+        let expected = keyed(
+            b"lepic-wallet sign-in key v1",
+            &[&[0, 0, 0, 7], &[1], &origin_hash, &[0]],
+        );
+        let base = public(7, Network::Floonet, origin);
+        assert_eq!(
+            base,
+            PublicKey::from_secret_key(&SecretKey::from_array(expected).unwrap()).unwrap()
+        );
+        assert_ne!(base, public(8, Network::Floonet, origin));
+        assert_ne!(base, public(7, Network::Mainnet, origin));
+        assert_ne!(
+            base,
+            public(7, Network::Floonet, "https://shop.example:8443")
+        );
     }
 }

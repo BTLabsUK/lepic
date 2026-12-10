@@ -297,7 +297,7 @@ A card is a self-signed TLV list, the rules of 3.3, at most 1,024 bytes. It take
 | `06` | sig key | 32: Ed25519 `sig_pk` for this contact, not of small order |
 | `07` | hint key | 32: `hint_key` for this contact |
 | `08` | mailbox | Epicbox address `key@domain[:port]`, at most 128 bytes: where this contact delivers to the owner. A wallet's `box_pk` on the home relay, or a service's shared inbox |
-| `09` | payments address | Optional: the owner's ordinary Epicbox address, as `key` or `key@relay`, for plain sends |
+| `09` | payments address | Optional: the owner's ordinary Epicbox address, as `key` or `key@relay`, for plain sends. A wallet names its legacy Epicbox address; with no legacy server, the host of its first mailbox |
 | `0A` | home onion | Optional onion domain of the home relay, used when Tor is on |
 | `0B` | caps | u16, bits below |
 | `0C` | max envelope version | u8 |
@@ -333,8 +333,10 @@ K   = HKDF(salt = "lepic/addr-proof/1",
   (the invite commits to it), the invite in an update.
 - The verifier's key is its own mailbox key of this pairing. For the inviter it is its card's tag
   `08` key, which the invite repeats (7.1).
-- A contact update carries a proof only when the sender's payments address changed. A bad proof on
-  an update keeps the stored address; the card is taken for its other fields.
+- A contact update carries the proof of the payments address its card names. A bad proof on an
+  update keeps the stored address; the card is taken for its other fields. A card that names the
+  key the pairing already proved is believed without a matching proof: only the host differs, and
+  the contact signed the card. The stored address then takes the new host.
 - The verifier can compute the same MAC, so the proof convinces nobody else.
 - A reply or confirm for a pairing that expects a payments address fails with
   `AddressProofMissing` (kind 82) when the proof is absent or does not verify, and with

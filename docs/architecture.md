@@ -69,8 +69,8 @@ for the network type, but it does no I/O itself.
 | [`lepic-ffi`](../crates/lepic-ffi/README.md) | host | flutter_rust_bridge API for the app |
 
 `xtask` holds the repository's own tooling; `cargo xtask` with no command lists it. Outside the
-workspace sit `conformance/`, `fuzz/`, `interop/`, `console/` and the vendored secp256k1-zkp in
-`third_party/`.
+workspace sit `conformance/`, `fuzz/`, `interop/`, `console/`, `wasm/` (the sign-in verifier of
+ADR 0074, built for wasm32) and the vendored secp256k1-zkp in `third_party/`.
 
 ## Allowed dependency edges
 

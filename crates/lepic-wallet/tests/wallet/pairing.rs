@@ -34,6 +34,7 @@ use lepic_wallet_contacts::{
 use rand::SeedableRng;
 use world::{Party, World};
 
+mod legacy_address;
 mod relays;
 
 #[test]
@@ -3093,8 +3094,7 @@ fn as_paired_before_address_proofs(party: &Party, contact: ContactId) {
         record.facts.payments_address = None;
         record.facts.payments_key = None;
         record.facts.peer_features = 0;
-        repos.put_contact(&record)?;
-        repos.delete_setting("contact.address-cards")
+        repos.put_contact(&record)
     });
 }
 

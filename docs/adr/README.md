@@ -88,3 +88,4 @@ they were written, and the file names do not change.
 | [0071](0071-reorged-send-inputs.md) | A send whose inputs a reorganisation took waits for them | accepted |
 | [0072](0072-matching-payments-to-orders.md) | Matching payments to orders: invoices and the payment check on every lane | accepted |
 | [0073](0073-interop-and-conformance-node-4-1-3.md) | Interop and conformance on epic v4.1.3 | accepted |
+| [0074](0074-sign-in-with-epic-cash.md) | Sign in with Epic Cash | proposed |

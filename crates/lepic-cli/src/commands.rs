@@ -105,6 +105,7 @@ pub(crate) mod proof;
 #[cfg(unix)]
 mod serve;
 pub(crate) mod shell;
+mod sign_in;
 
 /// The directory inside the data directory that holds the wallet's tor files.
 const TOR_DIR: &str = "tor";
@@ -282,6 +283,7 @@ impl<H: Host> Run<'_, H> {
             Command::Epic1(args) => self.epic1(args).await,
             Command::Epictx(command) => self.epictx(command).await,
             Command::Proof(command) => self.proof(command).await,
+            Command::SignIn(command) => self.sign_in(command).await,
             Command::Mailbox(command) => self.mailbox(command).await,
             Command::Profile(command) => self.profile(command).await,
             Command::Serve(args) => self.serve(args).await,

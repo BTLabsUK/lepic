@@ -9,7 +9,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::cargo;
 
-const WORKSPACES: &[&str] = &["conformance", "fuzz", "interop/probe", "interop/capture"];
+const WORKSPACES: &[&str] = &[
+    "conformance",
+    "fuzz",
+    "interop/probe",
+    "interop/capture",
+    "wasm/signin-verifier",
+];
 
 pub(crate) fn run(root: &Path) -> Result<()> {
     check(root, WORKSPACES)

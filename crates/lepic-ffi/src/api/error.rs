@@ -12,6 +12,7 @@ use lepic_wallet::scan::ScanError;
 use lepic_wallet::selection::SelectionError;
 use lepic_wallet::self_send::SelfSendError;
 use lepic_wallet::send::SendError;
+use lepic_wallet::sign_in::SignInError;
 use lepic_wallet::{FinalizeError, ReceiveError};
 use lepic_wallet_contacts::{
     ContactEncodeError, ContactError, Epic1Refusal, InPersonRefusal, MailboxListError,
@@ -327,6 +328,23 @@ pub enum WalletErrorKind {
     /// The node did not answer the read of its transaction pool, so a transaction it may hold
     /// is not cancelled. Nothing changed; try again once the node answers.
     PoolUnread,
+    /// The text is not a sign-in request this wallet accepts: not an `epic-signin:` link, a
+    /// parameter missing, repeated, unknown or malformed, a callback on another origin, or a
+    /// local test origin outside the test network. Nothing was signed.
+    SignInBadLink,
+    /// The sign-in request expired, or expires more than 10 minutes from now (check the
+    /// device's clock). Nothing was signed; ask the site for a new one.
+    SignInExpired,
+    /// The sign-in request is for the other network. Nothing was signed.
+    SignInWrongNetwork,
+    /// The primary site's list does not name the site that asks. Nothing was signed.
+    SignInNotRelated,
+    /// The primary site's list could not be read or is malformed. Nothing was signed.
+    SignInRelatedUnavailable,
+    /// The site answered the signed answer with an error status. The site did not accept it.
+    SignInSiteRefused,
+    /// The site could not be reached with the signed answer.
+    SignInSiteUnreachable,
 }
 
 impl WalletErrorKind {
@@ -454,6 +472,13 @@ impl WalletErrorKind {
             Self::InputsReorged => 126,
             Self::NeedsSpendBack => 127,
             Self::PoolUnread => 128,
+            Self::SignInBadLink => 129,
+            Self::SignInExpired => 130,
+            Self::SignInWrongNetwork => 131,
+            Self::SignInNotRelated => 132,
+            Self::SignInRelatedUnavailable => 133,
+            Self::SignInSiteRefused => 134,
+            Self::SignInSiteUnreachable => 135,
         }
     }
 }
@@ -621,6 +646,7 @@ fn engine_kind(error: &lepic_wallet::WalletError) -> WalletErrorKind {
         E::NotRecoverable(_) => WalletErrorKind::NotRecoverable,
         E::AppData(error) => app_data_kind(error),
         E::InvalidListing => WalletErrorKind::InvalidArgument,
+        E::SignIn(error) => sign_in_kind(error),
         _ => WalletErrorKind::Other,
     }
 }
@@ -774,6 +800,27 @@ impl From<FinalizeError> for WalletError {
             _ => WalletErrorKind::Other,
         };
         Self::chained(kind, &error)
+    }
+}
+
+impl From<SignInError> for WalletError {
+    fn from(error: SignInError) -> Self {
+        Self::chained(sign_in_kind(&error), &error)
+    }
+}
+
+fn sign_in_kind(error: &SignInError) -> WalletErrorKind {
+    match error {
+        SignInError::WrongNetwork { .. } => WalletErrorKind::SignInWrongNetwork,
+        SignInError::Expired | SignInError::ExpiryTooFar => WalletErrorKind::SignInExpired,
+        SignInError::NotRelated { .. } => WalletErrorKind::SignInNotRelated,
+        SignInError::RelatedUnavailable { .. } | SignInError::RelatedMalformed { .. } => {
+            WalletErrorKind::SignInRelatedUnavailable
+        }
+        SignInError::SiteRefused { .. } => WalletErrorKind::SignInSiteRefused,
+        SignInError::SiteUnreachable { .. } => WalletErrorKind::SignInSiteUnreachable,
+        SignInError::Signing => WalletErrorKind::Other,
+        _ => WalletErrorKind::SignInBadLink,
     }
 }
 
@@ -1155,6 +1202,13 @@ mod tests {
             (K::InputsReorged, 126),
             (K::NeedsSpendBack, 127),
             (K::PoolUnread, 128),
+            (K::SignInBadLink, 129),
+            (K::SignInExpired, 130),
+            (K::SignInWrongNetwork, 131),
+            (K::SignInNotRelated, 132),
+            (K::SignInRelatedUnavailable, 133),
+            (K::SignInSiteRefused, 134),
+            (K::SignInSiteUnreachable, 135),
         ];
         for (kind, code) in expected {
             assert_eq!(kind.code(), code, "{kind:?}");

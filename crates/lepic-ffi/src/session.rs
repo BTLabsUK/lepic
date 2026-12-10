@@ -116,6 +116,7 @@ mod mailboxes;
 mod network;
 mod pushed;
 mod servers;
+mod sign_in;
 
 use servers::EpicboxSlot;
 
@@ -265,7 +266,7 @@ pub(crate) struct Session {
     node_tor: Arc<RelayTor>,
     /// The same for HTTP sends to other wallets; it follows the wallet's tor like
     /// `relay_tor`, with no setting: while tor runs or is expected they go through it.
-    #[cfg(feature = "tor")]
+    /// Sign-in's site requests take the same route, so a build without tor keeps it too.
     send_tor: Arc<RelayTor>,
     /// `expect_tor` was called and no start followed yet: a stop keeps the relay waiting.
     #[cfg(feature = "tor")]
@@ -698,7 +699,6 @@ impl Session {
             tor_starts: AtomicU64::new(0),
             relay_tor,
             node_tor,
-            #[cfg(feature = "tor")]
             send_tor,
             #[cfg(feature = "tor")]
             tor_expected: AtomicBool::new(false),

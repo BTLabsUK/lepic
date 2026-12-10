@@ -126,6 +126,7 @@ after something went wrong. `lepic GROUP --help` lists a group.
 | mailbox | | `mailbox list`, `mailbox add`, `mailbox remove`, `mailbox probe` | |
 | epictx | | `epictx open` | |
 | proof | | `proof export`, `proof verify` | |
+| sign-in | | `sign-in check`, `sign-in approve` | |
 | profile | | `profile show`, `profile set`, `profile domain show`, `profile domain file`, `profile domain attach` | |
 | serve | `serve` | | |
 | api | | `api client add`, `api client list`, `api client remove` | |
@@ -939,6 +940,36 @@ it on for every epic1 payment; see [Configuration](configuration.md).
 
 Through `lepic serve`, `POST /api/v1/payments` takes `require_proof` and
 `GET /api/v1/payments/{id}/proof` returns the proof; see [the API guide](api/README.md).
+
+## Sign in to websites
+
+A website that offers "Sign in with Epic Cash" shows an `epic-signin:` link or its QR code. The
+wallet signs a short message with a key it derives for that site from the recovery phrase and
+the site's origin; the site checks the signature, and the public key is the wallet's account id
+at the site. Each site gets its own key, so sites cannot link a wallet's accounts. Sign-ins use
+the default account and store nothing. [ADR 0074](adr/0074-sign-in-with-epic-cash.md) has the
+link, message and answer formats.
+
+| Command | What it does |
+|---|---|
+| `sign-in check LINK` | Checks the link and prints the site and the account id it would see; signs nothing |
+| `sign-in approve LINK [--no-send]` | Checks the link, signs, and posts the answer to the site or prints the URL that carries it |
+
+The link must be for the network of `--network`; `http://localhost` and `http://127.0.0.1`
+sites are accepted on floonet only. A link that names a primary origin (`primary=`) is signed
+with the primary's key, and only when `https://<primary>/.well-known/epic-signin` lists the
+origin that asks. `--no-send` prints the signed answer as JSON and sends nothing.
+
+It exits 7 (`rejected`) for a link that does not parse, is for another network, has expired or
+expires more than ten minutes ahead, an origin the primary does not list, or a site that refuses
+the answer, and 10 (`transport`) when the primary's list or the site cannot be reached. It opens
+the wallet, so it does not run while `lepic serve` holds the data directory.
+
+The primary's list and the site are reached directly, never through Tor. With
+`--connection-mode offline`, or while Tor is expected and `http_direct` is off, a command that
+would reach either exits 3 before it opens the wallet. A link without `primary=` reaches no site
+for `check`, `approve --no-send` or a `ret=redirect` link, so these still run. A `localhost` site
+is reached while Tor is expected.
 
 ## Mailboxes
 

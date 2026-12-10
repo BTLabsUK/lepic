@@ -224,7 +224,9 @@ A change is finished when a test shows it works and would have shown it broken.
 without default features, `cargo nextest run --workspace --locked --no-fail-fast`, the doctests
 (`cargo test --workspace --doc --locked`), `cargo deny check`, then `deps-check`,
 `legacy-imports`, `ci-lint`, `repo-lint`, the lockfile check of `conformance/`, `fuzz/`,
-`interop/probe/` and `interop/capture/`, `vectors verify` and `no-legacy`. `legacy-imports`
+`interop/probe/`, `interop/capture/` and `wasm/signin-verifier/`, `vectors verify`, `no-legacy` and
+`wasm-check`, which builds the pure crates for `wasm32-unknown-unknown` (it needs `clang` and an
+`llvm-ar`). `legacy-imports`
 checks the `use` lines and paths of the legacy lane; it cannot see a native item reached through
 a method call or re-exported under another path.
 

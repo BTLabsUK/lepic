@@ -1353,8 +1353,8 @@ where
     }
 
     /// Gives every contact pairing our card with the new payments address (tag 09) and its
-    /// proof after the wallet's relay changed, once for each payments address. Queued in one
-    /// write per contact.
+    /// proof after its legacy Epicbox server changed or was set. A card that names it is not sent
+    /// again. Queued in one write for all contacts; a contact whose card cannot be read is skipped.
     async fn send_address_cards(&self, relays: &ContactRelays) -> Result<(), ContactError> {
         let network = self.wallet.config().network;
         let features = self.wallet.config().pairing_features();

@@ -1,0 +1,44 @@
+[package]
+name = "lepic-signin-verifier"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Verifies a Sign in with Epic Cash answer (ADR 0074), natively or in a browser through wasm"
+
+# Its own workspace: a demonstration that builds for wasm32-unknown-unknown from LEPIC's pure
+# crates. It is no part of the product, and its wasm-bindgen pin stays out of the product graph.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lepic-crypto = { path = "../../crates/lepic-crypto" }
+# Versions as the product workspace resolves them.
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.1", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The wasm-bindgen CLI that generates the page's glue must be this exact version.
+wasm-bindgen = "=0.2.105"
+# secp256k1-zkp's rand reaches getrandom; in a browser it takes randomness from crypto.getRandomValues.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[dev-dependencies]
+blake2 = { version = "=0.11.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

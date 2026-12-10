@@ -539,7 +539,7 @@ fn address_proofs(pins: &KeysPins<'_>) -> Result<Vec<Rendered>, Error> {
 }
 
 /// The network byte of the contact formats: 0 mainnet, 1 floonet.
-fn net_byte(network: Network) -> u8 {
+pub(super) fn net_byte(network: Network) -> u8 {
     match network {
         Network::Mainnet => 0,
         Network::Floonet => 1,
@@ -547,7 +547,7 @@ fn net_byte(network: Network) -> u8 {
 }
 
 /// The first valid secp256k1 key of `label` and `context` followed by a counter from 0 up.
-fn first_valid_key(
+pub(super) fn first_valid_key(
     secp: &Secp256k1,
     seed: &[u8],
     label: &[u8],

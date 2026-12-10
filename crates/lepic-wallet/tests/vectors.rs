@@ -677,3 +677,68 @@ fn check_codes_are_the_vectors() {
         );
     }
 }
+
+/// `testdata/vectors/keys/sign_in_key_*.json`: the sign-in key of each account, network and key
+/// origin is the generator's secp256k1 key (ADR 0074).
+#[test]
+fn sign_in_keys_are_the_vectors() {
+    for name in ["sign_in_key_seed32", "sign_in_key_seed16"] {
+        let vector = keys_vector(name);
+        let seed = seed_of(&vector);
+        let cases = vector["expected"]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 12, "{name}");
+        for case in cases {
+            let key = lepic_wallet::namespace::sign_in_key(
+                &seed,
+                account_of(case),
+                network_of(case),
+                case["key_origin"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_mailbox_key(name, case, &key);
+        }
+    }
+}
+
+/// `testdata/vectors/keys/sign_in_answers.json`: each link parses to its key origin, and the
+/// wallet's answer signed at the case's second has the generator's text, digest, signature,
+/// JSON and redirect URL.
+#[test]
+fn sign_in_answers_are_the_vectors() {
+    use lepic_wallet::sign_in::{ReturnMode, SignInAnswer, SignInRequest, digest};
+    let vector = keys_vector("sign_in_answers");
+    let seed = seed_of(&vector);
+    let account = u32::try_from(vector["inputs"]["account"].as_u64().unwrap()).unwrap();
+    let cases = vector["expected"]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let request = SignInRequest::parse(case["link"].as_str().unwrap()).unwrap();
+        assert_eq!(request.key_origin, case["key_origin"], "{case}");
+        let network = match request.network {
+            lepic_primitives::params::Network::Mainnet => lepic_contact::Network::Mainnet,
+            lepic_primitives::params::Network::Floonet => lepic_contact::Network::Floonet,
+        };
+        let key =
+            lepic_wallet::namespace::sign_in_key(&seed, account, network, &request.key_origin)
+                .unwrap();
+        let issued: jiff::Timestamp = case["issued_at"].as_str().unwrap().parse().unwrap();
+        let answer = SignInAnswer::sign(&request, &key, issued).unwrap();
+        assert_eq!(answer.key, case["key"], "{case}");
+        assert_eq!(answer.message(), case["message"], "{case}");
+        assert_eq!(
+            digest(&answer.message()).as_slice(),
+            hex_bytes(case["digest"].as_str().unwrap()),
+            "{case}"
+        );
+        assert_eq!(answer.signature, case["signature"], "{case}");
+        assert_eq!(answer.to_json(), case["answer"], "{case}");
+        match request.return_mode {
+            ReturnMode::Redirect => assert_eq!(
+                answer.redirect_url(&request.callback),
+                case["redirect_url"],
+                "{case}"
+            ),
+            ReturnMode::Post => assert!(case.get("redirect_url").is_none(), "{case}"),
+        }
+    }
+}

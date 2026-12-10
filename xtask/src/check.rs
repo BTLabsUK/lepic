@@ -3,7 +3,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::{cargo, ci_lint, deps_check, legacy_imports, lockfiles, no_legacy, repo_lint, vectors};
+use crate::{
+    cargo, ci_lint, deps_check, legacy_imports, lockfiles, no_legacy, repo_lint, vectors, wasm,
+};
 
 const STEPS: &[(&str, &[&str])] = &[
     // Run from the workspace root, `cargo fmt` checks every member; `--all` would also check the
@@ -80,6 +82,7 @@ pub(crate) fn run(root: &Path) -> Result<()> {
         ("lockfiles", lockfiles::run),
         ("vectors verify", vectors::verify),
         ("no-legacy", no_legacy::run),
+        ("wasm-check", wasm::run),
     ];
     for (name, gate) in gates {
         eprintln!("xtask check: {name}");

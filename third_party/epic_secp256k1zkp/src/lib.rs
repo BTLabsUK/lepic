@@ -38,12 +38,23 @@ extern crate arrayvec;
 extern crate serde;
 extern crate serde_json as json;
 
-extern crate libc;
+// The C types of the FFI. The libc crate is empty on wasm32-unknown-unknown, so there they come
+// from core::ffi (the same types); every other target keeps using libc.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use libc as ctypes;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod ctypes {
+    pub use core::ffi::{c_int, c_uchar, c_uint, c_void};
+    #[allow(non_camel_case_types)]
+    pub type size_t = usize;
+}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_alloc;
 pub extern crate rand;
 
 extern crate zeroize;
 
-use libc::size_t;
+use crate::ctypes::size_t;
 use rand::{Rng, RngExt};
 use std::{fmt, ops, ptr};
 
@@ -115,7 +126,7 @@ impl Signature {
                 secp.ctx,
                 &mut ret,
                 data.as_ptr(),
-                data.len() as libc::size_t,
+                data.len() as ctypes::size_t,
             ) == 1
             {
                 Ok(Signature(ret))
@@ -158,7 +169,7 @@ impl Signature {
                 secp.ctx,
                 &mut ret,
                 data.as_ptr(),
-                data.len() as libc::size_t,
+                data.len() as ctypes::size_t,
             ) == 1
             {
                 Ok(Signature(ret))

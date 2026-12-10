@@ -55,6 +55,18 @@ fn main() {
                .define("ENABLE_MODULE_AGGSIG", Some("1"))
                .define("ENABLE_MODULE_SCHNORRSIG", Some("1"));
 
+    // wasm32-unknown-unknown has no libc: the C code gets the declarations it needs from
+    // wasm-sysroot/, and the allocator from src/wasm_alloc.rs. Other targets are unchanged.
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_arch == "wasm32" && target_os == "unknown" {
+        base_config
+            .include("wasm-sysroot")
+            .flag("-ffreestanding")
+            .flag("-fno-builtin-malloc")
+            .flag("-Wno-unused-parameter");
+    }
+
     // secp256k1-zkp
     base_config
         .file("depend/secp256k1-zkp/contrib/lax_der_parsing.c")

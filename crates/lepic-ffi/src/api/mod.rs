@@ -14,6 +14,7 @@ pub mod invoice;
 pub mod policy;
 pub mod runtime;
 pub mod secret_store;
+pub mod sign_in;
 pub mod testing;
 pub mod tor;
 pub mod types;

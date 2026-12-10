@@ -1,0 +1,11 @@
+{
+  "expires_at": "2026-12-09T10:05:00Z",
+  "issued_at": "2026-12-09T10:00:00Z",
+  "key": "037c93c8c3cbea6f021c0d61516db3cffed98fe53445a897966495595c1028c648",
+  "key_origin": "https://shop.example",
+  "network": "mainnet",
+  "nonce": "q9Ztq7vWn2E4xX0bJmR8sA",
+  "origin": "https://shop.example",
+  "signature": "304402204b16e63e10931f4631876a3f0ab9a533d6e4ca5d1fc0224334baea52f48d3ccc022022cd3e05ded1c432e90850c9b4de2e05f2c38fcb19d61d6326c531411fcdb434",
+  "v": 1
+}

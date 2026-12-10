@@ -122,6 +122,8 @@ fn the_tree_has_every_planned_command() {
         "api client remove",
         "proof export",
         "proof verify",
+        "sign-in check",
+        "sign-in approve",
         "shell",
     ] {
         assert!(

@@ -175,6 +175,9 @@ pub enum Command {
     /// Export and verify payment proofs of payments to an epic1 address
     #[command(subcommand, after_help = PROOF_HELP)]
     Proof(ProofCommand),
+    /// Sign in to a website with an epic-signin link
+    #[command(name = "sign-in", subcommand, after_help = SIGN_IN_HELP)]
+    SignIn(SignInCommand),
     /// Show or change what this wallet tells its paired contacts about the host
     #[command(subcommand)]
     Profile(ProfileCommand),
@@ -201,6 +204,13 @@ The payee of a payment to an epic1 address signs a payment proof into its answer
 wallet keeps it with the payment. It shows that the address's owner took this amount in the
 transaction whose kernel it names. It names no payer. Anyone can verify it without a wallet; only
 the chain shows the transaction was posted.";
+
+const SIGN_IN_HELP: &str = "\
+A website shows an epic-signin link or its QR code. The wallet signs a short message with a key
+it derives for the site from the recovery phrase and the site's origin, and the site checks it:
+the key is the wallet's account id at the site. A link that names a primary origin is signed
+with the primary's key, and only when https://<primary>/.well-known/epic-signin lists the origin
+that asks. Sign-ins use the default account and store nothing.";
 
 const SHELL_HELP: &str = "\
 Opens the wallet once and keeps it open between commands, which are typed without `lepic`. Tab
@@ -1475,6 +1485,31 @@ pub enum EpictxCommand {
 A lepic.v1 slate is shown field by field, with its network, kernel features, header version and \
 tail; any other slate as its V3 JSON.")]
     Open(EpictxOpenArgs),
+}
+
+#[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
+pub enum SignInCommand {
+    /// Check a sign-in link and show the site and the account id it would see; signs nothing
+    Check(SignInArgs),
+    /// Sign in: check the link, sign and send the answer to the site
+    Approve(SignInApproveArgs),
+}
+
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
+pub struct SignInArgs {
+    /// The epic-signin: link
+    #[arg(value_name = "LINK")]
+    pub link: String,
+}
+
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
+pub struct SignInApproveArgs {
+    #[command(flatten)]
+    pub request: SignInArgs,
+    /// Print the signed answer and send nothing
+    #[arg(long)]
+    #[serde(default)]
+    pub no_send: bool,
 }
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]

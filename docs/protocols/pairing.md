@@ -32,9 +32,10 @@ Ordinary slots run from 0 to 65,535 (`SLOT_COUNT`). Private pairings take slots 
 
 A **card** is a self-signed TLV list of at most 1,024 bytes (`MAX_CARD_LEN`). It holds a name
 (at most 48 bytes), the three public keys, the slot, an optional payments address, caps and a
-`seq` ([§6.1](../rfcs/0002-contact-pairing.md#61-fields)). A stored card is replaced only by one
-with the same keys, a valid signature and a higher `seq`. The name is a claim: the app shows the
-user's own label first.
+`seq` ([§6.1](../rfcs/0002-contact-pairing.md#61-fields)). The payments address is the wallet's
+legacy Epicbox address; a wallet with no legacy Epicbox server names the host of its first
+mailbox. A stored card is replaced only by one with the same keys, a valid signature and a
+higher `seq`. The name is a claim: the app shows the user's own label first.
 
 As text a card is `epiccash://contact/1/<base64url of card || H(H(card))[0..4]>`. `contact`,
 `pair`, `pair-reply` and `pair-confirm` links all end with this checksum.

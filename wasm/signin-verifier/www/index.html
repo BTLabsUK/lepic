@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in with Epic Cash: verifier</title>
+<style>
+  :root { --bg:#111418; --panel:#1a1f25; --text:#e6e9ee; --muted:#9aa3ad; --line:#2b323b;
+          --ok:#3fb67a; --bad:#e5534b; --accent:#6ea8fe; }
+  [data-theme="light"] { --bg:#f6f7f9; --panel:#ffffff; --text:#1b1f24; --muted:#5b6470;
+          --line:#d8dde3; --ok:#1d8a52; --bad:#c4352d; --accent:#1f5fcc; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:20px 16px 48px; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  h1 { font-size:20px; margin:0; }
+  h2 { font-size:16px; margin:0 0 8px; }
+  p { color:var(--muted); margin:8px 0; }
+  button { background:var(--panel); color:var(--text); border:1px solid var(--line);
+           border-radius:8px; padding:6px 12px; font:inherit; cursor:pointer; }
+  button.primary { border-color:var(--accent); color:var(--accent); }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+            padding:14px; margin-top:16px; }
+  textarea, pre { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line);
+                  border-radius:8px; padding:10px; margin:0;
+                  font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+                  white-space:pre-wrap; word-break:break-all; }
+  textarea { min-height:190px; resize:vertical; }
+  .verdict { font-weight:600; margin-top:10px; padding:8px 10px; border-radius:8px;
+             border:1px solid currentColor; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center; }
+  label { color:var(--muted); font-size:13px; }
+  input, select { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px;
+          padding:6px 8px; font:13px ui-monospace, monospace; min-width:220px; flex:1; }
+  code { font-family:ui-monospace, monospace; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Sign in with Epic Cash: verifier</h1>
+    <button id="theme" type="button">Light</button>
+  </header>
+  <p>This page checks a sign-in answer in the browser with LEPIC's own secp256k1 code compiled
+     to WebAssembly (ADR 0074). It checks the fields, the site's origin, the key origin the site
+     expects and the network it asked for, rebuilds the signed text and verifies the signature. A real site also checks on its server that it issued the nonce, that
+     the nonce is unused and that it has not expired.</p>
+  <p id="load" class="bad"></p>
+
+  <section>
+    <h2>1. The sample answer</h2>
+    <p>Signed by LEPIC's native test signer for <code>https://shop.example</code>, from a test
+       seed.</p>
+    <pre id="sample-json"></pre>
+    <h2 style="margin-top:12px">Signed text, rebuilt</h2>
+    <pre id="sample-text"></pre>
+    <div id="sample-verdict" class="verdict"></div>
+  </section>
+
+  <section>
+    <h2>2. The same answer, tampered</h2>
+    <p>The last character of the nonce is changed, as a replay with a forged nonce would be.</p>
+    <pre id="tampered-json"></pre>
+    <div id="tampered-verdict" class="verdict"></div>
+  </section>
+
+  <section>
+    <h2>3. A related origin</h2>
+    <p>The shop moved to <code>https://new.shop.example</code> and lists it in
+       <code>https://shop.example/.well-known/epic-signin</code>. The wallet signs for the new
+       origin with the key of the primary origin, so the account id is the same as in sample 1.</p>
+    <pre id="related-json"></pre>
+    <div id="related-verdict" class="verdict"></div>
+    <p>A site that expects its own key instead of the primary's refuses it:</p>
+    <div id="related-own-verdict" class="verdict"></div>
+  </section>
+
+  <section>
+    <h2>4. Try your own</h2>
+    <p>Edit the answer, the site's origin, the key origin or the network and verify again. The key origin is
+       the site's primary origin, or the site's own origin when it has none.</p>
+    <textarea id="own" spellcheck="false"></textarea>
+    <div class="row">
+      <label for="origin">Site origin</label>
+      <input id="origin" value="https://shop.example" spellcheck="false">
+    </div>
+    <div class="row">
+      <label for="key-origin">Key origin</label>
+      <input id="key-origin" value="https://shop.example" spellcheck="false">
+    </div>
+    <div class="row">
+      <label for="network">Network</label>
+      <select id="network">
+        <option value="mainnet">mainnet</option>
+        <option value="floonet">floonet</option>
+      </select>
+      <button id="verify" class="primary" type="button">Verify</button>
+    </div>
+    <div id="own-verdict" class="verdict" hidden></div>
+  </section>
+</main>
+<script type="module">
+  import init, { verifySignIn, signedText } from "./pkg/lepic_signin_verifier.js";
+
+  const $ = (id) => document.getElementById(id);
+  const theme = $("theme");
+  theme.addEventListener("click", () => {
+    const light = document.documentElement.dataset.theme === "dark";
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+    theme.textContent = light ? "Dark" : "Light";
+  });
+
+  function show(el, json, origin, keyOrigin, network = "mainnet") {
+    el.hidden = false;
+    try {
+      const key = verifySignIn(json, origin, keyOrigin, network);
+      el.className = "verdict ok";
+      el.textContent = "Verified. Account id: " + key;
+      return true;
+    } catch (error) {
+      el.className = "verdict bad";
+      el.textContent = "Rejected: " + (error.message || error);
+      return false;
+    }
+  }
+
+  try {
+    await init();
+    const sample = await (await fetch("./sample.json")).text();
+    const origin = "https://shop.example";
+    $("sample-json").textContent = sample.trim();
+    $("sample-text").textContent = signedText(sample);
+    show($("sample-verdict"), sample, origin, origin);
+
+    const answer = JSON.parse(sample);
+    const last = answer.nonce.slice(-1);
+    answer.nonce = answer.nonce.slice(0, -1) + (last === "B" ? "C" : "B");
+    const tampered = JSON.stringify(answer, null, 2);
+    $("tampered-json").textContent = tampered;
+    show($("tampered-verdict"), tampered, origin, origin);
+
+    const related = await (await fetch("./sample-related.json")).text();
+    const moved = "https://new.shop.example";
+    $("related-json").textContent = related.trim();
+    show($("related-verdict"), related, moved, origin);
+    show($("related-own-verdict"), related, moved, moved);
+
+    $("own").value = sample.trim();
+    $("verify").addEventListener("click", () => show($("own-verdict"), $("own").value,
+      $("origin").value.trim(), $("key-origin").value.trim(), $("network").value));
+  } catch (error) {
+    $("load").textContent = "Could not load the verifier: " + (error.message || error);
+  }
+</script>
+</body>
+</html>

@@ -17,7 +17,7 @@ use crate::Secp256k1;
 use crate::ffi;
 use crate::key::{PublicKey, SecretKey};
 use crate::{AggSigPartialSignature, Error, Message, Signature};
-use libc::size_t;
+use crate::ctypes::size_t;
 use rand::{RngExt, rng};
 use std::ptr;
 

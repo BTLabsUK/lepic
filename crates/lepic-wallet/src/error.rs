@@ -119,6 +119,10 @@ pub enum WalletError {
     /// No counter value made a valid secp256k1 key of a namespace label.
     #[error("no valid key for the namespace label")]
     NoValidKey,
+    /// A sign-in request the wallet does not answer (ADR 0074), such as one that expired
+    /// before it was signed.
+    #[error(transparent)]
+    SignIn(#[from] crate::sign_in::SignInError),
 }
 
 impl From<SecretVaultError> for WalletError {

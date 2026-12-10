@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Keys area: mnemonics, BIP32 derivation, commitments, switch commitments, range proofs from both
 //! proof builders and their rewinds, Epicbox address keys, payment-proof keys and the encrypted
-//! `wallet.seed` file, all computed by the reference node and wallet code.
+//! `wallet.seed` file, all computed by the reference node and wallet code, and the keys of the
+//! LEPIC namespace with what they sign (sign-in keys and answers among them).
 //!
 //! Every case is deterministic except the seed file, whose salt and nonce upstream draws itself.
 
@@ -15,6 +16,7 @@ mod pairing_keys;
 mod proofs;
 mod receipt;
 mod seed_file;
+mod sign_in;
 
 use epic_keychain::{ExtKeychain, ExtKeychainPath, Identifier, Keychain, SwitchCommitmentType};
 use serde::Serialize;
@@ -146,6 +148,7 @@ pub(crate) fn generate(pins: &Pins) -> Result<Vec<Rendered>, Error> {
     vectors.extend(namespace::generate(&pins)?);
     vectors.extend(pairing_keys::generate(&pins)?);
     vectors.extend(receipt::generate(&pins)?);
+    vectors.extend(sign_in::generate(&pins)?);
     Ok(vectors)
 }
 

@@ -16,7 +16,7 @@
 
 //! # Pedersen commitments and related range proofs
 
-use libc::size_t;
+use crate::ctypes::size_t;
 use std::cmp::min;
 use std::fmt;
 use std::ptr;

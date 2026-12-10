@@ -122,23 +122,57 @@ impl RpcClient {
         Ok(rpc::decode_slate_response(&body)?)
     }
 
+    /// GETs `url`, an `http` or `https` URL, and returns the body of a 2xx answer of at most
+    /// `max_bytes` (and the client's own limit): a website's file, such as a sign-in site list.
+    /// Reading stops at the limit.
+    pub async fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        let max = max_bytes.min(self.settings.max_response_bytes);
+        self.send(Method::GET, web_uri(url)?, None, Some(max)).await
+    }
+
+    /// POSTs `body` to `url`, an `http` or `https` URL, as `application/json`; `Ok` on a 2xx
+    /// answer, whose body is not read: an answer to a website.
+    pub async fn post_json(&self, url: &str, body: Vec<u8>) -> Result<(), ClientError> {
+        self.send(Method::POST, web_uri(url)?, Some(body), None)
+            .await
+            .map(drop)
+    }
+
     async fn post(&self, url: &ListenerUrl, body: Vec<u8>) -> Result<Vec<u8>, ClientError> {
         let uri: Uri = url
             .as_uri()
             .parse()
             .map_err(|_| ClientError::Url(crate::error::UrlError::NoHost))?;
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|error| ClientError::Unreachable(Box::new(error)))?;
-        tokio::time::timeout(self.settings.request_timeout, self.exchange(request))
+        let max = self.settings.max_response_bytes;
+        self.send(Method::POST, uri, Some(body), Some(max)).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        uri: Uri,
+        json: Option<Vec<u8>>,
+        max: Option<usize>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let builder = Request::builder().method(method).uri(uri);
+        let request = match json {
+            Some(body) => builder
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body))),
+            None => builder.body(Full::new(Bytes::new())),
+        }
+        .map_err(|error| ClientError::Unreachable(Box::new(error)))?;
+        tokio::time::timeout(self.settings.request_timeout, self.exchange(request, max))
             .await
             .map_err(|_| ClientError::Timeout)?
     }
 
-    async fn exchange(&self, request: Request<Full<Bytes>>) -> Result<Vec<u8>, ClientError> {
+    /// Sends `request` and reads at most `max` bytes of a 2xx answer's body; `None` reads none.
+    async fn exchange(
+        &self,
+        request: Request<Full<Bytes>>,
+        max: Option<usize>,
+    ) -> Result<Vec<u8>, ClientError> {
         let response = self.client.request(request).await.map_err(|error| {
             if refused_this_computer(&error) {
                 ClientError::ThisComputer
@@ -155,7 +189,9 @@ impl RpcClient {
             }
             _ => {}
         }
-        let max = self.settings.max_response_bytes;
+        let Some(max) = max else {
+            return Ok(Vec::new());
+        };
         let declared = response
             .headers()
             .get(CONTENT_LENGTH)
@@ -176,4 +212,17 @@ impl RpcClient {
             })?;
         Ok(collected.to_bytes().to_vec())
     }
+}
+
+/// `url` as a URI with an `http` or `https` scheme and a host.
+fn web_uri(url: &str) -> Result<Uri, ClientError> {
+    use crate::error::UrlError;
+    let uri: Uri = url.parse().map_err(|_| UrlError::NoHost)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(UrlError::NotHttp.into());
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(UrlError::NoHost.into());
+    }
+    Ok(uri)
 }

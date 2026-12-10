@@ -1,0 +1,147 @@
+{
+  "schema": 1,
+  "area": "keys",
+  "name": "sign_in_key_seed16",
+  "generator": "conformance/vectors/keys",
+  "upstream": {
+    "repo": "https://github.com/EpicCash/epic-wallet",
+    "commit": "845b3fcf4df12ed0139929c62157015447a9d063"
+  },
+  "inputs": {
+    "seed": "a55ac33c9669f00f123456789abcdef0",
+    "label": "lepic-wallet sign-in key v1",
+    "accounts": [
+      0,
+      7
+    ],
+    "key_origins": [
+      "https://example.com",
+      "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+      "http://localhost:8080"
+    ]
+  },
+  "expected": {
+    "cases": [
+      {
+        "account": 0,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "https://example.com",
+        "origin_hash": "100680ad546ce6a577f42f52df33b4cfdca756859e664b8d7de329b150d09ce9",
+        "counter": 0,
+        "secret_key": "cf4e97896a12329acd01ac308efee262aa6783be1145402738465ec85eabf14a",
+        "public_key": "03e802c2509b1417094355e206f4d4aaec73c00d1dc75bbc69b86cb1f8f40d69d3"
+      },
+      {
+        "account": 0,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "origin_hash": "baf8e9662757edfad54c3f0c601e76dd16687ece88fd21338411a2468ed039d6",
+        "counter": 0,
+        "secret_key": "3a63508b614db90bcec8e381ce67409aa1238a3fa5355e54973d06f583a9d2c5",
+        "public_key": "03f502de36191d49a74cb3a623aec63c1aeae143477f4f6d08e8a5ba6fba4b99a0"
+      },
+      {
+        "account": 0,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "http://localhost:8080",
+        "origin_hash": "a76d8c3e94eba61fc46b5cc05fc51e5f6df1d0f46d901d32e9c27bb251f155ae",
+        "counter": 0,
+        "secret_key": "bf0bc869ac2513e0382a10e62dcca15bf6ea46499f3734dda7da4cad672cbedf",
+        "public_key": "03b54f6909d661c3a4eb79db5ff650eea96c347b8ae33ad2d0c8200737266c9855"
+      },
+      {
+        "account": 0,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "https://example.com",
+        "origin_hash": "100680ad546ce6a577f42f52df33b4cfdca756859e664b8d7de329b150d09ce9",
+        "counter": 0,
+        "secret_key": "37924feb1d5819edfdc06d7ff47b1eb78864c3e7e547e10b3454b4fad8247994",
+        "public_key": "021f0d92f3145b0b6ef2b0cdde4e735f17239a39c707feb34af1349d05e2980342"
+      },
+      {
+        "account": 0,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "origin_hash": "baf8e9662757edfad54c3f0c601e76dd16687ece88fd21338411a2468ed039d6",
+        "counter": 0,
+        "secret_key": "d2fdb96790c3cf2eea9d7209f9d25f2803e7b8b2e05342ef4d22b8cf4c75e49e",
+        "public_key": "02bd6c00f8ae6c5e2dca3a7cf946b280c702c328f1e104a41b248026f96e73bb9e"
+      },
+      {
+        "account": 0,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "http://localhost:8080",
+        "origin_hash": "a76d8c3e94eba61fc46b5cc05fc51e5f6df1d0f46d901d32e9c27bb251f155ae",
+        "counter": 0,
+        "secret_key": "d2ee8df2c424f624d9294102391dc05c7696c9b48913676fb9e7ba9205a9cab6",
+        "public_key": "0325dcba418b6de08cb50ffe8e07ccc4982f7d403cecc50db90804b6e7168b8560"
+      },
+      {
+        "account": 7,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "https://example.com",
+        "origin_hash": "100680ad546ce6a577f42f52df33b4cfdca756859e664b8d7de329b150d09ce9",
+        "counter": 0,
+        "secret_key": "048a180fc00346a99a3c6146e315c37d45c909bb2c6a1cb48c4b9d9a08969058",
+        "public_key": "036f003630635f8aa1996c5ff501f111f9c082b89e573e5093abed7e429cc16cd3"
+      },
+      {
+        "account": 7,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "origin_hash": "baf8e9662757edfad54c3f0c601e76dd16687ece88fd21338411a2468ed039d6",
+        "counter": 0,
+        "secret_key": "2ffc76174423efccacc537d405188819822dc4060694f8ee9bf52080790e321d",
+        "public_key": "0349a41269e4917e632d91907305d4410027470a39465b0225a9c25b04043830e5"
+      },
+      {
+        "account": 7,
+        "network": "mainnet",
+        "net": 0,
+        "key_origin": "http://localhost:8080",
+        "origin_hash": "a76d8c3e94eba61fc46b5cc05fc51e5f6df1d0f46d901d32e9c27bb251f155ae",
+        "counter": 0,
+        "secret_key": "f5404221a2f6a986ecf2497f54e8efb2a01061831dc9be710bab667e5cb0ff5f",
+        "public_key": "0380f3d91acfd682449665755074142fdff794068e462324e01c4b71eca95fa36b"
+      },
+      {
+        "account": 7,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "https://example.com",
+        "origin_hash": "100680ad546ce6a577f42f52df33b4cfdca756859e664b8d7de329b150d09ce9",
+        "counter": 0,
+        "secret_key": "b166be84b3cc60a591f1b4b4efdeb9be18da07463ad4f505bcd45bb14108ae5d",
+        "public_key": "0243179c28ada626921722012663a7a2aef7d190dde8f82d7ec26c27f00ac3755a"
+      },
+      {
+        "account": 7,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "origin_hash": "baf8e9662757edfad54c3f0c601e76dd16687ece88fd21338411a2468ed039d6",
+        "counter": 0,
+        "secret_key": "32a3b2f3c8d753dcc4f7791a2201bf31c1be6cb38a0d2bc1b5eac22c352bb57e",
+        "public_key": "024d834da1032ae320a3f250451311d1a82d7d72a3683d49b2f5d8e2d733f4b1b7"
+      },
+      {
+        "account": 7,
+        "network": "floonet",
+        "net": 1,
+        "key_origin": "http://localhost:8080",
+        "origin_hash": "a76d8c3e94eba61fc46b5cc05fc51e5f6df1d0f46d901d32e9c27bb251f155ae",
+        "counter": 0,
+        "secret_key": "7ba5d4e67f72c5dea36992ec86a267411d0e91b13e1b9fdd3ea2c6d751f09d33",
+        "public_key": "033c700931c353ce929558fe0262a90eb716f7d897affe0488d551d7c4cdc453d2"
+      }
+    ]
+  }
+}

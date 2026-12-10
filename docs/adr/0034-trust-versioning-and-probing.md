@@ -118,16 +118,17 @@ is computed only inside `lepic-wallet-contacts`; no signing call, listing signer
 signature can produce it, and no call exposes ECDH or a secret.
 
 The step is 1 for a reply, 2 for a confirm and 3 for a contact update. A slot for a hash the step
-does not have is 32 zero bytes. A contact update carries a proof only when the wallet's payments
-address changed.
+does not have is 32 zero bytes. A contact update carries the proof of the payments address
+its card names.
 
 It travels in envelope extension `0x81` (32 bytes) in the reply, the confirm and the contact
 update. The inviter's slot key is invite extension `0x81` (33 bytes). A reply or confirm that
 must name the payments address the user expected fails with `AddressProofMissing` when the proof is
 absent or does not verify, and with `OtherAddress` when it proves another address, with nothing
-stored. A bad proof on a card update keeps the stored address. A pairing without a proof reports
-no payments address, and attaching it by address fails with `AddressProofMissing`. Pairing again
-gives it one.
+stored. A bad proof on a card update keeps the stored address, unless the card names the key the
+pairing already proved: the contact signed that card, so its new host is stored. A pairing
+without a proof reports no payments address, and attaching it by address fails with
+`AddressProofMissing`. Pairing again gives it one.
 
 ### Listings
 

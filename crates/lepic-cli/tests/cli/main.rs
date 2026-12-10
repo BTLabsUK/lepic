@@ -44,6 +44,7 @@ mod serve_push;
 mod serve_tick;
 mod service;
 mod settings;
+mod sign_in;
 mod upgrade;
 mod wallet_backup;
 mod wallet_scan;

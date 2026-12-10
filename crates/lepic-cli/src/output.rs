@@ -113,6 +113,8 @@ pub enum Report {
     EpictxOpen(EpictxOpenReport),
     ProofExport(ProofExportReport),
     ProofVerify(ProofVerifyReport),
+    SignInCheck(SignInCheckReport),
+    SignInApprove(SignInApproveReport),
     MailboxList(MailboxListReport),
     MailboxAdd(MailboxAddReport),
     MailboxRemove(MailboxRemoveReport),
@@ -1425,6 +1427,62 @@ pub struct ProofVerifyReport {
     pub height: Option<u64>,
 }
 
+/// `lepic sign-in check`: the site a sign-in link is for, and the account id it would see.
+#[derive(Debug, Serialize)]
+pub struct SignInCheckReport {
+    pub origin: String,
+    /// The origin the key is for: `origin`, or the primary origin that lists it.
+    pub key_origin: String,
+    pub related: bool,
+    pub network: String,
+    /// The public key the site sees, compressed, hex.
+    pub account_id: String,
+    pub expires_at: String,
+    /// `post` or `redirect`.
+    pub return_mode: &'static str,
+    pub callback: String,
+}
+
+/// `lepic sign-in approve`: the signed answer and where it went.
+#[derive(Debug, Serialize)]
+pub struct SignInApproveReport {
+    pub origin: String,
+    pub key_origin: String,
+    pub account_id: String,
+    /// `posted`, `redirect` or `not_sent`.
+    pub delivery: &'static str,
+    /// The URL that carries the answer, for a redirect return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    /// The answer as JSON.
+    pub answer: serde_json::Value,
+}
+
+fn write_sign_in_check(out: &mut Vec<u8>, r: &SignInCheckReport) -> std::io::Result<()> {
+    writeln!(out, "Sign in to {} on {}.", r.origin, r.network)?;
+    if r.related {
+        writeln!(
+            out,
+            "Signed with the key of {}, which lists it.",
+            r.key_origin
+        )?;
+    }
+    writeln!(out, "Account id {}", r.account_id)?;
+    writeln!(
+        out,
+        "Expires {}; the answer is a {} to {}",
+        r.expires_at, r.return_mode, r.callback
+    )
+}
+
+fn write_sign_in_approve(out: &mut Vec<u8>, r: &SignInApproveReport) -> std::io::Result<()> {
+    match (r.delivery, &r.redirect_url) {
+        ("posted", _) => writeln!(out, "Signed in to {} as {}.", r.origin, r.account_id),
+        (_, Some(url)) => writeln!(out, "Signed in to {}; open {url}", r.origin),
+        _ => writeln!(out, "{}", r.answer),
+    }
+}
+
 fn write_proof_export(out: &mut Vec<u8>, r: &ProofExportReport) -> std::io::Result<()> {
     match &r.path {
         Some(path) => writeln!(
@@ -1835,6 +1893,8 @@ fn write_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<()> {
         | Report::MailboxProbe(_) => mailbox::write_mailbox_human(out, report),
         Report::ProofExport(r) => write_proof_export(out, r),
         Report::ProofVerify(r) => write_proof_verify(out, r),
+        Report::SignInCheck(r) => write_sign_in_check(out, r),
+        Report::SignInApprove(r) => write_sign_in_approve(out, r),
         Report::ApiClientAdd(r) => writeln!(
             out,
             "Client {} added with role {}: {}",

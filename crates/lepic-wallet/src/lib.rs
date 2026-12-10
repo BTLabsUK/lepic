@@ -63,6 +63,7 @@ pub mod selection;
 pub mod self_send;
 pub mod send;
 mod send_limit;
+pub mod sign_in;
 mod slate_cache;
 pub mod state;
 mod twin_answer;

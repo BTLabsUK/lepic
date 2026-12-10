@@ -9,6 +9,17 @@ Conventional Commit messages at release time.
 
 ### Added
 
+- The pure crates build for `wasm32-unknown-unknown`: the vendored secp256k1-zkp compiles to wasm
+  with a small C sysroot and Rust's allocator, byte-neutral for native builds. `cargo xtask
+  wasm-check` builds them and runs in `cargo xtask check`; it needs clang and an llvm-ar.
+- Sign in with Epic Cash (ADR 0074, accepted): a site sends an `epic-signin:` link or QR code;
+  the wallet signs the eight-line `epic-signin/1` message with a key per account, network and
+  site, and posts the answer to the site or returns it through the browser (`ret=redirect`). A
+  site on a new domain keeps its users' account ids when its primary origin lists the new one in
+  `/.well-known/epic-signin`. `http://localhost` origins sign in on floonet only. The FFI
+  `EpicWallet::sign_in_check` and `sign_in_approve` with error kinds 129 to 135, the CLI
+  `lepic sign-in check|approve`, and vectors in `testdata/vectors/keys/sign_in_*.json`.
+  `wasm/signin-verifier/` verifies the answers in a browser.
 - One push propagation per wallet session, `Stem` unless the host sets `Fluff`: every push the
   wallet makes on its own (a retry, a relay or contact finalize, an epic1 answer, a spend back)
   uses it, and nothing is stored. `Wallet::set_push_propagation` and `push_propagation`; the FFI
@@ -169,6 +180,13 @@ Conventional Commit messages at release time.
 
 ### Fixed
 
+- A contact card names the wallet's legacy Epicbox address (`key@server`), not the first mailbox
+  of the list, so changing the list sends no card update. Each collect sends one card update to
+  each contact whose card names another address, and no more once the card names it. A contact
+  takes the new host of an address whose key the pairing already proved. A wallet with no legacy
+  Epicbox server names the host of its first mailbox in a new card, as before, and queues no
+  address update.
+- serde_json moves to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
 - The internet listener is dual-stack (`[::]`, IPv4 callers included), so a wallet reachable only
   over IPv6 now receives payments; a host without IPv6 still listens on `0.0.0.0`.
 - Node client: a `get_outputs` answer that lists one output as spent no longer fails the whole

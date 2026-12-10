@@ -225,8 +225,19 @@ accepts; the golden vectors in `testdata/vectors`, written by the unpatched refe
    `rand_core::utils::fill_bytes_via_next_word` over `next_u64`, the 8-byte words rand_core 0.9's
    `fill_bytes_via_next` used, so its expected key and public key bytes are unchanged. `fill`
    still calls `fill_bytes` once on the whole buffer. Byte-neutral.
+9. `build.rs`, `src/lib.rs`, `src/ffi.rs`, `src/key.rs`, `src/aggsig.rs`, `src/pedersen.rs`, and
+   the new `src/wasm_alloc.rs` and `wasm-sysroot/`, LEPIC's own: the crate builds for
+   `wasm32-unknown-unknown`. That target has no libc, so the C types of the FFI come from a
+   `ctypes` module: `libc` everywhere else, `core::ffi` (the same types) on that target only.
+   On that target `build.rs` compiles the C code freestanding against the stub headers in
+   `wasm-sysroot/` (allocator and `mem*` declarations, `abort` as a trap, a no-op `fprintf`), and
+   `src/wasm_alloc.rs` gives the C code `malloc`, `calloc`, `realloc` and `free` over Rust's
+   allocator; `memcpy` and the rest come from compiler-builtins. Every other target builds the
+   same code with the same flags as before. Byte-neutral. Adapted from LEPIC's October 2026 spike
+   (`archive/wasm-extension-spike-2026-10-31`).
 
-Nothing else differs from 42fcb29 and the changes listed here. This file is the only addition.
+Nothing else differs from 42fcb29 and the changes listed here. This file, `src/wasm_alloc.rs`
+and `wasm-sysroot/` are the only additions.
 
 ## Re-checking
 

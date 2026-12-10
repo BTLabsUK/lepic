@@ -18,9 +18,11 @@ use lepic_crypto::{PublicKey, SecretKey};
 use lepic_epicbox::EpicboxAddress;
 use lepic_keychain::Keychain;
 use lepic_methods::epicbox::relay_network;
+use lepic_primitives::error_chain::ErrorChain;
 use lepic_primitives::params::Network;
 use lepic_wallet::account::parent_key_id;
 use sha2::{Digest, Sha256};
+use tracing::debug;
 use zeroize::Zeroizing;
 
 use jiff::Timestamp;
@@ -150,16 +152,20 @@ pub(crate) fn verify(
     mac(mailbox_secret, prover_address, binding).is_ok_and(|mac| mac.verify_slice(proof).is_ok())
 }
 
-/// The wallet's payments identity as a card names it in tag 09: its Epicbox address on the
-/// wallet's relay, and the key of that address.
+/// The wallet's payments identity as a card names it in tag 09: its Epicbox address, and the
+/// key of that address.
 pub(crate) struct Payments {
     secret: SecretKey,
     address: EpicboxAddress,
+    /// Whether `address` is on a legacy Epicbox server the wallet listens on. A wallet with none
+    /// names the host of its first mailbox, as a card always did, and queues no address update.
+    on_legacy_server: bool,
 }
 
 impl Payments {
     /// The payments address of the wallet behind `keychain`: the Epicbox address the wallet
-    /// listens on, at the relay of `relays`.
+    /// listens on, at the legacy Epicbox server of `relays`. Without one, at the relay of its
+    /// first mailbox.
     pub(crate) fn of(
         keychain: &Keychain,
         network: Network,
@@ -170,14 +176,19 @@ impl Payments {
             .address_key(&parent, PAYMENTS_INDEX)
             .map_err(|error| ContactError::Wallet(error.into()))?;
         let public = PublicKey::from_secret_key(&secret).map_err(|_| ContactError::RelayAddress)?;
-        let endpoint = relays.home();
+        let legacy = relays.legacy_endpoint();
+        let endpoint = legacy.cloned().unwrap_or_else(|| relays.home());
         let address = EpicboxAddress::new(
             public,
             relay_network(network),
             endpoint.domain().clone(),
             Some(endpoint.port()),
         );
-        Ok(Self { secret, address })
+        Ok(Self {
+            secret,
+            address,
+            on_legacy_server: legacy.is_some(),
+        })
     }
 
     /// The payments key.
@@ -266,7 +277,9 @@ pub(crate) fn proven(
 }
 
 /// The payments address in a contact update's card, when the update's `proof` shows the
-/// contact made it for `record`'s mailbox key over that card and our card of the pairing.
+/// contact made it for `record`'s mailbox key over that card and our card of the pairing. A
+/// card that names the key the pairing already proved needs no proof: the contact signed the
+/// card, and only the server of the address differs from the one the pairing proved.
 pub(crate) fn proven_in_update(
     keychain: &Keychain,
     network: Network,
@@ -274,6 +287,20 @@ pub(crate) fn proven_in_update(
     card: &ContactCard,
     proof: Option<&[u8; ADDRESS_PROOF_LEN]>,
 ) -> Result<Option<ProvenAddress>, ContactError> {
+    if let Some(known) = record.facts.payments_key {
+        let same_key = card
+            .fields()
+            .payments_address
+            .as_ref()
+            .and_then(|text| EpicboxAddress::parse(text.as_str(), relay_network(network)).ok())
+            .filter(|address| address.public_key().to_bytes() == known);
+        if let Some(address) = same_key {
+            return Ok(Some(ProvenAddress {
+                address: address.to_string(),
+                key: known,
+            }));
+        }
+    }
     if proof.is_none() {
         return Ok(None);
     }
@@ -341,7 +368,11 @@ pub(crate) fn queue_card_update(
     )?;
     let mut fields = own.fields().clone();
     change(&mut fields);
-    fields.payments_address = Some(at.payments.card_address()?);
+    // Without a legacy server a card keeps the address it names, and names the one of the first
+    // mailbox only when it names none: a later server then still changes it.
+    if at.payments.on_legacy_server || fields.payments_address.is_none() {
+        fields.payments_address = Some(at.payments.card_address()?);
+    }
     fields.seq = fields.seq.saturating_add(1);
     let signer = signing_key(&keys);
     let card = ContactCard::sign(net, fields, &signer).map_err(ContactError::Encode)?;
@@ -387,14 +418,18 @@ pub(crate) fn queue_card_update(
     Ok(true)
 }
 
-/// The settings key holding the payments address our contact cards were last given.
-const ADDRESS_CARDS_KEY: &str = "contact.address-cards";
-
 /// Queues one contact update to every paired contact whose card from us names another payments
-/// address than `payments`' (the wallet's relay changed), with the card naming the new one and
-/// its proof, and returns how many. A card that names no payments address is left as it is: such
-/// a pairing was made before address proofs and stays unproven. Done once per payments address:
-/// nothing is queued while the stored address is the same.
+/// address than `payments`' (the legacy Epicbox server changed or was set), with the card naming
+/// the new one and its proof, and returns how many. A card that names no payments address is left
+/// as it is: such a pairing was made before address proofs and stays unproven. A wallet with no
+/// legacy server queues none. A card that got the new address no longer differs, so each card is
+/// sent once.
+///
+/// This runs at every collect, so one bad record never stops it: a contact whose own or peer card
+/// cannot be read, or whose update cannot be sealed, is skipped (logged at `debug`, as it repeats
+/// at each collect) and the others go on. So does a legacy address too long for a card: nothing is
+/// queued. Such errors arise before a record is written, so a skipped contact leaves no change.
+/// Store errors still fail the whole write.
 pub(crate) fn queue_address_cards(
     repos: &mut dyn Repositories,
     rng: &lepic_wallet::SharedRng,
@@ -403,29 +438,53 @@ pub(crate) fn queue_address_cards(
     let CardUpdate {
         network, payments, ..
     } = *at;
-    let address = payments.address.to_string();
-    if repos.setting(ADDRESS_CARDS_KEY)?.as_deref() == Some(address.as_str()) {
+    if !payments.on_legacy_server {
         return Ok(0);
     }
+    let card_address = match payments.card_address() {
+        Ok(address) => address,
+        Err(error) if skippable(&error) => {
+            debug!(error = %ErrorChain(&error), "address cards not queued");
+            return Ok(0);
+        }
+        Err(error) => return Err(error),
+    };
     let net = contact_network(network);
-    let card_address = payments.card_address()?;
     let mut queued = 0usize;
     for record in repos.contacts()? {
         let Ok(own) = ContactCard::decode(&record.own_card, net) else {
+            debug!("address card of an unreadable own card skipped");
             continue;
         };
         match own.fields().payments_address.as_ref() {
             Some(named) if *named != card_address => {}
             _ => continue,
         }
-        if queue_card_update(repos, rng, at, record, |fields| {
+        match queue_card_update(repos, rng, at, record, |fields| {
             fields.payments_address = Some(card_address.clone());
-        })? {
-            queued = queued.saturating_add(1);
+        }) {
+            Ok(true) => queued = queued.saturating_add(1),
+            Ok(false) => {}
+            Err(error) if skippable(&error) => {
+                debug!(error = %ErrorChain(&error), "address card not queued");
+            }
+            Err(error) => return Err(error),
         }
     }
-    repos.put_setting(ADDRESS_CARDS_KEY, &address)?;
     Ok(queued)
+}
+
+/// Whether `error` of a card update comes from the data of one record, not from the store: it is
+/// raised before anything is written.
+fn skippable(error: &ContactError) -> bool {
+    matches!(
+        error,
+        ContactError::Decode(_)
+            | ContactError::StoredData(_)
+            | ContactError::Encode(_)
+            | ContactError::Keys(_)
+            | ContactError::Name(_)
+    )
 }
 
 #[cfg(test)]

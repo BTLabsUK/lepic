@@ -366,6 +366,8 @@ pub enum CliError {
     NoPaymentProof { tx_id: u32 },
     #[error("the payment proof does not verify: {reason}")]
     ProofRefused { reason: String },
+    #[error("sign-in refused")]
+    SignIn(#[source] lepic_wallet::sign_in::SignInError),
     #[error("{} exists; --force replaces it", path.display())]
     FileExists { path: std::path::PathBuf },
     #[error("{} exists; a backup goes to a path that does not exist yet", path.display())]
@@ -496,8 +498,9 @@ impl CliError {
             Self::MailboxUntested { .. } => ErrorKind::Transport,
             Self::HttpListen(_) | Self::OwnerTlsListen { .. } => ErrorKind::Transport,
             Self::ApiClientNotFound { .. } | Self::NoPaymentProof { .. } => ErrorKind::NotFound,
-            Self::HttpReplyLost { .. } => ErrorKind::Incomplete,
+            Self::HttpReplyLost { .. } | Self::PaymentUnanswered { .. } => ErrorKind::Incomplete,
             Self::Wallet(error) => wallet_kind(error),
+            Self::SignIn(error) => sign_in_kind(error),
             Self::Store(StoreError::SchemaTooNew { .. } | StoreError::DamagedKept { .. }) => {
                 ErrorKind::WalletState
             }
@@ -507,7 +510,6 @@ impl CliError {
             Self::ServeUnanswered { .. } => ErrorKind::Transport,
             Self::ServeVersion { .. } => ErrorKind::Config,
             Self::Offline { .. } | Self::TorExpected { .. } => ErrorKind::Config,
-            Self::PaymentUnanswered { .. } => ErrorKind::Incomplete,
             Self::SlateIdReused { .. }
             | Self::ReviewChanged { .. }
             | Self::RecoveryFailed { .. }
@@ -672,6 +674,17 @@ impl ServedCause {
     }
 }
 
+fn sign_in_kind(error: &lepic_wallet::sign_in::SignInError) -> ErrorKind {
+    use lepic_wallet::sign_in::SignInError;
+    match error {
+        SignInError::RelatedUnavailable { .. } | SignInError::SiteUnreachable { .. } => {
+            ErrorKind::Transport
+        }
+        SignInError::Signing => ErrorKind::Internal,
+        _ => ErrorKind::Rejected,
+    }
+}
+
 fn wallet_kind(error: &WalletError) -> ErrorKind {
     match error {
         WalletError::Config(_) => ErrorKind::Config,
@@ -703,6 +716,7 @@ fn wallet_kind(error: &WalletError) -> ErrorKind {
         | WalletError::ChangedDuringCancel(_)
         | WalletError::InvalidListing => ErrorKind::Rejected,
         WalletError::MinimumConfirmationsOutOfRange { .. } => ErrorKind::Usage,
+        WalletError::SignIn(error) => sign_in_kind(error),
         _ => ErrorKind::Internal,
     }
 }

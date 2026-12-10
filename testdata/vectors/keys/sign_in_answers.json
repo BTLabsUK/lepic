@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "area": "keys",
+  "name": "sign_in_answers",
+  "generator": "conformance/vectors/keys",
+  "upstream": {
+    "repo": "https://github.com/EpicCash/epic-wallet",
+    "commit": "845b3fcf4df12ed0139929c62157015447a9d063"
+  },
+  "inputs": {
+    "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "account": 0,
+    "tag": "lepic/sign-in/v1"
+  },
+  "expected": {
+    "cases": [
+      {
+        "name": "plain",
+        "link": "epic-signin:?v=1&origin=https%3A%2F%2Fexample.com&net=mainnet&nonce=q9VkB2mXcR7tLp0sYwZ1aA&exp=2026-12-09T12%3A05%3A00Z&cb=https%3A%2F%2Fexample.com%2Fepic-signin%2Fanswer",
+        "issued_at": "2026-12-09T12:00:07Z",
+        "key_origin": "https://example.com",
+        "key": "038da54ff519ca515cf2e1012949a634e40b20af3c745493d0ebf82261874dd596",
+        "message": "epic-signin/1\norigin: https://example.com\nkey-origin: https://example.com\nnetwork: mainnet\nkey: 038da54ff519ca515cf2e1012949a634e40b20af3c745493d0ebf82261874dd596\nnonce: q9VkB2mXcR7tLp0sYwZ1aA\nissued-at: 2026-12-09T12:00:07Z\nexpires-at: 2026-12-09T12:05:00Z",
+        "digest": "9afedf80040fd027c549d7ebf212db2f0cf51e37d9c48cfe382ea8b5ce655499",
+        "signature": "304402204067aa63e808bff5e317894f6f75d8c988a953d42271f9e9658c9720aa44c6b502202c71dfbbfdda3d9638c6316716728eb7a190d967c4cd513224ea46b9ba429e3c",
+        "answer": "{\"v\":1,\"origin\":\"https://example.com\",\"key_origin\":\"https://example.com\",\"network\":\"mainnet\",\"key\":\"038da54ff519ca515cf2e1012949a634e40b20af3c745493d0ebf82261874dd596\",\"nonce\":\"q9VkB2mXcR7tLp0sYwZ1aA\",\"issued_at\":\"2026-12-09T12:00:07Z\",\"expires_at\":\"2026-12-09T12:05:00Z\",\"signature\":\"304402204067aa63e808bff5e317894f6f75d8c988a953d42271f9e9658c9720aa44c6b502202c71dfbbfdda3d9638c6316716728eb7a190d967c4cd513224ea46b9ba429e3c\"}"
+      },
+      {
+        "name": "related",
+        "link": "epic-signin:?v=1&origin=https%3A%2F%2Fepicdex.app&net=mainnet&nonce=Zm9vYmFyLWJhei1xdXV4LTAxMjM0NTY3ODk&exp=2026-12-09T12%3A10%3A00Z&cb=https%3A%2F%2Fepicdex.app%2Flogin%3Fstep%3D2&primary=https%3A%2F%2Ffjcnn-syaaa-aaaao-bbvrq-cai.icp0.io&ret=redirect",
+        "issued_at": "2026-12-09T12:01:00Z",
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "key": "032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359",
+        "message": "epic-signin/1\norigin: https://epicdex.app\nkey-origin: https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\nnetwork: mainnet\nkey: 032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359\nnonce: Zm9vYmFyLWJhei1xdXV4LTAxMjM0NTY3ODk\nissued-at: 2026-12-09T12:01:00Z\nexpires-at: 2026-12-09T12:10:00Z",
+        "digest": "58d629a134c42b9d5bb20157834a6232cbb5501fcb63ffbd79191b12004c9dc1",
+        "signature": "3045022100cca6ad8402c2b0c7ede1756737263ba8fecf052fa359d92a0c75e8fff53fdd29022050d1f13b3143d9e911141b493c2b20795029a170580588952e8ae3810a6d2a4d",
+        "answer": "{\"v\":1,\"origin\":\"https://epicdex.app\",\"key_origin\":\"https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\",\"network\":\"mainnet\",\"key\":\"032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359\",\"nonce\":\"Zm9vYmFyLWJhei1xdXV4LTAxMjM0NTY3ODk\",\"issued_at\":\"2026-12-09T12:01:00Z\",\"expires_at\":\"2026-12-09T12:10:00Z\",\"signature\":\"3045022100cca6ad8402c2b0c7ede1756737263ba8fecf052fa359d92a0c75e8fff53fdd29022050d1f13b3143d9e911141b493c2b20795029a170580588952e8ae3810a6d2a4d\"}",
+        "redirect_url": "https://epicdex.app/login?step=2&epic_signin=eyJ2IjoxLCJvcmlnaW4iOiJodHRwczovL2VwaWNkZXguYXBwIiwia2V5X29yaWdpbiI6Imh0dHBzOi8vZmpjbm4tc3lhYWEtYWFhYW8tYmJ2cnEtY2FpLmljcDAuaW8iLCJuZXR3b3JrIjoibWFpbm5ldCIsImtleSI6IjAzMmVjMTliODhhNzkzMzU3ZTlmYWNiMGU4NTMyNTk5MTZmNmMyM2MzMTY5YTkxNWI5YWVlYmI1YzA5NjQyNjM1OSIsIm5vbmNlIjoiWm05dlltRnlMV0poZWkxeGRYVjRMVEF4TWpNME5UWTNPRGsiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTA5VDEyOjAxOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTA5VDEyOjEwOjAwWiIsInNpZ25hdHVyZSI6IjMwNDUwMjIxMDBjY2E2YWQ4NDAyYzJiMGM3ZWRlMTc1NjczNzI2M2JhOGZlY2YwNTJmYTM1OWQ5MmEwYzc1ZThmZmY1M2ZkZDI5MDIyMDUwZDFmMTNiMzE0M2Q5ZTkxMTE0MWI0OTNjMmIyMDc5NTAyOWExNzA1ODA1ODg5NTJlOGFlMzgxMGE2ZDJhNGQifQ"
+      },
+      {
+        "name": "primary_names_itself",
+        "link": "epic-signin:?v=1&origin=https%3A%2F%2Ffjcnn-syaaa-aaaao-bbvrq-cai.icp0.io&net=mainnet&nonce=AAAAAAAAAAAAAAAAAAAAAA&exp=2026-12-09T12%3A10%3A00Z&cb=https%3A%2F%2Ffjcnn-syaaa-aaaao-bbvrq-cai.icp0.io%2Fsignin&primary=https%3A%2F%2Ffjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "issued_at": "2026-12-09T12:09:59Z",
+        "key_origin": "https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io",
+        "key": "032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359",
+        "message": "epic-signin/1\norigin: https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\nkey-origin: https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\nnetwork: mainnet\nkey: 032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359\nnonce: AAAAAAAAAAAAAAAAAAAAAA\nissued-at: 2026-12-09T12:09:59Z\nexpires-at: 2026-12-09T12:10:00Z",
+        "digest": "458981067a2193fcfac0e9ef42553e3744571c534e3658967ff58a96158e511a",
+        "signature": "304402204f9f50dd74998d173c9a23928d317cc54302ee6d4625301d28e513d2bc856303022042630852211700406dda182a631ff7c8d6744654bf4184ba5c533e16436d8fb7",
+        "answer": "{\"v\":1,\"origin\":\"https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\",\"key_origin\":\"https://fjcnn-syaaa-aaaao-bbvrq-cai.icp0.io\",\"network\":\"mainnet\",\"key\":\"032ec19b88a793357e9facb0e853259916f6c23c3169a915b9aeebb5c096426359\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"issued_at\":\"2026-12-09T12:09:59Z\",\"expires_at\":\"2026-12-09T12:10:00Z\",\"signature\":\"304402204f9f50dd74998d173c9a23928d317cc54302ee6d4625301d28e513d2bc856303022042630852211700406dda182a631ff7c8d6744654bf4184ba5c533e16436d8fb7\"}"
+      },
+      {
+        "name": "local_test_network",
+        "link": "epic-signin:?v=1&origin=http%3A%2F%2Flocalhost%3A8080&net=floonet&nonce=-_-_-_-_-_-_-_-_-_-_-_&exp=2026-12-09T12%3A05%3A00Z&cb=http%3A%2F%2Flocalhost%3A8080%2Fanswer&ret=redirect",
+        "issued_at": "2026-12-09T12:00:00Z",
+        "key_origin": "http://localhost:8080",
+        "key": "03dff92ccc3bd9ce1d445323e3385c799cb66009943bf63c7d1bf65529f32722ff",
+        "message": "epic-signin/1\norigin: http://localhost:8080\nkey-origin: http://localhost:8080\nnetwork: floonet\nkey: 03dff92ccc3bd9ce1d445323e3385c799cb66009943bf63c7d1bf65529f32722ff\nnonce: -_-_-_-_-_-_-_-_-_-_-_\nissued-at: 2026-12-09T12:00:00Z\nexpires-at: 2026-12-09T12:05:00Z",
+        "digest": "c1d22b191b583c0fb5cac58496bed5799bd955f2734daa0a6e29799038fc7218",
+        "signature": "3045022100ea27a0e3d69ed92264796e951699de1e48c502db4ecdd8c11f99df46daf3a50402200ed23c11d4b30184f6c32ecf317fc5c5f717b3a11e2e8991c60fdfbaca15ece7",
+        "answer": "{\"v\":1,\"origin\":\"http://localhost:8080\",\"key_origin\":\"http://localhost:8080\",\"network\":\"floonet\",\"key\":\"03dff92ccc3bd9ce1d445323e3385c799cb66009943bf63c7d1bf65529f32722ff\",\"nonce\":\"-_-_-_-_-_-_-_-_-_-_-_\",\"issued_at\":\"2026-12-09T12:00:00Z\",\"expires_at\":\"2026-12-09T12:05:00Z\",\"signature\":\"3045022100ea27a0e3d69ed92264796e951699de1e48c502db4ecdd8c11f99df46daf3a50402200ed23c11d4b30184f6c32ecf317fc5c5f717b3a11e2e8991c60fdfbaca15ece7\"}",
+        "redirect_url": "http://localhost:8080/answer?epic_signin=eyJ2IjoxLCJvcmlnaW4iOiJodHRwOi8vbG9jYWxob3N0OjgwODAiLCJrZXlfb3JpZ2luIjoiaHR0cDovL2xvY2FsaG9zdDo4MDgwIiwibmV0d29yayI6ImZsb29uZXQiLCJrZXkiOiIwM2RmZjkyY2NjM2JkOWNlMWQ0NDUzMjNlMzM4NWM3OTljYjY2MDA5OTQzYmY2M2M3ZDFiZjY1NTI5ZjMyNzIyZmYiLCJub25jZSI6Ii1fLV8tXy1fLV8tXy1fLV8tXy1fLV8iLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTA5VDEyOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTA5VDEyOjA1OjAwWiIsInNpZ25hdHVyZSI6IjMwNDUwMjIxMDBlYTI3YTBlM2Q2OWVkOTIyNjQ3OTZlOTUxNjk5ZGUxZTQ4YzUwMmRiNGVjZGQ4YzExZjk5ZGY0NmRhZjNhNTA0MDIyMDBlZDIzYzExZDRiMzAxODRmNmMzMmVjZjMxN2ZjNWM1ZjcxN2IzYTExZTJlODk5MWM2MGZkZmJhY2ExNWVjZTcifQ"
+      }
+    ]
+  }
+}

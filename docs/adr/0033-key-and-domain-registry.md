@@ -127,6 +127,7 @@ exception covers this class of key and no other use.
 | `lepic-wallet post key v1` ‖ account(u32 BE) ‖ net ‖ payment id(16) ‖ role ‖ ctr | secp256k1 | Epicbox `from` key of every post for one payment to another party's slot; role 00 initiator, 01 responder; keys the transaction id of a posted copy (`lepic/post-txid/v1`) | `lepic-wallet::namespace` | live |
 | `lepic-wallet receipt payer key v1` ‖ account(u32 BE) ‖ net ‖ slate_id(16) ‖ ctr | secp256k1 | The payer's one-time key in the payment proof of one payment to an epic1 address (ADR 0069) | `lepic-wallet::namespace` | live |
 | `lepic-wallet link mailbox v1` ‖ account(u32 BE) ‖ net ‖ kind ‖ n(u32 BE) ‖ ctr | secp256k1 | Slot named by an epic1 link in earlier builds; kind 00 on screen, 01 printed | none | retired-reserved (ADR 0063) |
+| `lepic-wallet sign-in key v1` ‖ account(u32 BE) ‖ net ‖ SHA-256(key origin)(32) ‖ ctr | secp256k1 | Signs sign-in messages for one site's key origin (ADR 0074) | `lepic-wallet::namespace` | live |
 
 `lepic-wallet store check v1` ‖ salt(16) is the check file of ADR 0032, keyed by the store key
 rather than the seed; it is listed here so the label is reserved.
@@ -152,6 +153,7 @@ rather than the seed; it is listed here so the label is reserved.
 | `lepic/address-signature/v1` | ECDSA, index 0 | Nothing | `lepic-epicbox` | retired-reserved |
 | `lepic/device-link/v1` | Ed25519, device-link key; signs tag ‖ transcript | The device-link hello transcript, which the app builds | `lepic-wallet::namespace` | live |
 | `lepic/listing-signature/v1` | ECDSA, listing key; digest `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ len(u8) ‖ domain ‖ message)` | Any app domain (`epic-listing/1` and the like) | `lepic-epicbox` | live |
+| `lepic/sign-in/v1` | ECDSA, sign-in key; digest `SHA256(SHA256(tag) ‖ SHA256(tag) ‖ message)` | The `epic-signin/1` message (ADR 0074) | `lepic-wallet::sign_in` | live |
 | `lepic/addr-proof/1` | HKDF salt; the MAC covers `H(cardProver) ‖ H(cardVerifier) ‖ H(invite)`, a zero slot for a hash the step lacks | Address proof | `lepic-wallet-contacts` | live |
 | `lepic-wallet pairing verdict v1` | unkeyed BLAKE2b-256 over tag ‖ the 4-byte short authentication string | The hash a pairing verdict notice carries instead of the string | `lepic-wallet-contacts` | live |
 | `epic-card/1` | Ed25519, contact sig key | A contact card | `lepic-seal` | live |

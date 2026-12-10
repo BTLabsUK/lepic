@@ -99,6 +99,7 @@ mod send_logs;
 mod send_posted;
 mod send_support;
 mod send_unanswered;
+mod sign_in;
 mod slate_reply_mutations;
 mod spend_back;
 mod state;

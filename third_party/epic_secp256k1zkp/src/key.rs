@@ -225,7 +225,7 @@ impl PublicKey {
                 secp.ctx,
                 &mut pk,
                 data.as_ptr(),
-                data.len() as ::libc::size_t,
+                data.len() as crate::ctypes::size_t,
             ) == 1
             {
                 Ok(PublicKey(pk))
@@ -247,7 +247,7 @@ impl PublicKey {
         let mut ret = ArrayVec::new();
 
         unsafe {
-            let mut ret_len = constants::PUBLIC_KEY_SIZE as ::libc::size_t;
+            let mut ret_len = constants::PUBLIC_KEY_SIZE as crate::ctypes::size_t;
             let compressed = if compressed {
                 ffi::SECP256K1_SER_COMPRESSED
             } else {

@@ -58,6 +58,16 @@ pub(super) fn http_transport(
     tor: &Arc<RelayTor>,
     offline: bool,
 ) -> Result<Http, WalletError> {
+    Ok(Http::new(web_client(tuning, tor, offline)?))
+}
+
+/// The client of sends to other wallets, and of the requests to websites a sign-in makes:
+/// through the wallet's tor while it runs or is expected, refused when offline.
+pub(super) fn web_client(
+    tuning: &Tuning,
+    tor: &Arc<RelayTor>,
+    offline: bool,
+) -> Result<RpcClient, WalletError> {
     let tls = webpki_tls_config()
         .map_err(|error| WalletError::new(WalletErrorKind::Other, error.to_string()))?;
     let dialer = Arc::new(SendDialer {
@@ -65,7 +75,7 @@ pub(super) fn http_transport(
         connect_timeout: tuning.send.connect_timeout,
         offline,
     });
-    Ok(Http::new(RpcClient::with_dialer(tuning.send, tls, dialer)))
+    Ok(RpcClient::with_dialer(tuning.send, tls, dialer))
 }
 
 fn is_onion_host(host: &str) -> bool {

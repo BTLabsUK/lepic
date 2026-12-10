@@ -74,9 +74,15 @@ tools and holds no policy; services and their customers share a few mailboxes.
 - The host stores only `added` and `removed`. The shipped part comes from the release in use, so
   a release that changes it reaches every install.
 - The own mailbox, the meeting mailboxes and `pairing_servers` are removed as concepts for native
-  mail. Nothing native depends on a mailbox's position in the list.
+  mail. Nothing native depends on a mailbox's position in the list, with one exception: the home
+  mailbox of an invite or a card is the first mailbox of the list.
 - The legacy Epicbox address keeps its host. That host is a setting of the legacy lane and decides
-  nothing for native mail.
+  nothing for native mail. The payments address of a contact card (tag 09) is the legacy Epicbox
+  address. A wallet with no legacy Epicbox server has no such address to name, so a new card
+  names the host of its first mailbox in its place, as before, and the peer's app can still prove
+  the key. It queues no address update for that, and a card update for another reason keeps the
+  address its card already names. A card that names another address than the wallet's legacy
+  address gets one update, which each collect finds by comparing the cards.
 - The list holds at most 16 mailboxes and never fewer than 1. A wallet that should reach no mailbox
   uses `Offline`.
 
