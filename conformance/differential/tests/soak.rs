@@ -219,11 +219,21 @@ fn a_send_stopped_at_any_persistence_point_completes_once() {
 
 /// A finalize writes four times: the final slate, the stamp of a push about to go to the node,
 /// the node's answer over that stamp, and the move to posted. Stopped before or after any of
-/// them, the payment completes once.
+/// them, the payment completes once. Once the final slate is stored, finalizing again posts
+/// nothing: the user's post completes the payment, unless the wallet already has it as posted.
 #[test]
 fn a_finalize_stopped_at_any_persistence_point_completes_once() {
     let recoveries = every_persistence_point(Who::Subject, Step::Finalize);
-    assert_eq!(recoveries, [Recovery::Completed; 5]);
+    assert_eq!(
+        recoveries,
+        [
+            Recovery::Completed,
+            Recovery::Posted,
+            Recovery::Posted,
+            Recovery::Posted,
+            Recovery::Completed,
+        ]
+    );
 }
 
 /// A receive stopped before its write receives again. One stopped after storing its reply

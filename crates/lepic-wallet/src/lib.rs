@@ -49,7 +49,7 @@ mod origin;
 mod other_wallet;
 pub mod payment_check;
 pub mod ports;
-mod post_retry;
+mod post_record;
 mod process;
 mod receipt_cap;
 pub mod receive;
@@ -91,7 +91,7 @@ pub use ports::{
     DATABASE_FILE, ENCRYPTED_DATABASE_FILE, EncryptedSqliteStores, EncryptingSqliteStores,
     SqliteStores,
 };
-pub use post_retry::{PostAnswer, next_attempt_height};
+pub use post_record::PostAnswer;
 pub use process::{crypto_context_is_randomized, randomize_crypto_context};
 pub use receipt_cap::receipt_counts;
 pub use receive::{ProofKey, ReceiveError, ReceiveRequest, Received};

@@ -66,6 +66,7 @@ use crate::account::{self, AccountError, next_output_key};
 use crate::checked_outputs::CheckedOutputs;
 use crate::codecs;
 use crate::error::WalletError;
+use crate::invoice::payment_past_cutoff;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::refresh::with_spend_confirmations;
 use crate::relay_cancel::RelayTxIdError;
@@ -125,8 +126,11 @@ pub enum SendError {
     #[error("stored private context is malformed")]
     MalformedContext,
     /// Only an outgoing transaction in state `sent` with a stored S1 slate, or an invoice
-    /// payment with its stored I2, is delivered again.
-    #[error("transaction {tx_id} is not waiting for its slate to be delivered")]
+    /// payment with its stored I2 before its cutoff, is delivered again.
+    #[error(
+        "transaction {tx_id} has no slate to deliver: it was answered or ended, or its time \
+         limit passed"
+    )]
     NotResendable { tx_id: TxId },
     /// The payment of a parked invoice goes only over Epicbox to the address the invoice's
     /// sender was allowed under.
@@ -140,19 +144,36 @@ pub enum SendError {
         sent: Option<TxId>,
     },
     /// The transaction and its slate are stored and the inputs locked;
-    /// [`crate::Wallet::resend`] tries again and [`crate::Wallet::cancel`] gives up.
+    /// [`crate::Wallet::resend`] tries again. [`crate::Wallet::cancel`] gives up, or, for the
+    /// `signed` payment of an invoice, [`crate::Wallet::recover`].
     #[error("slate {slate_id} of transaction {tx_id} is stored but was not delivered")]
     Undelivered {
         tx_id: TxId,
         slate_id: SlateId,
+        signed: bool,
         #[source]
         source: TransportError,
     },
     /// The relay refused the slate because the other party cancelled the transaction there
     /// (Epicbox 3.1.0). The transaction stays as it is here, its inputs locked until it is
-    /// cancelled or expires.
+    /// cancelled, or recovered when `signed` as in [`SendError::Undelivered`], or, never
+    /// answered, expires.
     #[error("transaction {tx_id} was cancelled on the relay")]
-    CancelledOnRelay { tx_id: TxId, slate_id: SlateId },
+    CancelledOnRelay {
+        tx_id: TxId,
+        slate_id: SlateId,
+        signed: bool,
+    },
+    /// The send is stored, its inputs locked, but this wallet failed before its slate left, as
+    /// when it was locked in between. The transaction waits in state `sent`, to resend, or
+    /// to end as [`SendError::Undelivered`] says.
+    #[error("slate {slate_id} of transaction {tx_id} was not sent")]
+    Interrupted {
+        tx_id: TxId,
+        slate_id: SlateId,
+        signed: bool,
+        source: WalletError,
+    },
     /// The send needs a fee above [`SendRequest::max_fee`]; nothing was stored.
     #[error("the send needs a fee of {fee}, above the maximum of {max_fee}")]
     FeeAboveMaximum { fee: Fee, max_fee: Fee },
@@ -169,6 +190,19 @@ pub enum SendError {
     /// stored, for the caller's own reason. Nothing was stored.
     #[error("the records stored with the send failed")]
     Carried(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl SendError {
+    /// The transaction this error leaves in the store, to resend, cancel or read.
+    #[must_use]
+    pub const fn stored_tx(&self) -> Option<TxId> {
+        match self {
+            Self::Undelivered { tx_id, .. }
+            | Self::Interrupted { tx_id, .. }
+            | Self::CancelledOnRelay { tx_id, .. } => Some(*tx_id),
+            _ => None,
+        }
+    }
 }
 
 impl From<StoreError> for SendError {
@@ -224,8 +258,8 @@ pub struct SendRequest {
     pub exclude_outputs: Vec<Commitment>,
     /// The slate id, instead of one drawn at random. A caller that stores it before sending
     /// can repeat the send after a crash without paying twice: the repeat fails with
-    /// [`SendError::SlateIdTaken`], which names the first send. It must be a random version-4
-    /// id made for this send, since it travels in the slate.
+    /// [`SendError::SlateIdTaken`], which names the first send. It should be a random
+    /// UUID made for this send, since it travels in the slate; its version is not checked.
     pub slate_id: Option<SlateId>,
     /// The highest fee the send may pay. A selection that needs more fails with
     /// [`SendError::FeeAboveMaximum`] before anything is stored, so a send shown to the user
@@ -323,10 +357,10 @@ pub const CLASSIC_REPLY_GROWTH: usize = 1_822;
 pub type MeasurePost =
     Arc<dyn Fn(&[u8], &mut (dyn CryptoRng + Send)) -> Option<PostedSize> + Send + Sync>;
 
-/// Stores what a caller keeps for a send it carries itself, in the send's own store
-/// transaction once the S1 is stored and measured: called with that transaction, the send and
-/// the wallet's generator. A failure rolls the whole send back, so the send and the caller's
-/// records are stored together or not at all.
+/// Stores what a caller keeps for a send, an invoice or an invoice payment it carries itself,
+/// in that operation's own store transaction once its slate is stored and measured: called
+/// with that transaction, the send and the wallet's generator. A failure rolls the whole
+/// operation back, so it and the caller's records are stored together or not at all.
 pub type StoreCarried = Arc<
     dyn Fn(
             &mut dyn Repositories,
@@ -337,14 +371,15 @@ pub type StoreCarried = Arc<
         + Sync,
 >;
 
-/// The send a [`StoreCarried`] stores its records with.
+/// The send, invoice or invoice payment a [`StoreCarried`] stores its records with.
 #[derive(Debug, Clone, Copy)]
 pub struct CarriedSend<'a> {
     pub tx_id: TxId,
     pub slate_id: SlateId,
-    /// The stored S1 as V3 JSON.
+    pub slate: &'a Slate,
+    /// The slate as the file method carries it, V3 JSON.
     pub v3: &'a [u8],
-    /// The time the send is stored at.
+    /// The time it is stored at.
     pub now: Timestamp,
 }
 
@@ -719,6 +754,15 @@ pub(crate) fn under_slate_id(
     let Some(slate_id) = slate_id else {
         return Ok(randomness);
     };
+    refuse_taken(repos, slate_id)?;
+    Ok(S1Randomness {
+        slate_id,
+        ..randomness
+    })
+}
+
+/// Fails with [`SendError::SlateIdTaken`] when `slate_id` is spent, as [`under_slate_id`] has it.
+fn refuse_taken(repos: &dyn Repositories, slate_id: SlateId) -> Result<(), SendError> {
     let uuid = Uuid::from_bytes(*slate_id.as_bytes());
     let sent = repos.transaction_by_slate(uuid, TxDirection::Outgoing)?;
     if sent.is_some()
@@ -732,10 +776,7 @@ pub(crate) fn under_slate_id(
             sent: sent.map(|tx| tx.id),
         });
     }
-    Ok(S1Randomness {
-        slate_id,
-        ..randomness
-    })
+    Ok(())
 }
 
 /// Selects, builds, encodes and stores an S1 in the caller's store transaction. Every failure
@@ -817,6 +858,7 @@ fn create_s1(
         let send = CarriedSend {
             tx_id: built.tx_id,
             slate_id: built.slate.id(),
+            slate: &built.slate,
             v3: &stored.bytes,
             now: env.now,
         };
@@ -1292,6 +1334,9 @@ fn stored_s1_for_delivery(
         return Err(SendError::NotResendable { tx_id });
     }
     let Some((slate, wire, format)) = encode_stored_s1(&*repos, env, tx_id, slate_uuid)? else {
+        if payment_past_cutoff(repos, env.network, slate_uuid)? {
+            return Err(SendError::NotResendable { tx_id });
+        }
         return stored_i2_for_delivery(repos, env, tx_id, slate_uuid, delivery);
     };
     let outbox = enqueue_delivery(repos, env.method.id(), delivery, slate_uuid, env.now)?;
@@ -1377,6 +1422,15 @@ where
     S: StoreOpener + 'static,
     V: SecretVault + 'static,
 {
+    /// Fails with [`SendError::SlateIdTaken`], naming the first send, when a send under
+    /// `slate_id` would: for a caller that has a step before the send, such as a fee estimate,
+    /// which the coins the first send took may fail. [`Wallet::send`] checks again.
+    pub async fn check_slate_id_unused(&self, slate_id: SlateId) -> Result<(), SendError> {
+        let session = self.session()?;
+        self.blocking(move |_, _| Ok(session.store.read(|repos| refuse_taken(repos, slate_id))))
+            .await?
+    }
+
     /// Sends `request.amount` from `request.account`: builds the S1 slate, stores it with its
     /// inputs locked, then delivers it as `delivery` says, encoded with that transport's format
     /// policy. A `request.local_ttl_blocks` is stored as a height past the tip, after which
@@ -1542,14 +1596,17 @@ where
 
     /// Builds and stores a send as [`Wallet::send`] does, encoded for `method` and recording
     /// the destination of `delivery`, without delivering it: the caller carries the S1, which
-    /// is returned with what was stored.
+    /// is returned with what was stored. With `carried`, what the caller keeps for the send is
+    /// stored in the same store transaction, so there are both or neither.
     ///
-    /// Fails as [`Wallet::send`] fails before it delivers.
+    /// Fails as [`Wallet::send`] fails before it delivers, and with [`SendError::Carried`],
+    /// nothing stored, when `carried` fails.
     pub async fn send_unsent(
         &self,
         method: &Arc<dyn Method>,
         request: SendRequest,
         delivery: Delivery,
+        carried: Option<StoreCarried>,
     ) -> Result<(SentSlate, Slate), SendError> {
         let session = self.session()?;
         check_delivery(&**method, &delivery)?;
@@ -1562,7 +1619,7 @@ where
                     network: config.network,
                     now: ports.clock.now(),
                     measure: None,
-                    carried: None,
+                    carried: carried.as_ref().map(|carried| (carried, &ports.rng)),
                     dry_run: false,
                     checked: &session.checked,
                 };
@@ -1603,10 +1660,10 @@ where
     ///
     /// Fails with [`SendError::Wallet`] carrying [`WalletError::UnknownTransaction`],
     /// [`SendError::NotResendable`] when the transaction is not an outgoing one in state `sent`
-    /// or is a payment the user started spending back with [`Wallet::recover`],
-    /// [`SendError::PayeeMismatch`] when the payment of a parked invoice would go anywhere but
-    /// its sender's allowed address over Epicbox, the transport errors of [`Wallet::send`], or
-    /// [`SendError::Undelivered`] when the transport fails again.
+    /// or is a payment the user started spending back with [`Wallet::recover`] or an invoice
+    /// payment past its cutoff, [`SendError::PayeeMismatch`] when the payment of a parked invoice
+    /// would go anywhere but its sender's allowed address over Epicbox, the transport errors of
+    /// [`Wallet::send`], or [`SendError::Undelivered`] when the transport fails again.
     #[instrument(skip_all, fields(
         wallet = %self.config().name,
         transport = %method.id(),
@@ -1649,12 +1706,12 @@ where
         Ok(stored.format)
     }
 
-    /// The S1 of the send `tx_id` as [`Wallet::resend`] exports it over `method` while the send
-    /// waits for its answer. Stores nothing.
+    /// The slate of the payment `tx_id` as [`Wallet::resend`] exports it over `method` while the
+    /// payment waits for its answer: the S1 of a send, the I2 of a paid invoice. Stores nothing.
     ///
     /// Fails with [`SendError::Wallet`] carrying [`WalletError::UnknownTransaction`], or
-    /// [`SendError::NotResendable`] when the transaction is not an outgoing one in state `sent`
-    /// or stored no plain S1.
+    /// [`SendError::NotResendable`] when the transaction is not an outgoing one in state `sent`,
+    /// stored no such slate, or is an invoice payment past its cutoff.
     pub async fn sent_slate(
         &self,
         method: &Arc<dyn Method>,
@@ -1674,9 +1731,15 @@ where
             };
             Ok(session.store.read(|repos| {
                 let slate_uuid = waiting_send(repos, tx_id)?;
-                encode_stored_s1(repos, &env, tx_id, slate_uuid)?
-                    .map(|(_, wire, _)| wire)
-                    .ok_or(SendError::NotResendable { tx_id })
+                if let Some((_, wire, _)) = encode_stored_s1(repos, &env, tx_id, slate_uuid)? {
+                    return Ok(wire);
+                }
+                match repos.slate(slate_uuid, SlateStage::Invoice2)? {
+                    Some(stored) if !payment_past_cutoff(repos, env.network, slate_uuid)? => {
+                        Ok(WireSlate::binary(MediaType::JSON, stored.bytes))
+                    }
+                    _ => Err(SendError::NotResendable { tx_id }),
+                }
             }))
         })
         .await?
@@ -1706,23 +1769,46 @@ where
         .await
     }
 
-    /// Hands the wire slate to `method`, then records the attempt in the outbox. A store
-    /// failure while recording is logged and not returned, because the slate already left.
+    /// Records in the outbox row `outbox` whether a delivery arrived.
+    async fn record_delivery(&self, outbox: OutboxId, delivered: bool) -> Result<(), SendError> {
+        let session = self.session()?;
+        self.blocking(move |ports, _| {
+            let now = ports.clock.now();
+            Ok(session
+                .store
+                .write(|repos| record_attempt(repos, outbox, delivered, now)))
+        })
+        .await?
+    }
+
+    /// Hands the wire slate to `method`, then records the attempt in the outbox. A failure to
+    /// record it is logged and not returned, because the slate already left. The send is
+    /// stored by now, so every failure names its transaction.
     async fn deliver(
         &self,
         method: &dyn Method,
         stored: &StoredS1,
         delivery: &Delivery,
     ) -> Result<(), SendError> {
+        let signed = stored.slate.stage() != Stage::S1;
         let outcome = match (delivery, method.outbound(), method.exchange()) {
             (Delivery::Deliver { to }, Some(outbound), _) => {
                 // An S1 is filed under a fresh relay transaction id; a slate delivered again
                 // keeps the id it was filed under.
-                let fresh = stored.slate.stage() == Stage::S1;
-                match self.relay_txid_for(outbound, stored.slate_id, fresh).await {
+                match self
+                    .relay_txid_for(outbound, stored.slate_id, !signed)
+                    .await
+                {
                     Ok(txid) => outbound.deliver_tx(to, &stored.wire, txid.as_ref()).await,
                     Err(RelayTxIdError::Transport(source)) => Err(source),
-                    Err(RelayTxIdError::Wallet(error)) => return Err(error.into()),
+                    Err(RelayTxIdError::Wallet(source)) => {
+                        return Err(SendError::Interrupted {
+                            tx_id: stored.tx_id,
+                            slate_id: stored.slate_id,
+                            signed,
+                            source,
+                        });
+                    }
                 }
             }
             (Delivery::Export { to }, _, Some(exchange)) => exchange.export(&stored.wire, to).await,
@@ -1737,22 +1823,10 @@ where
                 });
             }
         };
-        if let Some(outbox) = stored.outbox {
-            let session = self.session()?;
-            let delivered = outcome.is_ok();
-            let recorded = self
-                .blocking(move |ports, _| {
-                    let now = ports.clock.now();
-                    Ok(session
-                        .store
-                        .write(|repos| record_attempt(repos, outbox, delivered, now)))
-                })
-                .await
-                .map_err(SendError::from)
-                .and_then(|recorded| recorded);
-            if let Err(error) = recorded {
-                warn!(error = %error, "delivery attempt not recorded");
-            }
+        if let Some(outbox) = stored.outbox
+            && let Err(error) = self.record_delivery(outbox, outcome.is_ok()).await
+        {
+            warn!(error = %error, "delivery attempt not recorded");
         }
         match outcome {
             Ok(()) => {
@@ -1765,11 +1839,13 @@ where
                 Err(SendError::CancelledOnRelay {
                     tx_id: stored.tx_id,
                     slate_id: stored.slate_id,
+                    signed,
                 })
             }
             Err(source) => Err(SendError::Undelivered {
                 tx_id: stored.tx_id,
                 slate_id: stored.slate_id,
+                signed,
                 source,
             }),
         }

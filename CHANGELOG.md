@@ -7,8 +7,25 @@ Conventional Commit messages at release time.
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-28
+
+Every open payment ends by the chain's answer, the wallet no longer posts a payment again by
+itself, and an in-person answer has its check code however it is passed on. Sign in with Epic
+Cash is added. The interop baseline moves to the Epic node v4.1.3. The public surface has
+breaking changes (listed below and in the FFI error kinds up to 138); the wallet store keeps
+schema 22.
+
 ### Added
 
+- The FFI's `InPersonReply` has the `check_code` of its answer, so the answering side has it when
+  the answer goes over by a scan or a paste. Show it only once the other side has the answer.
+- `lepic in-person answer SLATE_ID` gives the stored answer again with its check code and posts
+  nothing.
+- `EpicWallet::in_person_answer` returns the stored answer of an in-person payment again, posting
+  and changing nothing. It refuses a payment that is cancelled, ended or past its time limit.
+- `WalletEventKind::UnknownSlateRefused` and the serve reason `unknown_slate_refused`: an answer
+  for another install of the wallet that was removed because too many others wait. The
+  `unknown_slate` ones are kept on the mailbox for up to a day.
 - The pure crates build for `wasm32-unknown-unknown`: the vendored secp256k1-zkp compiles to wasm
   with a small C sysroot and Rust's allocator, byte-neutral for native builds. `cargo xtask
   wasm-check` builds them and runs in `cargo xtask check`; it needs clang and an llvm-ar.
@@ -21,7 +38,7 @@ Conventional Commit messages at release time.
   `lepic sign-in check|approve`, and vectors in `testdata/vectors/keys/sign_in_*.json`.
   `wasm/signin-verifier/` verifies the answers in a browser.
 - One push propagation per wallet session, `Stem` unless the host sets `Fluff`: every push the
-  wallet makes on its own (a retry, a relay or contact finalize, an epic1 answer, a spend back)
+  wallet makes on its own (a relay or contact finalize, an epic1 answer, a spend back)
   uses it, and nothing is stored. `Wallet::set_push_propagation` and `push_propagation`; the FFI
   `EpicWallet::set_push_propagation`, `push_propagation` and the enum `Propagation`; the CLI and
   `lepic serve` setting `fluff` (`LEPIC_FLUFF`). `--fluff` and the serve body's `fluff` still
@@ -57,6 +74,16 @@ Conventional Commit messages at release time.
 - New FFI error kinds: `NeedsSpendBack` (127), the cancel of a posted send, and `PoolUnread`
   (128), a cancel or recovery the node's unread pool held back. They were `InvalidArgument` and
   `NodeUnreachable` before.
+- One approval, one payment. The FFI's `SendOptions` and `SelfSendRequest` take a `slate_id`: a
+  second payment under the same id fails with the new kind `SlateIdTaken` (137), whose `tx_id`
+  names the first. They take a `max_fee` too: a payment that needs a higher fee fails with
+  `FeeAboveMaximum` (136) before anything is stored, and `WalletError::needed_fee` names the fee.
+  Every payment call honours both. An invoice payment needs no id, its issuer chose it. Leaving
+  them out changes nothing.
+- `PayRequest::max_fee` limits the fee of an invoice payment as `SendRequest::max_fee` limits a
+  send's.
+- FFI: `Epic1Attempt::refusal` holds the mailbox's own words, the wait it asked for and whether
+  the refusal passes.
 
 ### Changed
 
@@ -94,9 +121,13 @@ Conventional Commit messages at release time.
   retries a mailbox it could not attach, are logged with `mailbox_host` and `group`.
 - Every open payment ends by the chain's answer. A refresh looks up the kernel of every open
   payment, so a mined one is confirmed; one whose input is gone from two node answers, with no
-  pool or chain holding its kernel, is cancelled; every open payment expires at its cutoff,
-  finalized and posted sends, a paid invoice and a self-send's incoming entry included, once no
-  pool or chain holds its kernel. Its kernel stays watched after. A payment the node failed to
+  pool or chain holding its kernel, is cancelled. A payment of this wallet that is signed, a
+  finalized or posted send or a paid invoice, never expires at its cutoff, since it can still be
+  mined after it: its coins stay locked until it is mined or `Wallet::recover` (`lepic tx
+  recover`, the serve action `recover`) moves them back on chain, for a fee. The signed
+  answer of a paid invoice or In Person request is not delivered past that cutoff. An unanswered
+  send, a received payment and an issued invoice still expire at their cutoff, once no pool or
+  chain holds the kernel, and it stays watched after. A payment the node failed to
   answer for is left for the next refresh (`skipped_payments`, FFI
   `WalletSummary.skipped_payments`), a full pool and a Dandelion refusal count as no answer,
   and a push within its stem window (5 minutes, 10 blocks) holds its payment. A scan from
@@ -114,6 +145,11 @@ Conventional Commit messages at release time.
   cancel` exits 7 naming `tx recover`, `lepic serve` answers 409 `use_recover`, and a scan with
   `delete_unconfirmed` spends it back. A finalized send never pushed, or refused at every push,
   is still cancelled.
+- A finalized send whose finished payment was given out (`Wallet::finished_payment`, FFI
+  `finished_payment`) is not cancelled, since whoever holds the file or code can post it: the
+  cancel fails with `NeedsSpendBack` and a recovery spends its coins back. The wallet records it
+  before it returns the payment, and gives nothing out when it cannot. A payment given out before
+  this release is still cancelled.
 - A cancel or a recovery asked while the node's tip is below the last refresh's height does not
   confirm a payment by its kernel on chain: it fails with `Implausible` (`TipChanged`) and
   changes nothing, as a refresh leaves such a payment until the node catches up.
@@ -131,6 +167,10 @@ Conventional Commit messages at release time.
 - The exit 11 `recovery` list of a finalized send names `lepic tx recover N` in place of `lepic
   tx cancel N` when the cancel refuses it, as its `needs_spend_back` reads after the failed
   push: an earlier push the node did not refuse counts, the last push's answer alone does not.
+- The exit 11 `recovery` list of an undelivered invoice payment names `lepic tx resend N --to <ADDRESS>` and
+  `lepic tx recover N` in place of `lepic tx cancel N`.
+- `lepic serve` lists no `deliver` in the `actions` of a paid invoice from its slate's cutoff
+  height, where the wallet stops sending the signed answer.
 - The JSON error of a `lepic tx cancel` refused with exit code 7 because the send left the
   wallet lists `lepic tx recover N` in `recovery`, as its hint does in text mode.
 - `lepic serve` lists no `cancel` in the `actions` of a finalized send whose push the node did
@@ -138,7 +178,7 @@ Conventional Commit messages at release time.
   gains `needs_spend_back` for both. The cancel of such a finalized send, or of either entry of
   such a send to self, answers 409 `use_recover`.
 - A node that says it does not take transactions yet gets no push: finalize answers
-  `NotPosted` with `NodeError::NotReady` and the next refresh pushes. A push is recorded before
+  `NotPosted` with `NodeError::NotReady`, and posting it again pushes it. A push is recorded before
   it goes out, so a stop in between reads as a push with no answer and the stem window holds a
   cancel.
 - Support reports log each push with the class of the node's answer, each chain verdict and
@@ -146,10 +186,53 @@ Conventional Commit messages at release time.
 
 ### Changed (breaking)
 
+- `ContactBook::in_person_finalize` refuses an answer when another stored one has the same check
+  code (`InPersonRefusal::SameCode`), checked in the store write that finalizes; the FFI kind is
+  `InPersonSameCode` (138), the CLI code `same_check_code`. `in_person_finalize_numbered`
+  finalizes an answer picked by its number, as `lepic serve` does. `Wallet::finalize_decoded` and
+  `finalize_invoice_decoded` take a `FinalizeCarried` that runs in that write.
+- `InputsReorged` of a finalize has `needs_spend_back`, and `SendError::CancelledOnRelay` and
+  `Interrupted` have `signed`: the CLI's `recovery` names `tx recover` where a cancel is refused.
+- `Event::ReplyUndelivered` is gone. The delivery of a received Epicbox payment now reads `failed`
+  when its reply was given up and `sent` once a repeated request was answered, with a
+  `DeliveryChanged` event for each.
+- A contact payment cancelled because its slate file could not be written is
+  `ContactError::NotWritten` (FFI `TransportFailed`), no longer an error that says it is stored.
+- The wallet no longer sends or posts an outgoing payment again by itself. A refresh pushes
+  nothing: a finalized payment the node did not take, and a posted one the node dropped, keep their
+  coins locked and are posted again only by `repost_transaction`, `lepic tx post` or
+  `POST /payments/{id}/post`. The contact outbox does not post an undelivered send or signed
+  invoice answer later; it is marked stuck at once, and `contact_outbox_resend`,
+  `lepic contact send-slate`, `lepic epic1 post-next` or `POST /payments/{id}/deliver` sends it
+  again. A spend back the node did not answer is posted again by another recover. Answers to
+  incoming payments, notices, cancels and pairing mail are still sent again. `lepic serve` still
+  posts an incoming invoice or checkout payment again after its refresh. Payments stored by earlier
+  versions follow the same rule; the store schema is unchanged.
+- Removed with it: `next_attempt_height` of the FFI's `NodePostView` and of `post` in the wallet
+  API, and `next_attempt_at` in the output of `lepic tx send`. `NodePostAnswer` has a new variant
+  `Dropped`: the node no longer holds a transaction it took.
+- `POST /payments/{id}/deliver` also sends a payment to a contact again, and the signed answer to
+  a contact's invoice.
+- Finalizing the same answer again never posts: only the call that signs the payment does, once. A
+  relay's or a contact's second copy of the answer returns the stored result, also past the cutoff.
+- `Wallet::post` needs a readable tip from the node before it pushes, also for a payment without a
+  cutoff.
+- `contact_post_slate` returns whether a mailbox confirmed the payment, and calling it again for a
+  payment no mailbox confirmed replaces the waiting message. `lepic contact send-slate` and
+  `lepic contact pay-invoice` end with exit code 15 when no mailbox confirmed it; the first reports
+  `not_delivered`, the second `delivered: false`, both with the `reason`.
+- `lepic contact open-sealed` reports `posted` when the answer it finalized was posted, and
+  `finalized` when it was not.
+- `lepic tx finalize` and `lepic in-person finalize` report `posted`: false unless the node is
+  known to have the payment.
+- `FinalizedTx::posted` is false when the same answer comes again for a payment the node dropped.
+- `Finalized` carries the `state` the transaction ended in, and the FFI's `TransactionDetails` the
+  `post_cutoff_height`: the height from which the wallet does not post the payment any more.
+- The FFI has `epic1_post_next` again: it posts a stored epic1 payment to the next route once.
 - A payment of an invoice this wallet signed is no longer cancelled: the issuer may still post it.
   `Wallet::cancel` returns `NeedsSpendBack` (FFI `NeedsSpendBack`, CLI exit code 7 with a hint
   naming `tx recover`, serve `use_recover`), and `Wallet::recover` ends it by spending its inputs
-  back. An issued invoice and an unsigned payment are cancelled as before; expiry is unchanged.
+  back. An issued invoice and an unsigned payment are cancelled as before.
   Once a recovery is stored, even one that fails, the wallet no longer offers the payment: its
   outbox posts end, and `Wallet::resend` (`NotResendable`), the contact resend
   (`UnknownTransaction`) and `in_person_post` (`Ended`) refuse it.
@@ -177,9 +260,31 @@ Conventional Commit messages at release time.
   `wallet scan` from height 0 has `report`.
 - `lepic serve`: `POST /payments/{id}/recover` of such a send answers 200 with the payment,
   now `cancelled`, instead of 202.
+- FFI: `SendOptions` and `SelfSendRequest` gain `slate_id` and `max_fee`, `Epic1Attempt` gains
+  `refusal`, and `WalletError` gains `needed_fee`. A taken slate id and a fee above the maximum
+  have kinds of their own (above).
+- `lepic_wallet`: `PayRequest` gains `max_fee` and `CarriedSend` gains `slate`. `send_unsent`,
+  `issue_unsent_as` and `pay_decoded` take what to store in the same write as the payment, and
+  `send_to_self_as` takes a highest fee. New errors are `SendError::Interrupted`,
+  `InvoiceError::FeeAboveMaximum` and `InvoiceError::Carried`.
 
 ### Fixed
 
+- An in-person answer whose file could not be written after the payment names `lepic in-person
+  answer`, which gives it again, also when the code names no mailbox and for a received payment.
+- `GET /payments/{id}/handoff` answers 409 `no_handoff` when the answer of a paid invoice cannot be
+  sealed again because its contact is no longer paired; it answered 404 as for an unknown payment.
+- `EpicWallet::pay_invoice_file` checks that it can write the response file before it pays; when it
+  cannot, nothing is stored or locked.
+- CLI, serve and FFI errors raised after a payment was stored carry its transaction id, and the
+  CLI's `recovery` lists the commands that finish or end it. This covers a finalize that failed on
+  an answer over HTTP or Tor, Ctrl-C, and a `lepic serve` that did not answer.
+- `lepic serve` hands out the answer of an invoice it signed just before it stopped.
+- A payment sent while a contact's new keys are checked gets its answer: the old pairing and the
+  new one fold only after it.
+- `invoice pay`, `in-person pay` and `epictx open` refuse an answer file they cannot write before
+  they pay.
+- Declining an invoice succeeds once it is stored, also when the issuer cannot be told.
 - A contact card names the wallet's legacy Epicbox address (`key@server`), not the first mailbox
   of the list, so changing the list sends no card update. Each collect sends one card update to
   each contact whose card names another address, and no more once the card names it. A contact
@@ -215,6 +320,63 @@ Conventional Commit messages at release time.
   entry for the free coins and another for the send's input, and the change went to the first.
 - A lost mailbox socket logs a fixed `loss` code (`connect:*`, `handshake`, `stalled`, `replaced`
   and others) with `mailbox_host`, `group`, `owner`, `up_s`, `attempt`, `retry_in_ms` and `reason`.
+- A payment whose push was interrupted before the node's answer was stored can no longer be
+  cancelled after a later refusal: the node may hold it, so only a spend back frees its coins.
+- A payment whose finished spend back is replaced in a reorg is confirmed when it is mined after
+  all, with its change. It stayed listed as cancelled before.
+- Paying an `epic1` address returns the payment once it is stored, also when its posts cannot be
+  read afterwards. It returned an error before, which read as a payment that was not made.
+- A payment, request or invoice made for a contact or in person is stored together with the
+  message or code that carries it. When the app was closed in between, the payment stayed with its
+  coins locked, no answer went out and paying again was refused.
+- A send that is stored before the wallet locks names its transaction in the error, and one that
+  was handed over is returned even when the record of its delivery cannot be written.
+- FFI: paying an invoice file whose answer cannot be written names the stored payment in the error.
+- `lepic send` and `lepic epic1` report a stored epic1 payment with its transaction id when its
+  details cannot be read, and say that a payment not posted yet goes out later and is not to be
+  made again.
+- A payment of an invoice that was withdrawn or has expired is answered with the withdrawal, so
+  the payer's coins do not stay locked. The withdrawal is tried again when the relay is down, and
+  waits once however often the payer answers.
+- Paying an invoice opened from sealed text stores the payment together with its sealed answer.
+  When the answer could not be sealed, the coins were locked, no answer came back and the error
+  did not name the payment.
+- FFI: when the answer to an HTTP or Tor send cannot be finalized, the error names the stored
+  payment in `tx_id`.
+- FFI: a Tor send under a used `slate_id` names the first payment, also when the free coins do not
+  cover the amount a second time.
+- The change of a cancelled send that was mined after all is not shown as spendable when another
+  wallet on the phrase has spent it already.
+- A spend back the node refuses stays open while an earlier push of it went unanswered, for at
+  most 1,440 blocks: the node may hold it.
+- A finished spend back that a reorg took ends as failed when the payment is mined in its place,
+  also when the payment is found mined before the lost blocks of the spend back were noticed.
+- When a payment is mined after a reorg took its finished spend back, the coin of that spend back
+  no longer shows in the history as spent by another wallet if a later payment had selected it.
+  If the chain then returns to the spend back, its coin comes back too.
+- A payment a reorg dropped is noticed when the coin it spends was mined in the same block; before,
+  it stayed confirmed and that coin could be spent again.
+- A payment a reorg reopened holds its coins again when a scan had already counted them as
+  spendable.
+- A coin freed by a cancelled payment and then missing from the node's answer counts again once
+  the node reports it; before, only a scan brought it back.
+- A scan that is the first to see a reorg drop a confirmed payment reopens the payment and holds
+  its coins, as a refresh does. Before, a new payment could take the coins until the next refresh.
+- Paying an invoice again near or past its time limit fails with `AlreadyPaid`, which names the
+  first payment. It said the invoice had expired, which read as an invoice that was not paid.
+- CLI: `tx cancel` cancels the transaction here before it asks the relay. A refused cancel told the
+  other party that a payment was off which could still be mined.
+- The error for a payment the node did not confirm says that the payment is stored, that the wallet
+  does not post it again by itself, how to post it again, and that it must not be paid again. It
+  said that the node did not accept it, also when the node had not answered and could hold the
+  payment.
+- A contact payment stored and never delivered, because the wallet stopped before its first post,
+  is sent by `contact_outbox_resend` or `contact_post_slate` and no longer reads as on its way.
+- A payment stored with several routes and never posted goes to its first route when it is sent
+  again. It skipped to the second.
+- A notice that is not delivered no longer changes the delivery state of its payment.
+- Recover is offered again for a payment whose spend back got no answer from the node; it posts the
+  same spend back again.
 
 ## [0.6.6] - 2026-12-01
 

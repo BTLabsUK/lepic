@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Epic1 payments in the outbox: the first post is made in the paying call and goes to every
 //! relay of the list, a later post waits for a confirmed tip and never goes out at or past the
-//! payment's cutoff, a post that may have arrived is posted again with the same bytes, the next
+//! payment's cutoff, a payment is posted again only when the user asks, with the same bytes, the next
 //! entry carries the same payment, and once the answer is taken the copies on the other relays
 //! are cancelled. A restore reads every relay of the list.
 
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::epic1::{collect_on, mailbox_of, received, reconciled, refusal, rows_of, send};
 use crate::epicbox_world as world;
 use crate::pairing_helpers::{adding, on, relays};
+use crate::support::password;
 
 use lepic_epicbox::Network as RelayNetwork;
 use lepic_epicbox::RELAY_RETENTION;
@@ -42,7 +43,9 @@ use lepic_store::{
 };
 use lepic_transport::transport::BoxFuture;
 use lepic_wallet::coinbase::{Coinbase, CoinbaseRequest};
-use lepic_wallet::{Epic1AccountKeys, ProofKey, ReceiveRequest, Received, SharedRng, WalletPolicy};
+use lepic_wallet::{
+    Epic1AccountKeys, ProofKey, ReceiveRequest, Received, SharedRng, WalletError, WalletPolicy,
+};
 use lepic_wallet_contacts::epic1_testing::delivery_mailbox;
 use lepic_wallet_contacts::{
     CollectTrigger, ContactError, ContactRelays, DirectHandler, Epic1Keys, Epic1Paid,
@@ -157,6 +160,23 @@ fn without(world: &World, party: &Party, domain: &'static str) -> ContactRelays 
     }
 }
 
+/// Locks the payer's wallet on each connection to a relay, then lets it through: the owner
+/// locks the wallet while its payment goes out.
+struct LocksOnConnect {
+    world: Arc<World>,
+    inner: Arc<dyn Connector>,
+}
+
+impl Connector for LocksOnConnect {
+    fn connect<'a>(
+        &'a self,
+        endpoint: &'a RelayEndpoint,
+    ) -> BoxFuture<'a, io::Result<Box<dyn RelayStream>>> {
+        self.world.payer.wallet.lock();
+        self.inner.connect(endpoint)
+    }
+}
+
 fn shop() -> RelayEndpoint {
     RelayEndpoint::new(Domain::parse("shop.test").unwrap(), None, Security::Tls)
 }
@@ -263,6 +283,19 @@ fn post_next(world: &World, slate_id: SlateId) -> Result<Epic1Paid, ContactError
     )
 }
 
+/// The payer sends the payment `slate_id` again over `relays`, as its user asks. The outbox run
+/// before it, long after any back-off, posts nothing.
+fn send_again(world: &World, relays: &ContactRelays, slate_id: SlateId) -> Epic1Paid {
+    let posts = world.relay.received("PostSlate");
+    world.payer.clock.advance(LATER);
+    due_over(world, &world.payer, relays);
+    assert_eq!(world.relay.received("PostSlate"), posts, "a run posts none");
+    let book = world.payer.wallet.contact_book();
+    world
+        .block_on(book.epic1_post_next(relays, slate_id))
+        .unwrap()
+}
+
 /// Gives `party` a second coin, at its next key.
 fn fund_again(party: &Party) {
     let next = party
@@ -284,11 +317,137 @@ fn set_tip(party: &Party, height: u64) {
     party.write(|repos| repos.put_setting("chain.reference", &format!("{height} {seen_at}")));
 }
 
-/// A restored wallet that never refreshed pays: the first post is made in the paying call. A
-/// payment whose post may have arrived, and was lost, is not posted again until a refresh
-/// confirmed a tip; then it is posted again with the same bytes and finalized once.
+/// The posts of a payment cannot be read once the wallet is locked while the payment goes out.
+/// The call still returns the payment it stored, so the owner does not pay again, and the
+/// payee takes that payment once.
 #[test]
-fn a_wallet_without_a_tip_posts_in_the_paying_call_and_waits_for_a_tip_to_post_again() {
+fn a_payment_stored_before_the_wallet_is_locked_is_returned_to_the_payer() {
+    let world = Arc::new(World::new());
+    world.confirm_tips();
+    let issued = world.issue_link(&world.issuer);
+    let connector = Arc::new(LocksOnConnect {
+        world: Arc::clone(&world),
+        inner: world.relay.connector(),
+    });
+    let locking = ContactRelays {
+        epicbox: Epicbox::new(world::settings(), RelayNetwork::Floonet, connector),
+        ..relays(&world.payer)
+    };
+
+    let paid = pay_over(&world, &locking, &issued.link);
+
+    let wallet = &world.payer.wallet;
+    assert!(matches!(wallet.confirmed_tip(), Err(WalletError::Locked)));
+    let name = wallet.config().name.clone();
+    world
+        .block_on(wallet.open(password(name.as_str())))
+        .unwrap();
+    assert_eq!(world.payer_state(paid.tx_id), TxState::Sent);
+    assert_eq!(rows(&world.payer, paid.slate_id).len(), 1);
+
+    send_again(&world, &quick(&world, &world.payer), paid.slate_id);
+    collect_on(&world, &world.issuer, CollectTrigger::Open);
+    assert_eq!(received(&world), 1);
+    assert_eq!(
+        rows(&world.payer, paid.slate_id)[0].entry.state,
+        OutboxState::Posted
+    );
+}
+
+/// The wallet is locked right after the payment is stored, before its slate is exported. The
+/// call returns the payment, and it goes out when the owner sends it again: a call that failed
+/// here would have the owner pay twice.
+#[test]
+fn a_payment_the_wallet_is_locked_on_as_it_is_stored_is_returned_and_goes_out_when_asked() {
+    let world = Arc::new(World::new());
+    world.confirm_tips();
+    let issued = world.issue_link(&world.issuer);
+    let locking = Arc::downgrade(&world);
+    world.payer.after_each_write(move |store| {
+        let stored = store
+            .read(|repos| repos.transactions(ACCOUNT))
+            .unwrap()
+            .iter()
+            .any(|tx| tx.entry.state == TxState::Sent);
+        if stored && let Some(world) = locking.upgrade() {
+            world.payer.wallet.lock();
+        }
+    });
+
+    let paid = pay_over(&world, &relays(&world.payer), &issued.link);
+
+    let wallet = &world.payer.wallet;
+    assert!(matches!(wallet.confirmed_tip(), Err(WalletError::Locked)));
+    assert_eq!(paid.posted, None);
+    world.payer.after_each_write(|_| {});
+    let name = wallet.config().name.clone();
+    world
+        .block_on(wallet.open(password(name.as_str())))
+        .unwrap();
+    assert_eq!(world.payer_state(paid.tx_id), TxState::Sent);
+
+    send_again(&world, &quick(&world, &world.payer), paid.slate_id);
+    collect_on(&world, &world.issuer, CollectTrigger::Open);
+    assert_eq!(received(&world), 1);
+}
+
+/// A payment stored and never posted, as when the app is closed during the call, goes to the
+/// first entry of its link when the owner sends it again, not past it to the second.
+#[test]
+fn a_payment_stored_and_never_posted_goes_to_its_first_entry_when_asked() {
+    let world = Arc::new(World::new());
+    world.confirm_tips();
+    let port = payee_endpoint(&world);
+    let issued = world.issue_link(&world.issuer);
+    let link = format!("{}&tor={OTHER_ONION}", on_tor(&issued.link));
+    let dialer = Arc::new(LosesFirst {
+        port,
+        lost: std::sync::Mutex::new(0),
+        reached: std::sync::Mutex::new(0),
+    });
+    let tor = relays(&world.payer).with_tor(dialer.clone(), |_| Ok(()));
+    let locking = Arc::downgrade(&world);
+    world.payer.after_each_write(move |store| {
+        let stored = store
+            .read(|repos| repos.transactions(ACCOUNT))
+            .unwrap()
+            .iter()
+            .any(|tx| tx.entry.state == TxState::Sent);
+        if stored && let Some(world) = locking.upgrade() {
+            world.payer.wallet.lock();
+        }
+    });
+    let paid = pay_over(&world, &tor, &link);
+    assert_eq!(paid.posted, None);
+    world.payer.after_each_write(|_| {});
+    let wallet = &world.payer.wallet;
+    let name = wallet.config().name.clone();
+    world
+        .block_on(wallet.open(password(name.as_str())))
+        .unwrap();
+    let stored = rows(&world.payer, paid.slate_id);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].entry.state, OutboxState::Queued);
+    assert_eq!(stored[0].entry.attempts, 0);
+    world.payer.clock.advance(LATER);
+    due_over(&world, &world.payer, &tor);
+    assert_eq!(*dialer.lost.lock().unwrap(), 0);
+
+    let again = world
+        .block_on(wallet.contact_book().epic1_post_next(&tor, paid.slate_id))
+        .unwrap();
+
+    assert_eq!(again.uncertain, Some(0));
+    assert_eq!(*dialer.lost.lock().unwrap(), 1);
+    assert_eq!(*dialer.reached.lock().unwrap(), 0);
+    assert_eq!(rows(&world.payer, paid.slate_id).len(), 1);
+}
+
+/// A restored wallet that never refreshed pays: the first post is made in the paying call. A
+/// payment whose post may have arrived, and was lost, is posted again only when the user asks,
+/// with the same bytes, and finalized once.
+#[test]
+fn a_wallet_without_a_tip_posts_in_the_paying_call_and_again_when_asked() {
     let world = World::new();
     assert!(world.payer.wallet.confirmed_tip().unwrap().is_none());
 
@@ -313,7 +472,6 @@ fn a_wallet_without_a_tip_posts_in_the_paying_call_and_waits_for_a_tip_to_post_a
     assert_eq!(world.relay.received("PostSlate"), posts + 1);
     assert_eq!(world.relay.pending(&mailbox), before);
 
-    // Its back-off is over, but without a confirmed tip the row waits.
     world.payer.clock.advance(LATER);
     assert_eq!(due(&world, &world.payer), OutboxReport::default());
     assert_eq!(world.relay.received("PostSlate"), posts + 1);
@@ -323,8 +481,8 @@ fn a_wallet_without_a_tip_posts_in_the_paying_call_and_waits_for_a_tip_to_post_a
     assert_eq!(held[0].entry.attempts, 1);
 
     world.confirm_tips();
-    let report = due(&world, &world.payer);
-    assert_eq!(report.delivered, 1);
+    let again = send_again(&world, &quick(&world, &world.payer), paid.slate_id);
+    assert_eq!(again.posted, Some(0));
     assert_eq!(world.relay.received("PostSlate"), posts + 2);
     assert_eq!(world.relay.pending(&mailbox), before + 1);
     let again = rows(&world.payer, paid.slate_id);
@@ -364,8 +522,7 @@ fn a_payment_at_or_past_its_cutoff_is_not_posted_again() {
 
     set_tip(&world.payer, cutoff);
     world.payer.clock.advance(LATER);
-    let report = due(&world, &world.payer);
-    assert_eq!(report.stuck, 1);
+    due(&world, &world.payer);
     assert_eq!(world.relay.received("PostSlate"), posts);
     let ended = rows(&world.payer, paid.slate_id);
     assert_eq!(ended.len(), 1);
@@ -383,9 +540,9 @@ fn a_payment_at_or_past_its_cutoff_is_not_posted_again() {
     assert_eq!(world.relay.pending(&shop), 0);
 }
 
-/// A payment whose post may have arrived on every relay of the list has no next route: after
-/// its back-off it is posted again to each relay, with the same bytes on the same row. The
-/// payee takes it once and the payer finalizes once.
+/// A payment whose post may have arrived on every relay of the list has no next route: when the
+/// user asks, it is posted again to each relay, with the same bytes on the same row. The payee
+/// takes it once and the payer finalizes once.
 #[test]
 fn an_uncertain_payment_is_posted_again_to_every_relay_with_the_same_bytes() {
     let world = World::new();
@@ -403,21 +560,9 @@ fn an_uncertain_payment_is_posted_again_to_every_relay_with_the_same_bytes() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].entry.state, OutboxState::Uncertain);
 
-    // It waits on its route: a run before its back-off is over posts nothing.
     let posts = world.relay.received("PostSlate");
     let both = quick_on_shop(&world, &world.payer);
-    assert_eq!(
-        due_over(&world, &world.payer, &both),
-        OutboxReport::default()
-    );
-    assert_eq!(world.relay.received("PostSlate"), posts);
-    assert_eq!(
-        refusal(post_next(&world, paid.slate_id)),
-        Epic1Refusal::NoMoreEntries
-    );
-
-    world.payer.clock.advance(LATER);
-    assert_eq!(due_over(&world, &world.payer, &both).delivered, 1);
+    assert_eq!(send_again(&world, &both, paid.slate_id).posted, Some(0));
     assert_eq!(world.relay.received("PostSlate"), posts + 2);
     let again = rows(&world.payer, paid.slate_id);
     assert_eq!(again.len(), 1);
@@ -958,10 +1103,9 @@ impl Connector for SettlesOnConnect {
     }
 }
 
-/// A payment answered on one relay, its row posted again to the other, as a wallet stopped
-/// before it marked the post done does, while the answer is stored: the other relay refuses the
-/// copy cancelled after the answer, and the row ends posted, with no delivery news and nothing
-/// stuck, the finalized transaction being the news.
+/// A payment sent again by its user while its answer is stored: the relay refuses the copy
+/// cancelled after the answer, and the row ends posted, with no delivery news: the finalized
+/// transaction is the news.
 #[test]
 fn a_post_refused_as_cancelled_after_the_answer_ends_quietly() {
     let world = World::new();
@@ -979,7 +1123,7 @@ fn a_post_refused_as_cancelled_after_the_answer_ends_quietly() {
     let answered = world.payer_state(paid.tx_id);
     assert_ne!(answered, TxState::Sent);
 
-    // The row is queued again while the answer is not yet stored, and the answer is stored
+    // The user sends it again while the answer is not yet stored, and the answer is stored
     // while its post goes: the payer's relay refuses the copy it cancelled.
     let row = staged_rows(&world.payer, paid.slate_id).remove(0);
     let entry = NativeOutboxEntry {
@@ -994,7 +1138,12 @@ fn a_post_refused_as_cancelled_after_the_answer_ends_quietly() {
     world.payer.write(|repos| {
         let mut entry = repos.transaction(paid.tx_id)?.unwrap();
         entry.state = TxState::Sent;
-        repos.update_transaction(paid.tx_id, &entry)
+        repos.update_transaction(paid.tx_id, &entry)?;
+        let key = format!("epic1.pay.{}", paid.slate_id);
+        let mut record: serde_json::Value =
+            serde_json::from_str(&repos.setting(&key)?.unwrap()).unwrap();
+        record["finalized"] = false.into();
+        repos.put_setting(&key, &record.to_string())
     });
     let connector = Arc::new(SettlesOnConnect {
         store: world.payer.store(),
@@ -1011,8 +1160,10 @@ fn a_post_refused_as_cancelled_after_the_answer_ends_quietly() {
     let mut events = world.payer.wallet.subscribe();
     let posts = world.relay.received_on("relay.test", "PostSlate");
     world.payer.clock.advance(LATER);
-    let report = due_over(&world, &world.payer, &relays);
+    let book = world.payer.wallet.contact_book();
+    let again = world.block_on(book.epic1_post_next(&relays, paid.slate_id));
 
+    assert_eq!(again.unwrap().posted, Some(0));
     assert_eq!(
         world.relay.received_on("relay.test", "PostSlate"),
         posts + 1,
@@ -1022,8 +1173,6 @@ fn a_post_refused_as_cancelled_after_the_answer_ends_quietly() {
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].entry.state, OutboxState::Posted);
     assert_eq!(delivery_changes(&mut events), []);
-    assert_eq!(report.stuck, 0);
-    assert_eq!(report.failed, 0);
 }
 
 /// Two payments answered in one read owe a cancel each. A relay that takes the cancels and
@@ -1110,11 +1259,10 @@ fn a_restore_with_one_of_three_mailboxes_down_completes_and_names_it() {
     assert_eq!(not_read, [("far.test:443", NotReadReason::NotAnswering)]);
 }
 
-/// A payment whose only entry cannot be reached stays queued and is tried again after its
-/// back-off. A day on it is marked stuck, still tried, and `epic1 post-next` may post it at
-/// once; it ends at its cutoff, never sent.
+/// A payment whose only entry cannot be reached is stuck at once, and no later run posts it.
+/// Each `epic1 post-next` posts it once; it ends at its cutoff, never sent.
 #[test]
-fn an_unreachable_last_entry_is_tried_past_a_day_and_ends_at_its_cutoff() {
+fn an_unreachable_last_entry_is_tried_only_when_asked_and_ends_at_its_cutoff() {
     let world = World::new();
     world.confirm_tips();
     let issued = world.issue_link(&world.issuer);
@@ -1128,63 +1276,49 @@ fn an_unreachable_last_entry_is_tried_past_a_day_and_ends_at_its_cutoff() {
     assert_eq!(paid.uncertain, None);
     let queued = rows(&world.payer, paid.slate_id);
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].entry.state, OutboxState::Queued);
+    assert_eq!(queued[0].entry.state, OutboxState::Failed);
     assert_eq!(queued[0].entry.attempts, 1);
-    let post = world
-        .block_on(book.payment_post(paid.slate_id))
-        .unwrap()
-        .unwrap();
-    assert!(!post.delivered && post.waiting && !post.stuck);
-    assert!(post.reason.is_some());
+    let undelivered = |attempts| {
+        let post = world
+            .block_on(book.payment_post(paid.slate_id))
+            .unwrap()
+            .unwrap();
+        assert!(!post.delivered && !post.waiting && post.stuck, "{post:?}");
+        assert_eq!(post.attempts, attempts);
+        assert!(post.reason.is_some());
+    };
+    undelivered(1);
 
-    assert_eq!(
-        due_over(&world, &world.payer, &unreachable),
-        OutboxReport::default()
-    );
-    assert_eq!(rows(&world.payer, paid.slate_id)[0].entry.attempts, 1);
-    world.payer.clock.advance(Duration::from_secs(31));
-    due_over(&world, &world.payer, &unreachable);
-    let again = rows(&world.payer, paid.slate_id);
-    assert_eq!(again[0].entry.state, OutboxState::Queued);
-    assert_eq!(again[0].entry.attempts, 2);
+    // Neither a run at once, nor after the back-off, nor a day on, posts it.
+    for later in [0, 31, 25 * 60 * 60] {
+        world.payer.clock.advance(Duration::from_secs(later));
+        assert_eq!(
+            due_over(&world, &world.payer, &unreachable),
+            OutboxReport::default()
+        );
+        undelivered(1);
+    }
+    for attempts in [2, 3] {
+        let next = world.block_on(book.epic1_post_next(&unreachable, paid.slate_id));
+        assert!(next.is_ok(), "{next:?}");
+        undelivered(attempts);
+        // With the relay back, a run still posts nothing.
+        due_over(&world, &world.payer, &relays(&world.payer));
+        undelivered(attempts);
+    }
 
-    world.payer.clock.advance(Duration::from_secs(25 * 60 * 60));
-    let report = due_over(&world, &world.payer, &unreachable);
-    assert_eq!(report.stuck, 1);
-    let late = rows(&world.payer, paid.slate_id);
-    assert_eq!(late.len(), 1);
-    assert_eq!(late[0].entry.state, OutboxState::Queued);
-    assert_eq!(late[0].entry.attempts, 3);
-    let post = world
-        .block_on(book.payment_post(paid.slate_id))
-        .unwrap()
-        .unwrap();
-    assert!(!post.delivered && post.waiting && post.stuck);
-    assert_eq!(post.attempts, 3);
-    assert!(post.reason.is_some());
-
-    // The mark is raised once; post-next after it posts the waiting row at once.
-    world.payer.clock.advance(Duration::from_secs(60));
-    assert_eq!(due_over(&world, &world.payer, &unreachable).stuck, 0);
-    let next = world.block_on(book.epic1_post_next(&unreachable, paid.slate_id));
-    assert!(next.is_ok(), "{next:?}");
-    let posted_again = rows(&world.payer, paid.slate_id);
-    assert_eq!(posted_again.len(), 1);
-    assert_eq!(posted_again[0].entry.attempts, 4);
-
-    let cutoff = late[0].entry.cutoff_height.unwrap().value();
+    let cutoff = queued[0].entry.cutoff_height.unwrap().value();
     set_tip(&world.payer, cutoff);
     world.payer.clock.advance(Duration::from_secs(60 * 60));
-    let report = due_over(&world, &world.payer, &unreachable);
-    assert_eq!(report.stuck, 1);
-    let ended = rows(&world.payer, paid.slate_id);
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].entry.state, OutboxState::Failed);
-    let post = world
-        .block_on(book.payment_post(paid.slate_id))
-        .unwrap()
-        .unwrap();
-    assert!(!post.delivered && !post.waiting && post.stuck);
+    due_over(&world, &world.payer, &unreachable);
+    // Every try carried the one payment.
+    for row in rows(&world.payer, paid.slate_id) {
+        assert_eq!(row.entry.state, OutboxState::Failed);
+        assert_eq!(row.entry.envelope, queued[0].entry.envelope);
+    }
+    let next = world.block_on(book.epic1_post_next(&relays(&world.payer), paid.slate_id));
+    assert!(next.is_err(), "{next:?}");
+    undelivered(3);
     assert_eq!(world.relay.received("PostSlate"), posts);
 }
 
@@ -1204,16 +1338,12 @@ fn the_collect_report_lists_a_payment_the_outbox_holds_stuck() {
     };
 
     let paid = pay_over(&world, &unreachable, &issued.link);
-    let early = collect().stuck;
-    assert!(early.is_empty(), "{early:?}");
-
-    world.payer.clock.advance(Duration::from_secs(25 * 60 * 60));
     let report = collect();
     let post = world
         .block_on(book.payment_post(paid.slate_id))
         .unwrap()
         .unwrap();
-    assert!(post.stuck && post.waiting);
+    assert!(post.stuck && !post.waiting);
     let [stuck] = report.stuck.as_slice() else {
         panic!("one stuck payment: {:?}", report.stuck);
     };
@@ -1236,9 +1366,9 @@ fn the_collect_report_lists_a_payment_the_outbox_holds_stuck() {
 }
 
 /// A payment is stored before it is posted: a wallet whose post did not go, opened again, posts
-/// it once, and the payment is finalized once.
+/// it when asked and only then, and the payment is finalized once.
 #[test]
-fn a_payment_stored_and_not_posted_is_posted_once_after_the_wallet_is_opened_again() {
+fn a_payment_stored_and_not_posted_is_posted_only_when_asked_after_the_wallet_is_opened_again() {
     let world = World::new();
     world.confirm_tips();
     let issued = world.issue_link(&world.issuer);
@@ -1255,8 +1385,19 @@ fn a_payment_stored_and_not_posted_is_posted_once_after_the_wallet_is_opened_aga
         .payer
         .reopened(&world.node, &world.relay, &world.runtime);
     payer.clock.advance(Duration::from_secs(31));
-    let report = due_over(&world, &payer, &relays(&payer));
-    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        due_over(&world, &payer, &relays(&payer)),
+        OutboxReport::default()
+    );
+    assert_eq!(world.relay.pending(&mailbox), 0);
+    world
+        .block_on(
+            payer
+                .wallet
+                .contact_book()
+                .epic1_post_next(&relays(&payer), paid.slate_id),
+        )
+        .unwrap();
     assert_eq!(world.relay.pending(&mailbox), 1);
     let posts = world.relay.received("PostSlate");
     payer.clock.advance(LATER);
@@ -1488,7 +1629,7 @@ fn a_payment_answered_on_a_tor_entry_is_finalized_once_and_not_posted_again() {
 
 /// A link with entries is paid through its entries alone: a payer without Tor has no carrier
 /// for a `tor` entry, so the row ends; the payment is never posted to the payee's mailbox on a
-/// relay, has no next route to move to, and no relay is watched for its answer.
+/// relay, not when its user sends it again either, and no relay is watched for its answer.
 #[test]
 fn a_link_with_entries_never_falls_back_to_the_mailbox() {
     let world = World::new();
@@ -1507,10 +1648,7 @@ fn a_link_with_entries_never_falls_back_to_the_mailbox() {
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].entry.route_method, "tor");
     assert_eq!(ended[0].entry.state, OutboxState::Failed);
-    assert_eq!(
-        refusal(post_next(&world, paid.slate_id)),
-        Epic1Refusal::NoMoreEntries
-    );
+    assert_eq!(post_next(&world, paid.slate_id).unwrap().posted, None);
 
     world.payer.clock.advance(LATER);
     world.confirm_tips();
@@ -1597,7 +1735,7 @@ fn a_payment_taken_on_its_next_entry_ends_the_row_that_may_have_arrived() {
 }
 
 /// A payment whose post arrived and whose answer was lost is posted again on the same entry,
-/// with the same bytes, once its back-off is over. The payee takes the two arrivals as one
+/// with the same bytes, when the user asks. The payee takes the two arrivals as one
 /// payment and answers once; the payer finalizes once.
 #[test]
 fn a_post_that_arrived_unanswered_is_posted_again_and_taken_once() {
@@ -1615,8 +1753,8 @@ fn a_post_that_arrived_unanswered_is_posted_again_and_taken_once() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].entry.state, OutboxState::Uncertain);
 
-    world.payer.clock.advance(LATER);
-    assert_eq!(due(&world, &world.payer).delivered, 1);
+    let relays = quick(&world, &world.payer);
+    assert_eq!(send_again(&world, &relays, paid.slate_id).posted, Some(0));
     assert_eq!(world.relay.received("PostSlate"), posts + 2);
     assert_eq!(world.relay.pending(&mailbox), 2, "two arrivals");
     let again = rows(&world.payer, paid.slate_id);
@@ -1736,8 +1874,8 @@ fn an_uncertain_payment_posted_later_is_told_once() {
     assert_eq!(paid.uncertain, Some(0));
     assert_eq!(delivery_changes(&mut events), [OutboxState::Uncertain]);
 
-    world.payer.clock.advance(LATER);
-    assert_eq!(due(&world, &world.payer).delivered, 1);
+    let relays = quick(&world, &world.payer);
+    assert_eq!(send_again(&world, &relays, paid.slate_id).posted, Some(0));
     assert_eq!(delivery_changes(&mut events), [OutboxState::Posted]);
 
     world.payer.clock.advance(LATER);
@@ -1798,8 +1936,7 @@ fn an_uncertain_payment_taken_by_one_relay_of_two_is_told_each_change() {
     assert_eq!(paid.uncertain, Some(0));
 
     world.relay.set_domain_refused("relay.test");
-    world.payer.clock.advance(LATER);
-    assert_eq!(due_over(&world, &world.payer, &both).delivered, 1);
+    assert_eq!(send_again(&world, &both, paid.slate_id).posted, Some(0));
     let posted = rows(&world.payer, paid.slate_id);
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].entry.state, OutboxState::Posted);

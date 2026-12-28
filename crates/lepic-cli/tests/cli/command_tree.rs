@@ -110,6 +110,7 @@ fn the_tree_has_every_planned_command() {
         "in-person pay",
         "in-person receive",
         "in-person post",
+        "in-person answer",
         "in-person take",
         "in-person answers",
         "in-person finalize",

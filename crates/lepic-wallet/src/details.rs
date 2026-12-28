@@ -31,7 +31,7 @@ use crate::notices::{
     receiver_declined_report,
 };
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::refused_every_time;
+use crate::post_record::refused_every_time;
 use crate::receive::verify_message;
 use crate::recover::recovery_selection;
 use crate::refresh::{last_confirmed, minimum_confirmations};
@@ -76,7 +76,7 @@ pub struct TransactionDetails {
     /// For a finalized or posted transaction this wallet posts, the height from which
     /// [`Wallet::post`] no longer posts it: the earlier of its slate's and the wallet's own
     /// cutoff for a send, of its I3's and I1's for an invoice it issued. `None` in any other
-    /// state and when no cutoff applies.
+    /// state and when no cutoff applies. A send stays open past it, since it can still be mined.
     pub post_cutoff_height: Option<Height>,
     /// When this wallet saw the transaction confirmed. `None` unless it is confirmed.
     pub confirmed_at: Option<Timestamp>,
@@ -175,15 +175,15 @@ pub struct TransactionDetails {
     /// wallet signed, with no open recovery, whose
     /// final kernel and inputs are stored, each input held for it, and whose inputs pay the
     /// recovery's fee. The incoming entry of a send to the wallet itself reads as its outgoing
-    /// entry does, since a recovery of either spends the outgoing one back. The node may still
-    /// refuse it.
+    /// entry does, since a recovery of either spends the outgoing one back. Also one whose open
+    /// recovery is [`RecoveryState::Uncertain`]: the call posts that recovery again. The node may
+    /// still refuse it.
     pub recoverable: bool,
     /// Whether a cancel refuses the transaction because it, or the other entry of its send to
-    /// the wallet itself, left the wallet (pushed to the node, or a paid invoice) and may still
-    /// be mined
-    /// ([`crate::cancel::left_the_wallet`]). The cancel fails with
-    /// [`WalletError::NeedsSpendBack`]; only a recovery of the send ([`Wallet::recover`]) spends
-    /// its inputs again, at the cost of a fee.
+    /// the wallet itself, left the wallet (pushed to the node, given out as a finished payment, or
+    /// a paid invoice) and may still be mined ([`crate::cancel::left_the_wallet`]). The cancel
+    /// fails with [`WalletError::NeedsSpendBack`]; only a recovery of the send
+    /// ([`Wallet::recover`]) spends its inputs again, at the cost of a fee.
     pub needs_spend_back: bool,
     /// Whether a reorganisation replaced a block this open transaction depends on
     /// ([`ChainReplaced`]). `None` for an ended transaction, and for an open one the wallet saw
@@ -280,16 +280,18 @@ pub fn cancelled_reason(
 /// holds the other side's answer when it stored the answer's slate (S2 or S3, I2 or I3), knows
 /// the final kernel, recorded the tip it finalized at, or recorded a push to the node. Without
 /// any of these the transaction ends [`ExpiredReason::NoAnswer`]. Every other expiry, including
-/// each one of a wallet that answered (a receive, a paid invoice), ends
+/// each one of a wallet that answered (a receive), ends
 /// [`ExpiredReason::NotMined`], unless [`ExpiredReason::RejectedByNode`] applies, which wins.
+/// A payment this wallet signed (a finalized or posted send, a paid invoice) does not end at its
+/// cutoff; the store may hold one that an earlier version ended there.
 /// [`ExpiredReason::InputsReorged`] wins over all of them. A block reward only expires
 /// [`ExpiredReason::Orphaned`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExpiredReason {
-    /// A send this wallet finalized whose every push the node's pool refused, until its
-    /// cutoff passed. Its inputs are spendable again. Its kernel stays watched: if another
-    /// node mines it after all, it becomes `confirmed`.
+    /// A send this wallet finalized whose every push the node's pool refused, ended at its
+    /// cutoff by an earlier version. Its inputs are spendable again. Its kernel stays watched:
+    /// if another node mines it after all, it becomes `confirmed`.
     RejectedByNode,
     /// A payment or invoice this wallet started whose answer never reached it before its
     /// cutoff. No kernel of it can be mined.
@@ -818,8 +820,11 @@ impl Recoveries {
         let open = self
             .stored
             .iter()
-            .any(|recovery| recovery.tx_id == transaction.id && recovery.state.is_open());
-        let Some(stages) = stages.filter(|stages| !open && stages.final_kernel().is_some()) else {
+            .find(|recovery| recovery.tx_id == transaction.id && recovery.state.is_open());
+        if let Some(recovery) = open {
+            return Ok(recovery.state == RecoveryState::Uncertain);
+        }
+        let Some(stages) = stages.filter(|stages| stages.final_kernel().is_some()) else {
             return Ok(false);
         };
         // The slate the kernel was read from: a send's S3, or an invoice payment's I2.

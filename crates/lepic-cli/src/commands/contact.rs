@@ -631,6 +631,7 @@ async fn seal<N: lepic_node::NodeApi + 'static>(
         amount: None,
         file,
         text,
+        reason: None,
     }))
 }
 
@@ -643,12 +644,18 @@ async fn send_slate<N: lepic_node::NodeApi + 'static>(
     let wallet = &opened.wallet;
     let id = contact_id(&args.contact.contact)?;
     let tx_id = TxId(args.tx.tx_id);
-    wallet
+    let post = wallet
         .contact_book()
         .contact_post_slate(relays, id, tx_id, args.purpose.map(purpose))
         .await?;
+    let undelivered = post.filter(|post| !post.delivered);
     Ok(Report::ContactSlate(ContactSlateReport {
-        action: "sent",
+        action: if undelivered.is_none() {
+            "sent"
+        } else {
+            "not_delivered"
+        },
+        reason: undelivered.and_then(|post| post.reason),
         contact_id: Some(id.to_string()),
         tx_id: Some(tx_id.0),
         slate_id: None,
@@ -809,6 +816,7 @@ async fn pay_invoice<N: lepic_node::NodeApi + 'static>(
         .contact_book()
         .contact_pay_invoice(relays, slate_id, request)
         .await?;
+    let post = wallet.contact_book().payment_post(slate_id).await?;
     Ok(Report::InvoicePay(InvoicePayReport {
         tx_id: paid.tx_id.0,
         slate_id: paid.slate.id().to_string(),
@@ -817,6 +825,8 @@ async fn pay_invoice<N: lepic_node::NodeApi + 'static>(
         transport: "contact".to_owned(),
         destination: contact,
         reply_file: None,
+        delivered: Some(post.as_ref().is_none_or(|post| post.delivered)),
+        reason: post.and_then(|post| post.reason),
     }))
 }
 
@@ -1075,8 +1085,8 @@ async fn collect<N: lepic_node::NodeApi + 'static>(
     }))
 }
 
-/// The sends the outbox held marked stuck at the end of the collect cycle: no mailbox took them
-/// for longer than the outbox allows. The outbox goes on trying; `tx cancel` ends one.
+/// The sends the outbox held marked stuck at the end of the collect cycle: no mailbox is known
+/// to have taken them, and only the user sends them again.
 fn stuck_sends<N: lepic_node::NodeApi + 'static>(
     opened: &Opened<N>,
     stuck: &[StuckPayment],
@@ -1219,6 +1229,11 @@ impl<H: Host> Run<'_, H> {
             .answer_file
             .clone()
             .or_else(|| (args.input != "-").then(|| answer_path(Path::new(&args.input), &text)));
+        if let Some(path) = &answer_to
+            && (sealed.stage == Stage::S1 || (sealed.stage == Stage::I1 && args.amount.is_some()))
+        {
+            super::check_answer_file(path)?;
+        }
         let (action, tx_id, slate, answer) = match sealed.stage {
             Stage::S1 => {
                 let done = wallet
@@ -1250,6 +1265,7 @@ impl<H: Host> Run<'_, H> {
                         amount: shown_amount(&sealed.wire),
                         file: None,
                         text: None,
+                        reason: None,
                     }));
                 };
                 let amount = parse_amount(&amount)?;
@@ -1270,11 +1286,25 @@ impl<H: Host> Run<'_, H> {
                     .contact_book()
                     .sealed_finalize(&text, super::propagation(wallet, args.fluff.fluff))
                     .await?;
-                ("finalized", done.tx_id, done.slate, None)
+                let action = if done.posted { "posted" } else { "finalized" };
+                (action, done.tx_id, done.slate, None)
             }
         };
         let (file, text) = match answer {
-            Some(answer) => write_or_print(answer_to, answer_text(answer))?,
+            Some(answer) => {
+                let again = match (&answer, &contact_id) {
+                    (SealedAnswer::Sealed(_), Some(contact)) => {
+                        format!("lepic contact seal {contact} {tx_id} --out <FILE>")
+                    }
+                    _ => format!("lepic tx resend {tx_id} --to-file <FILE>"),
+                };
+                let written = write_or_print(answer_to, answer_text(answer));
+                if action == "paid" {
+                    written.map_err(super::answer_unwritten(tx_id, again, true))?
+                } else {
+                    written?
+                }
+            }
             None => (None, None),
         };
         Ok(Report::ContactSlate(ContactSlateReport {
@@ -1286,6 +1316,7 @@ impl<H: Host> Run<'_, H> {
             amount: Some(format_amount(slate.amount())),
             file,
             text,
+            reason: None,
         }))
     }
 }

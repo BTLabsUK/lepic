@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use lepic_keychain::{Seed, WalletSeedError, WalletSeedFile};
 use lepic_node::{NodeApi, Propagation};
 use lepic_primitives::amount::Height;
-use lepic_slate::model::SlateId;
 use lepic_store::{TxId, WalletStore};
 use tokio::sync::broadcast;
 use tracing::{Dispatch, Span, debug, dispatcher, info, instrument};
@@ -36,7 +35,6 @@ pub struct Wallet<N, S: StoreOpener, V> {
     contacts: tokio::sync::Mutex<()>,
     contact_notices: OnceLock<Arc<dyn ContactNotices<N, S, V>>>,
     posting: tokio::sync::Mutex<()>,
-    finalizing: Mutex<Vec<SlateId>>,
     /// Paid invoices a refresh found in the node's pool and reported posted.
     pool_posted: Mutex<BTreeSet<TxId>>,
     boosts: crate::boost::Boosts,
@@ -64,7 +62,6 @@ where
             contacts: tokio::sync::Mutex::new(()),
             contact_notices: OnceLock::new(),
             posting: tokio::sync::Mutex::new(()),
-            finalizing: Mutex::new(Vec::new()),
             pool_posted: Mutex::new(BTreeSet::new()),
             boosts: crate::boost::Boosts::default(),
             payment_check: RwLock::new(None),
@@ -114,8 +111,7 @@ where
     }
 
     /// How the wallet pushes a transaction on its own: the push of an answer or a payment it
-    /// finalizes as it arrives, the push again of one the node does not hold, and a spend back,
-    /// [`Self::recover`] among them. A call that takes a [`Propagation`] ([`Self::finalize`],
+    /// finalizes as it arrives, and a spend back, [`Self::recover`] among them. A call that takes a [`Propagation`] ([`Self::finalize`],
     /// [`Self::post`], [`Self::send_to_self_as`], [`Self::recover_as`]) pushes by the one it is
     /// given; hosts pass this one there when the user chose none. [`Propagation::Stem`] until
     /// [`Self::set_push_propagation`] changes it.
@@ -483,29 +479,6 @@ where
         self.posting.lock().await
     }
 
-    /// Marks a finalize of the slate `slate_id` as running until the guard drops. A finalize
-    /// takes it before it stores the transaction as `finalized` and keeps it until its own push
-    /// ended, so a refresh that meanwhile finds that transaction finalized and never pushed
-    /// leaves the first push to it.
-    pub(crate) fn finalizing(&self, slate_id: SlateId) -> Finalizing<'_> {
-        self.finalizing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(slate_id);
-        Finalizing {
-            running: &self.finalizing,
-            slate_id,
-        }
-    }
-
-    /// Whether a finalize of the slate `slate_id` holds a [`Finalizing`] guard.
-    pub(crate) fn is_finalizing(&self, slate_id: SlateId) -> bool {
-        self.finalizing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&slate_id)
-    }
-
     /// Serves the contact engine's runs one at a time: a collecting cycle, a pairing link
     /// entered by hand and an outbox run each read, reach a relay and write, so two at once
     /// could take one message twice or post one entry twice.
@@ -554,21 +527,6 @@ fn target(config: &WalletConfig) -> Target<'_> {
     Target {
         data_dir: &config.data_dir,
         network: config.network,
-    }
-}
-
-/// A finalize of one slate running, from [`Wallet::finalizing`] until it drops.
-pub(crate) struct Finalizing<'a> {
-    running: &'a Mutex<Vec<SlateId>>,
-    slate_id: SlateId,
-}
-
-impl Drop for Finalizing<'_> {
-    fn drop(&mut self) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(position) = running.iter().position(|id| *id == self.slate_id) {
-            running.swap_remove(position);
-        }
     }
 }
 

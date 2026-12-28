@@ -43,10 +43,14 @@ use crate::error::WalletError;
 use crate::event::{Event, SyncProgress};
 use crate::legacy_history::{self, block_times};
 use crate::lifecycle::{self, Session};
+use crate::origin::{own_spender, spent_inputs};
 use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::recover::open_recovery;
-use crate::refresh::RecoverOutcome;
+use crate::refresh::{
+    ConfirmedRecheck, RecoverOutcome, confirmed_rechecks, find_kernel, reopen_replaced,
+    wallet_error,
+};
 use crate::state::{StateChange, is_final};
 use crate::wallet::Wallet;
 
@@ -288,7 +292,8 @@ pub struct ScanSummary {
     pub found: u64,
     /// Outputs found that were not stored, now stored with a transaction each.
     pub restored: u64,
-    /// Outputs stored as spent that were found unspent.
+    /// Outputs stored as spent that were found unspent and are spendable again. One an open
+    /// payment spends, also one this scan reopened, is locked instead and not counted.
     pub revived: u64,
     /// Locked outputs made spendable again: found on chain by a scan with
     /// `delete_unconfirmed`, or inputs of a transaction the scan cancelled.
@@ -460,6 +465,16 @@ struct Page {
     update: Option<Height>,
 }
 
+/// What the node answered when asked again about the outputs of a page stored as spent.
+struct Rechecked {
+    /// The outputs it holds unspent.
+    revivable: BTreeSet<Commitment>,
+    /// The confirmed payments that spend one of those and whose kernel is not on chain up to
+    /// `tip`: a reorganisation dropped them.
+    replaced: Vec<TxId>,
+    tip: Height,
+}
+
 /// The time and the codecs a stored page and the end of a scan use.
 struct Ending<'a> {
     now: Timestamp,
@@ -504,12 +519,16 @@ where
     /// while an open payment spends them. A missing output that a cancelled or expired transaction dropped
     /// and a refresh still watches for confirms that transaction instead, as
     /// [`Wallet::refresh`] does when it finds it, and is stored as its own. Emits
-    /// [`Event::Sync`] after each page and [`Event::Transaction`] for every cancelled or
-    /// confirmed transaction.
+    /// [`Event::Sync`] after each page and [`Event::Transaction`] for every cancelled,
+    /// confirmed or reopened transaction.
     ///
     /// An output stored as spent is revived only when the node, asked for it again, still holds
-    /// it. The tip must be plausible as [`Wallet::refresh`] checks it, no output may be above
-    /// it, and the output index range may not be larger than the blocks up to it can hold.
+    /// it. When a confirmed payment spends it, the scan looks for the payment's kernel: one the
+    /// chain no longer holds reopens the payment, as [`Wallet::refresh`] does and for as long
+    /// after its confirmation, and the output is locked by it.
+    ///
+    /// The tip must be plausible as [`Wallet::refresh`] checks it, no output may be above it, and
+    /// the output index range may not be larger than the blocks up to it can hold.
     ///
     /// Every page is stored as it is scanned. When the scan fails or is cancelled, the next scan
     /// from the same start resumes after the last stored page. Fails with
@@ -1008,8 +1027,9 @@ where
     }
 
     /// Identifies a page on the blocking pool, since rewinding a full page of proofs takes a
-    /// while, asks the node again about the outputs found that are stored as spent, and stores
-    /// the page with its checkpoint in one transaction.
+    /// while, asks the node again about the outputs found that are stored as spent and about the
+    /// payments that spent them ([`Self::recheck_spent`]), and stores the page with its
+    /// checkpoint in one transaction.
     async fn store_page(
         &self,
         session: Arc<Session<S::Store>>,
@@ -1047,14 +1067,7 @@ where
             Ok::<_, NodeError>(block_times(&self.ports().node, undated).await)
         })
         .await?;
-        let mut revivable = BTreeSet::new();
-        if !spent.is_empty() {
-            let held = until_cancelled(cancel, self.ports().node.get_outputs(&spent)).await?;
-            for location in held {
-                chain::check_output_height(location.height, tip)?;
-                revivable.insert(location.commitment);
-            }
-        }
+        let rechecked = self.recheck_spent(&session, &spent, tip, cancel).await?;
         let now = self.ports().clock.now();
         self.blocking(move |_, config| {
             let codecs = codecs::legacy(config.network.params().default_base_fee());
@@ -1066,7 +1079,7 @@ where
                 store_found(
                     repos,
                     &found,
-                    &revivable,
+                    &rechecked,
                     &block_times,
                     repair.as_deref(),
                     checkpoint,
@@ -1076,6 +1089,60 @@ where
             }))
         })
         .await?
+    }
+
+    /// Asks the node again about `spent`, outputs a page found that are stored as spent, and for
+    /// the kernels of the confirmed payments that spend those it holds. The payments are those a
+    /// refresh at `tip` would look up. The outputs are asked for first: a kernel read before them
+    /// could be of a block replaced in between, and its input would be free. A failed lookup
+    /// fails the page.
+    async fn recheck_spent(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        spent: &[Commitment],
+        tip: Height,
+        cancel: &ScanCancel,
+    ) -> Result<Rechecked, ScanError> {
+        let mut rechecked = Rechecked {
+            revivable: BTreeSet::new(),
+            replaced: Vec::new(),
+            tip,
+        };
+        if spent.is_empty() {
+            return Ok(rechecked);
+        }
+        let node = &self.ports().node;
+        for location in until_cancelled(cancel, node.get_outputs(spent)).await? {
+            chain::check_output_height(location.height, tip)?;
+            rechecked.revivable.insert(location.commitment);
+        }
+        if rechecked.revivable.is_empty() {
+            return Ok(rechecked);
+        }
+        let payments = {
+            let session = Arc::clone(session);
+            let coins = rechecked.revivable.clone();
+            self.blocking(move |_, config| {
+                let codecs = codecs::legacy(config.network.params().default_base_fee());
+                Ok(session
+                    .store
+                    .read(|repos| confirmed_spenders(repos, &codecs, &coins, tip)))
+            })
+            .await??
+        };
+        for payment in payments {
+            let kernel = (payment.excess, payment.min_height);
+            let (found, floor) =
+                until_cancelled(cancel, find_kernel(node, kernel, tip, true)).await?;
+            match found {
+                Some(height) => chain::check_kernel_height(height, floor, tip)?,
+                None => rechecked.replaced.push(payment.tx_id),
+            }
+        }
+        if !rechecked.replaced.is_empty() {
+            session.chain_watch.replaced(tip);
+        }
+        Ok(rechecked)
     }
 
     fn emit_changes(&self, changes: Vec<StateChange>) {
@@ -1327,7 +1394,7 @@ fn unexplained_heights(
 fn store_found(
     repos: &mut dyn Repositories,
     found: &[FoundOutput],
-    revivable: &BTreeSet<Commitment>,
+    rechecked: &Rechecked,
     block_times: &BTreeMap<Height, Timestamp>,
     repair: Option<&Repair>,
     checkpoint: Checkpoint,
@@ -1342,6 +1409,12 @@ fn store_found(
     } else {
         FoundDuring::Rescan
     };
+    // First, so that a coin a dropped payment spends is locked and never free in between.
+    for tx_id in &rechecked.replaced {
+        let change = reopen_replaced(repos, ending.codecs, *tx_id, rechecked.tip, now)
+            .map_err(wallet_error)?;
+        outcome.changes.extend(change);
+    }
     for output in found {
         outcome.found = outcome.found.saturating_add(1);
         let mut stored = repos.output(output.id.commitment.as_bytes())?;
@@ -1361,7 +1434,7 @@ fn store_found(
         }
         match stored {
             Some(stored) => {
-                let revivable = revivable.contains(&output.id.commitment);
+                let revivable = rechecked.revivable.contains(&output.id.commitment);
                 reconcile(
                     repos,
                     stored,
@@ -1429,14 +1502,15 @@ fn reconcile(
             false
         }
         OutputStatus::Spent => {
-            outcome.revived = outcome.revived.saturating_add(1);
             debug!(height = %found.height, "output revived");
             other_wallet::revived(repos, &stored)?;
-            stored.status = if open_payment(repos, stored.tx)? {
-                OutputStatus::Locked
+            if let Some(payment) = open_spender(repos, ending.codecs, &stored)? {
+                stored.tx = Some(payment);
+                stored.status = OutputStatus::Locked;
             } else {
-                OutputStatus::Unspent
-            };
+                outcome.revived = outcome.revived.saturating_add(1);
+                stored.status = OutputStatus::Unspent;
+            }
             repos.put_output(&stored)?;
             return Ok(());
         }
@@ -1698,6 +1772,42 @@ fn on_chain_totals(repos: &dyn Repositories) -> Result<Vec<OnChainTotal>, StoreE
         });
     }
     Ok(totals)
+}
+
+/// The confirmed payments that spend one of `coins`, among those a refresh at `tip` looks up
+/// again ([`confirmed_rechecks`]).
+fn confirmed_spenders(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    coins: &BTreeSet<Commitment>,
+    tip: Height,
+) -> Result<Vec<ConfirmedRecheck>, StoreError> {
+    let mut spenders = Vec::new();
+    for payment in confirmed_rechecks(repos, codecs, tip, &BTreeSet::new())? {
+        let Some(entry) = repos.transaction(payment.tx_id)? else {
+            continue;
+        };
+        let inputs = spent_inputs(repos, codecs, payment.tx_id, &entry)?;
+        if inputs.iter().any(|input| coins.contains(input)) {
+            spenders.push(payment);
+        }
+    }
+    Ok(spenders)
+}
+
+/// The open payment that holds `coin`: the one it is linked to, or else one whose slate spends
+/// it, since a coin a scan restored is linked to the payment that made it.
+fn open_spender(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    coin: &OutputRecord,
+) -> Result<Option<TxId>, StoreError> {
+    if open_payment(repos, coin.tx)? {
+        return Ok(coin.tx);
+    }
+    // No payment is confirmed at the highest height, so only the open ones are looked at.
+    let spender = own_spender(repos, codecs, &coin.id.commitment, Height::new(u64::MAX))?;
+    Ok(spender.map(|(tx_id, _)| tx_id))
 }
 
 /// Whether `tx` names a payment still open: one a refresh, a cancel or a recovery may end.

@@ -300,7 +300,7 @@ A held message holds back everything behind it, so every hold is bounded.
 Each is held for at most 3 tries in one listen (`MAX_HOLD_ATTEMPTS`), and for 3 minutes for
 drains (`HOLD_PATIENCE`). At the bound:
 
-- an undelivered reply leaves the payment received and raises `ReplyUndelivered`;
+- an undelivered reply leaves the payment received and raises `DeliveryChanged` with `failed`;
 - a slate still expired is refused.
 
 An S2 for a slate the store does not know may belong to another install on the same

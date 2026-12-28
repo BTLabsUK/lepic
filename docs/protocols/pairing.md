@@ -228,8 +228,9 @@ A mailbox that fails stays in the list and the other mailboxes carry the mail. A
 contact arrives while the mailbox of the pairing is down if another mailbox is shared, and a
 mailbox move reaches a contact on any mailbox the two share.
 
-The back-off is 30 seconds, 2 minutes, 10 minutes, then 30 minutes. A row not posted within
-`OUTBOX_STUCK_AFTER`, 24 hours, ends. Pairing mail has no cutoff height.
+The invoice payment is the exception: a post that pays is not repeated by itself
+([Delivery](delivery.md)). The back-off is 30 seconds, 2 minutes, 10 minutes, then 30 minutes. A row
+not posted within `OUTBOX_STUCK_AFTER`, 24 hours, ends. Pairing mail has no cutoff height.
 
 **When a row ends.**
 

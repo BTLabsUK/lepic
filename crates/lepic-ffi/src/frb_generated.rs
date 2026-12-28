@@ -43,7 +43,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1971641780;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -312901111;
 
 // Section: executor
 
@@ -3664,6 +3664,69 @@ fn wire__crate__api__wallet__EpicWallet_epic1_pay_impl(
         },
     )
 }
+fn wire__crate__api__wallet__EpicWallet_epic1_post_next_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "EpicWallet_epic1_post_next",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<EpicWallet>,
+            >>::sse_decode(&mut deserializer);
+            let api_slate_id = <String>::sse_decode(&mut deserializer);
+            let api_relay_mode =
+                <crate::api::types::ContactRelayMode>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::error::WalletError>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = crate::api::wallet::EpicWallet::epic1_post_next(
+                            &*api_that_guard,
+                            api_slate_id,
+                            api_relay_mode,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__wallet__EpicWallet_epic1_proof_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -5010,6 +5073,66 @@ fn wire__crate__api__wallet__EpicWallet_import_wallet_seed_with_pin_impl(
                                 api_pin,
                             )
                             .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__wallet__EpicWallet_in_person_answer_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "EpicWallet_in_person_answer",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<EpicWallet>,
+            >>::sse_decode(&mut deserializer);
+            let api_slate_id = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::error::WalletError>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = crate::api::wallet::EpicWallet::in_person_answer(
+                            &*api_that_guard,
+                            api_slate_id,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -14526,10 +14649,12 @@ impl SseDecode for crate::api::types::Epic1Attempt {
         let mut var_host = <String>::sse_decode(deserializer);
         let mut var_error = <Option<String>>::sse_decode(deserializer);
         let mut var_uncertain = <bool>::sse_decode(deserializer);
+        let mut var_refusal = <Option<crate::api::types::MailboxRefusal>>::sse_decode(deserializer);
         return crate::api::types::Epic1Attempt {
             host: var_host,
             error: var_error,
             uncertain: var_uncertain,
+            refusal: var_refusal,
         };
     }
 }
@@ -15279,6 +15404,7 @@ impl SseDecode for crate::api::types::InPersonReply {
         let mut var_slateId = <String>::sse_decode(deserializer);
         let mut var_envelope = <Vec<u8>>::sse_decode(deserializer);
         let mut var_armored = <String>::sse_decode(deserializer);
+        let mut var_checkCode = <String>::sse_decode(deserializer);
         let mut var_mailbox = <Option<crate::api::types::InPersonHost>>::sse_decode(deserializer);
         let mut var_format = <crate::api::types::SlateWire>::sse_decode(deserializer);
         return crate::api::types::InPersonReply {
@@ -15286,6 +15412,7 @@ impl SseDecode for crate::api::types::InPersonReply {
             slate_id: var_slateId,
             envelope: var_envelope,
             armored: var_armored,
+            check_code: var_checkCode,
             mailbox: var_mailbox,
             format: var_format,
         };
@@ -16059,6 +16186,20 @@ impl SseDecode for crate::api::types::MailboxProbeStep {
     }
 }
 
+impl SseDecode for crate::api::types::MailboxRefusal {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        let mut var_retryAfterSecs = <Option<u64>>::sse_decode(deserializer);
+        let mut var_retryable = <bool>::sse_decode(deserializer);
+        return crate::api::types::MailboxRefusal {
+            reason: var_reason,
+            retry_after_secs: var_retryAfterSecs,
+            retryable: var_retryable,
+        };
+    }
+}
+
 impl SseDecode for crate::api::types::MailboxRemoved {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -16141,6 +16282,7 @@ impl SseDecode for crate::api::types::NodePostAnswer {
             4 => crate::api::types::NodePostAnswer::ChainUnread,
             5 => crate::api::types::NodePostAnswer::Refused,
             6 => crate::api::types::NodePostAnswer::Unreachable,
+            7 => crate::api::types::NodePostAnswer::Dropped,
             _ => unreachable!("Invalid variant for NodePostAnswer: {}", inner),
         };
     }
@@ -16167,7 +16309,6 @@ impl SseDecode for crate::api::types::NodePostView {
         let mut var_answer = <crate::api::types::NodePostAnswer>::sse_decode(deserializer);
         let mut var_lastError = <Option<String>>::sse_decode(deserializer);
         let mut var_lastAttemptAtMs = <i64>::sse_decode(deserializer);
-        let mut var_nextAttemptHeight = <Option<u64>>::sse_decode(deserializer);
         let mut var_acceptedOnce = <bool>::sse_decode(deserializer);
         return crate::api::types::NodePostView {
             attempts: var_attempts,
@@ -16175,7 +16316,6 @@ impl SseDecode for crate::api::types::NodePostView {
             answer: var_answer,
             last_error: var_lastError,
             last_attempt_at_ms: var_lastAttemptAtMs,
-            next_attempt_height: var_nextAttemptHeight,
             accepted_once: var_acceptedOnce,
         };
     }
@@ -16478,6 +16618,19 @@ impl SseDecode for Option<crate::api::types::ListingRef> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::types::ListingRef>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::types::MailboxRefusal> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::types::MailboxRefusal>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -17548,12 +17701,16 @@ impl SseDecode for crate::api::types::SelfSendRequest {
         let mut var_outputs = <crate::api::types::SelfOutputs>::sse_decode(deserializer);
         let mut var_count = <u32>::sse_decode(deserializer);
         let mut var_amounts = <Vec<u64>>::sse_decode(deserializer);
+        let mut var_slateId = <Option<String>>::sse_decode(deserializer);
+        let mut var_maxFee = <Option<u64>>::sse_decode(deserializer);
         return crate::api::types::SelfSendRequest {
             inputs: var_inputs,
             named: var_named,
             outputs: var_outputs,
             count: var_count,
             amounts: var_amounts,
+            slate_id: var_slateId,
+            max_fee: var_maxFee,
         };
     }
 }
@@ -17584,10 +17741,14 @@ impl SseDecode for crate::api::types::SendOptions {
         let mut var_strategy = <crate::api::types::SelectionStrategy>::sse_decode(deserializer);
         let mut var_changeOutputs = <u32>::sse_decode(deserializer);
         let mut var_excludeOutputs = <Vec<String>>::sse_decode(deserializer);
+        let mut var_slateId = <Option<String>>::sse_decode(deserializer);
+        let mut var_maxFee = <Option<u64>>::sse_decode(deserializer);
         return crate::api::types::SendOptions {
             strategy: var_strategy,
             change_outputs: var_changeOutputs,
             exclude_outputs: var_excludeOutputs,
+            slate_id: var_slateId,
+            max_fee: var_maxFee,
         };
     }
 }
@@ -17967,6 +18128,7 @@ impl SseDecode for crate::api::types::TransactionDetails {
         let mut var_receiveListing =
             <Option<crate::api::types::ListingRef>>::sse_decode(deserializer);
         let mut var_ttlCutoffHeight = <Option<u64>>::sse_decode(deserializer);
+        let mut var_postCutoffHeight = <Option<u64>>::sse_decode(deserializer);
         let mut var_undelivered = <bool>::sse_decode(deserializer);
         let mut var_messages = <Vec<crate::api::types::SlateMessage>>::sse_decode(deserializer);
         let mut var_flow = <crate::api::types::TxFlow>::sse_decode(deserializer);
@@ -18013,6 +18175,7 @@ impl SseDecode for crate::api::types::TransactionDetails {
             counterparty: var_counterparty,
             receive_listing: var_receiveListing,
             ttl_cutoff_height: var_ttlCutoffHeight,
+            post_cutoff_height: var_postCutoffHeight,
             undelivered: var_undelivered,
             messages: var_messages,
             flow: var_flow,
@@ -18246,6 +18409,7 @@ impl SseDecode for crate::api::error::WalletError {
         let mut var_code = <u32>::sse_decode(deserializer);
         let mut var_message = <String>::sse_decode(deserializer);
         let mut var_txId = <Option<u32>>::sse_decode(deserializer);
+        let mut var_neededFee = <Option<u64>>::sse_decode(deserializer);
         let mut var_setAside = <Option<String>>::sse_decode(deserializer);
         let mut var_retryAfterSecs = <Option<u32>>::sse_decode(deserializer);
         let mut var_mailbox = <Option<String>>::sse_decode(deserializer);
@@ -18254,6 +18418,7 @@ impl SseDecode for crate::api::error::WalletError {
             code: var_code,
             message: var_message,
             tx_id: var_txId,
+            needed_fee: var_neededFee,
             set_aside: var_setAside,
             retry_after_secs: var_retryAfterSecs,
             mailbox: var_mailbox,
@@ -18380,6 +18545,9 @@ impl SseDecode for crate::api::error::WalletErrorKind {
             111 => crate::api::error::WalletErrorKind::SignInRelatedUnavailable,
             112 => crate::api::error::WalletErrorKind::SignInSiteRefused,
             113 => crate::api::error::WalletErrorKind::SignInSiteUnreachable,
+            114 => crate::api::error::WalletErrorKind::FeeAboveMaximum,
+            115 => crate::api::error::WalletErrorKind::SlateIdTaken,
+            116 => crate::api::error::WalletErrorKind::InPersonSameCode,
             _ => unreachable!("Invalid variant for WalletErrorKind: {}", inner),
         };
     }
@@ -18486,33 +18654,34 @@ impl SseDecode for crate::api::types::WalletEventKind {
             10 => crate::api::types::WalletEventKind::InvoiceWithdrawn,
             11 => crate::api::types::WalletEventKind::SelfSend,
             12 => crate::api::types::WalletEventKind::UnknownSlate,
-            13 => crate::api::types::WalletEventKind::ReceiveSuperseded,
-            14 => crate::api::types::WalletEventKind::PaymentPosted,
-            15 => crate::api::types::WalletEventKind::PairingReplied,
-            16 => crate::api::types::WalletEventKind::PairingConfirmed,
-            17 => crate::api::types::WalletEventKind::PairingFailed,
-            18 => crate::api::types::WalletEventKind::ContactUpdated,
-            19 => crate::api::types::WalletEventKind::HomeRelayUnreachable,
-            20 => crate::api::types::WalletEventKind::ContactKeysRestored,
-            21 => crate::api::types::WalletEventKind::ContactKeysChanged,
-            22 => crate::api::types::WalletEventKind::InvoiceFromContact,
-            23 => crate::api::types::WalletEventKind::WithdrawalFromContact,
-            24 => crate::api::types::WalletEventKind::SealedReceived,
-            25 => crate::api::types::WalletEventKind::SealedUnopenable,
-            26 => crate::api::types::WalletEventKind::OutboxDelivered,
-            27 => crate::api::types::WalletEventKind::OutboxStuck,
-            28 => crate::api::types::WalletEventKind::ContactPaymentFinalized,
-            29 => crate::api::types::WalletEventKind::ContactUnpaired,
-            30 => crate::api::types::WalletEventKind::ContactPayload,
-            31 => crate::api::types::WalletEventKind::PaymentCancelled,
-            32 => crate::api::types::WalletEventKind::NotPosted,
-            33 => crate::api::types::WalletEventKind::ContactRelayMoveRequested,
-            34 => crate::api::types::WalletEventKind::ContactPayloadsParked,
-            35 => crate::api::types::WalletEventKind::PaymentDeclined,
-            36 => crate::api::types::WalletEventKind::InPersonAnswer,
-            37 => crate::api::types::WalletEventKind::RecoveryChanged,
-            38 => crate::api::types::WalletEventKind::DeliveryChanged,
-            39 => crate::api::types::WalletEventKind::PaymentRefused,
+            13 => crate::api::types::WalletEventKind::UnknownSlateRefused,
+            14 => crate::api::types::WalletEventKind::ReceiveSuperseded,
+            15 => crate::api::types::WalletEventKind::PaymentPosted,
+            16 => crate::api::types::WalletEventKind::PairingReplied,
+            17 => crate::api::types::WalletEventKind::PairingConfirmed,
+            18 => crate::api::types::WalletEventKind::PairingFailed,
+            19 => crate::api::types::WalletEventKind::ContactUpdated,
+            20 => crate::api::types::WalletEventKind::HomeRelayUnreachable,
+            21 => crate::api::types::WalletEventKind::ContactKeysRestored,
+            22 => crate::api::types::WalletEventKind::ContactKeysChanged,
+            23 => crate::api::types::WalletEventKind::InvoiceFromContact,
+            24 => crate::api::types::WalletEventKind::WithdrawalFromContact,
+            25 => crate::api::types::WalletEventKind::SealedReceived,
+            26 => crate::api::types::WalletEventKind::SealedUnopenable,
+            27 => crate::api::types::WalletEventKind::OutboxDelivered,
+            28 => crate::api::types::WalletEventKind::OutboxStuck,
+            29 => crate::api::types::WalletEventKind::ContactPaymentFinalized,
+            30 => crate::api::types::WalletEventKind::ContactUnpaired,
+            31 => crate::api::types::WalletEventKind::ContactPayload,
+            32 => crate::api::types::WalletEventKind::PaymentCancelled,
+            33 => crate::api::types::WalletEventKind::NotPosted,
+            34 => crate::api::types::WalletEventKind::ContactRelayMoveRequested,
+            35 => crate::api::types::WalletEventKind::ContactPayloadsParked,
+            36 => crate::api::types::WalletEventKind::PaymentDeclined,
+            37 => crate::api::types::WalletEventKind::InPersonAnswer,
+            38 => crate::api::types::WalletEventKind::RecoveryChanged,
+            39 => crate::api::types::WalletEventKind::DeliveryChanged,
+            40 => crate::api::types::WalletEventKind::PaymentRefused,
             _ => unreachable!("Invalid variant for WalletEventKind: {}", inner),
         };
     }
@@ -18876,546 +19045,558 @@ fn pde_ffi_dispatcher_primary_impl(
         59 => {
             wire__crate__api__wallet__EpicWallet_epic1_pay_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => {
+        60 => wire__crate__api__wallet__EpicWallet_epic1_post_next_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        61 => {
             wire__crate__api__wallet__EpicWallet_epic1_proof_impl(port, ptr, rust_vec_len, data_len)
         }
-        61 => wire__crate__api__wallet__EpicWallet_epic1_proof_verify_impl(
+        62 => wire__crate__api__wallet__EpicWallet_epic1_proof_verify_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        62 => wire__crate__api__wallet__EpicWallet_epic1_restore_impl(
+        63 => wire__crate__api__wallet__EpicWallet_epic1_restore_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        63 => wire__crate__api__wallet__EpicWallet_epicbox_address_impl(
+        64 => wire__crate__api__wallet__EpicWallet_epicbox_address_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        64 => wire__crate__api__wallet__EpicWallet_epicbox_address_at_impl(
+        65 => wire__crate__api__wallet__EpicWallet_epicbox_address_at_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        68 => {
+        69 => {
             wire__crate__api__wallet__EpicWallet_epictx_open_impl(port, ptr, rust_vec_len, data_len)
         }
-        69 => wire__crate__api__wallet__EpicWallet_estimate_fee_impl(
+        70 => wire__crate__api__wallet__EpicWallet_estimate_fee_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        70 => wire__crate__api__wallet__EpicWallet_estimate_max_impl(
+        71 => wire__crate__api__wallet__EpicWallet_estimate_max_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        71 => wire__crate__api__wallet__EpicWallet_estimate_send_to_self_impl(
+        72 => wire__crate__api__wallet__EpicWallet_estimate_send_to_self_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        72 => wire__crate__api__wallet__EpicWallet_events_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__wallet__EpicWallet_finalize_and_post_impl(
+        73 => wire__crate__api__wallet__EpicWallet_events_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__wallet__EpicWallet_finalize_and_post_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        75 => wire__crate__api__wallet__EpicWallet_finalize_file_impl(
+        76 => wire__crate__api__wallet__EpicWallet_finalize_file_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        76 => {
+        77 => {
             wire__crate__api__wallet__EpicWallet_fingerprint_impl(port, ptr, rust_vec_len, data_len)
         }
-        77 => wire__crate__api__wallet__EpicWallet_finished_payment_impl(
+        78 => wire__crate__api__wallet__EpicWallet_finished_payment_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        80 => wire__crate__api__wallet__EpicWallet_import_legacy_history_impl(
+        81 => wire__crate__api__wallet__EpicWallet_import_legacy_history_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        81 => wire__crate__api__wallet__EpicWallet_import_wallet_seed_impl(
+        82 => wire__crate__api__wallet__EpicWallet_import_wallet_seed_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        82 => wire__crate__api__wallet__EpicWallet_import_wallet_seed_with_pin_impl(
+        83 => wire__crate__api__wallet__EpicWallet_import_wallet_seed_with_pin_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        83 => wire__crate__api__wallet__EpicWallet_in_person_answers_impl(
+        84 => wire__crate__api__wallet__EpicWallet_in_person_answer_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        84 => wire__crate__api__wallet__EpicWallet_in_person_finalize_impl(
+        85 => wire__crate__api__wallet__EpicWallet_in_person_answers_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        85 => wire__crate__api__wallet__EpicWallet_in_person_invoice_impl(
+        86 => wire__crate__api__wallet__EpicWallet_in_person_finalize_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        86 => wire__crate__api__wallet__EpicWallet_in_person_invoice_with_impl(
+        87 => wire__crate__api__wallet__EpicWallet_in_person_invoice_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        87 => wire__crate__api__wallet__EpicWallet_in_person_pay_impl(
+        88 => wire__crate__api__wallet__EpicWallet_in_person_invoice_with_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        88 => wire__crate__api__wallet__EpicWallet_in_person_post_impl(
+        89 => wire__crate__api__wallet__EpicWallet_in_person_pay_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        89 => wire__crate__api__wallet__EpicWallet_in_person_read_impl(
+        90 => wire__crate__api__wallet__EpicWallet_in_person_post_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        90 => wire__crate__api__wallet__EpicWallet_in_person_receive_impl(
+        91 => wire__crate__api__wallet__EpicWallet_in_person_read_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        91 => wire__crate__api__wallet__EpicWallet_in_person_send_impl(
+        92 => wire__crate__api__wallet__EpicWallet_in_person_receive_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        92 => wire__crate__api__wallet__EpicWallet_in_person_take_impl(
+        93 => wire__crate__api__wallet__EpicWallet_in_person_send_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        93 => wire__crate__api__wallet__EpicWallet_in_person_take_qr_impl(
+        94 => wire__crate__api__wallet__EpicWallet_in_person_take_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        94 => wire__crate__api__wallet__EpicWallet_issue_invoice_file_impl(
+        95 => wire__crate__api__wallet__EpicWallet_in_person_take_qr_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        95 => wire__crate__api__wallet__EpicWallet_issue_invoice_slate_impl(
+        96 => wire__crate__api__wallet__EpicWallet_issue_invoice_file_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        96 => wire__crate__api__wallet__EpicWallet_kernel_on_chain_impl(
+        97 => wire__crate__api__wallet__EpicWallet_issue_invoice_slate_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        99 => {
+        98 => wire__crate__api__wallet__EpicWallet_kernel_on_chain_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        101 => {
             wire__crate__api__wallet__EpicWallet_mailbox_add_impl(port, ptr, rust_vec_len, data_len)
         }
-        101 => wire__crate__api__wallet__EpicWallet_mailbox_probe_impl(
+        103 => wire__crate__api__wallet__EpicWallet_mailbox_probe_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        104 => wire__crate__api__wallet__EpicWallet_minimum_confirmations_impl(
+        106 => wire__crate__api__wallet__EpicWallet_minimum_confirmations_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        105 => {
+        107 => {
             wire__crate__api__wallet__EpicWallet_mnemonic_impl(port, ptr, rust_vec_len, data_len)
         }
-        106 => wire__crate__api__wallet__EpicWallet_mnemonic_with_pin_impl(
+        108 => wire__crate__api__wallet__EpicWallet_mnemonic_with_pin_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        108 => wire__crate__api__wallet__EpicWallet_node_tip_for_impl(
+        110 => wire__crate__api__wallet__EpicWallet_node_tip_for_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        109 => wire__crate__api__wallet__EpicWallet_onion_address_impl(
+        111 => wire__crate__api__wallet__EpicWallet_onion_address_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        110 => wire__crate__api__wallet__EpicWallet_open_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__api__wallet__EpicWallet_open_app_data_impl(
+        112 => wire__crate__api__wallet__EpicWallet_open_impl(port, ptr, rust_vec_len, data_len),
+        113 => wire__crate__api__wallet__EpicWallet_open_app_data_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        112 => wire__crate__api__wallet__EpicWallet_open_with_pin_impl(
+        114 => wire__crate__api__wallet__EpicWallet_open_with_pin_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        113 => wire__crate__api__wallet__EpicWallet_outputs_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__wallet__EpicWallet_pairing_accept_impl(
+        115 => wire__crate__api__wallet__EpicWallet_outputs_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__wallet__EpicWallet_pairing_accept_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        115 => wire__crate__api__wallet__EpicWallet_pairing_cancel_impl(
+        117 => wire__crate__api__wallet__EpicWallet_pairing_cancel_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        116 => wire__crate__api__wallet__EpicWallet_pairing_enter_link_impl(
+        118 => wire__crate__api__wallet__EpicWallet_pairing_enter_link_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        117 => wire__crate__api__wallet__EpicWallet_pairing_invite_impl(
+        119 => wire__crate__api__wallet__EpicWallet_pairing_invite_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        118 => wire__crate__api__wallet__EpicWallet_pairing_preview_impl(
+        120 => wire__crate__api__wallet__EpicWallet_pairing_preview_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        119 => {
+        121 => {
             wire__crate__api__wallet__EpicWallet_pairing_sas_impl(port, ptr, rust_vec_len, data_len)
         }
-        120 => wire__crate__api__wallet__EpicWallet_pairing_standing_invite_impl(
+        122 => wire__crate__api__wallet__EpicWallet_pairing_standing_invite_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        121 => wire__crate__api__wallet__EpicWallet_pairings_for_app_contact_impl(
+        123 => wire__crate__api__wallet__EpicWallet_pairings_for_app_contact_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        122 => wire__crate__api__wallet__EpicWallet_pairings_pending_impl(
+        124 => wire__crate__api__wallet__EpicWallet_pairings_pending_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        124 => wire__crate__api__wallet__EpicWallet_pay_invoice_file_impl(
+        126 => wire__crate__api__wallet__EpicWallet_pay_invoice_file_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        125 => wire__crate__api__wallet__EpicWallet_pay_invoice_slate_impl(
+        127 => wire__crate__api__wallet__EpicWallet_pay_invoice_slate_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        127 => wire__crate__api__wallet__EpicWallet_previous_onion_address_impl(
+        129 => wire__crate__api__wallet__EpicWallet_previous_onion_address_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        128 => wire__crate__api__wallet__EpicWallet_private_pairings_impl(
+        130 => wire__crate__api__wallet__EpicWallet_private_pairings_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        130 => wire__crate__api__wallet__EpicWallet_receive_file_impl(
+        132 => wire__crate__api__wallet__EpicWallet_receive_file_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        131 => wire__crate__api__wallet__EpicWallet_receive_slate_impl(
+        133 => wire__crate__api__wallet__EpicWallet_receive_slate_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        133 => wire__crate__api__wallet__EpicWallet_recover_transaction_impl(
+        135 => wire__crate__api__wallet__EpicWallet_recover_transaction_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        134 => wire__crate__api__wallet__EpicWallet_refresh_impl(port, ptr, rust_vec_len, data_len),
-        135 => {
+        136 => wire__crate__api__wallet__EpicWallet_refresh_impl(port, ptr, rust_vec_len, data_len),
+        137 => {
             wire__crate__api__wallet__EpicWallet_refresh_tor_impl(port, ptr, rust_vec_len, data_len)
         }
-        136 => wire__crate__api__wallet__EpicWallet_relay_cancel_transaction_impl(
+        138 => wire__crate__api__wallet__EpicWallet_relay_cancel_transaction_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        137 => wire__crate__api__wallet__EpicWallet_repost_transaction_impl(
+        139 => wire__crate__api__wallet__EpicWallet_repost_transaction_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        138 => wire__crate__api__wallet__EpicWallet_resend_epicbox_impl(
+        140 => wire__crate__api__wallet__EpicWallet_resend_epicbox_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        139 => {
+        141 => {
             wire__crate__api__wallet__EpicWallet_resend_http_impl(port, ptr, rust_vec_len, data_len)
         }
-        140 => {
+        142 => {
             wire__crate__api__wallet__EpicWallet_resend_tor_impl(port, ptr, rust_vec_len, data_len)
         }
-        141 => wire__crate__api__wallet__EpicWallet_restore_scan_required_impl(
+        143 => wire__crate__api__wallet__EpicWallet_restore_scan_required_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        143 => wire__crate__api__wallet__EpicWallet_retire_plain_store_impl(
+        145 => wire__crate__api__wallet__EpicWallet_retire_plain_store_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        144 => wire__crate__api__wallet__EpicWallet_scan_impl(port, ptr, rust_vec_len, data_len),
-        145 => wire__crate__api__wallet__EpicWallet_seal_app_data_impl(
+        146 => wire__crate__api__wallet__EpicWallet_scan_impl(port, ptr, rust_vec_len, data_len),
+        147 => wire__crate__api__wallet__EpicWallet_seal_app_data_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        146 => wire__crate__api__wallet__EpicWallet_sealed_finalize_impl(
+        148 => wire__crate__api__wallet__EpicWallet_sealed_finalize_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        147 => {
+        149 => {
             wire__crate__api__wallet__EpicWallet_sealed_open_impl(port, ptr, rust_vec_len, data_len)
         }
-        148 => {
+        150 => {
             wire__crate__api__wallet__EpicWallet_sealed_pay_impl(port, ptr, rust_vec_len, data_len)
         }
-        149 => wire__crate__api__wallet__EpicWallet_sealed_receive_impl(
+        151 => wire__crate__api__wallet__EpicWallet_sealed_receive_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        150 => wire__crate__api__wallet__EpicWallet_send_epicbox_impl(
+        152 => wire__crate__api__wallet__EpicWallet_send_epicbox_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        151 => {
+        153 => {
             wire__crate__api__wallet__EpicWallet_send_file_impl(port, ptr, rust_vec_len, data_len)
         }
-        152 => {
+        154 => {
             wire__crate__api__wallet__EpicWallet_send_http_impl(port, ptr, rust_vec_len, data_len)
         }
-        153 => wire__crate__api__wallet__EpicWallet_send_to_self_impl(
+        155 => wire__crate__api__wallet__EpicWallet_send_to_self_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        154 => {
+        156 => {
             wire__crate__api__wallet__EpicWallet_send_tor_impl(port, ptr, rust_vec_len, data_len)
         }
-        159 => wire__crate__api__wallet__EpicWallet_set_minimum_confirmations_impl(
+        161 => wire__crate__api__wallet__EpicWallet_set_minimum_confirmations_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        163 => {
+        165 => {
             wire__crate__api__wallet__EpicWallet_set_servers_impl(port, ptr, rust_vec_len, data_len)
         }
-        164 => wire__crate__api__wallet__EpicWallet_sign_in_approve_impl(
+        166 => wire__crate__api__wallet__EpicWallet_sign_in_approve_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        165 => wire__crate__api__wallet__EpicWallet_sign_in_check_impl(
+        167 => wire__crate__api__wallet__EpicWallet_sign_in_check_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        166 => wire__crate__api__wallet__EpicWallet_sign_with_address_key_at_impl(
+        168 => wire__crate__api__wallet__EpicWallet_sign_with_address_key_at_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        167 => wire__crate__api__wallet__EpicWallet_start_http_listener_impl(
+        169 => wire__crate__api__wallet__EpicWallet_start_http_listener_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        168 => wire__crate__api__wallet__EpicWallet_start_listener_impl(
+        170 => wire__crate__api__wallet__EpicWallet_start_listener_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        169 => wire__crate__api__wallet__EpicWallet_start_listener_via_impl(
-            port,
-            ptr,
-            rust_vec_len,
-            data_len,
-        ),
-        170 => {
-            wire__crate__api__wallet__EpicWallet_start_over_impl(port, ptr, rust_vec_len, data_len)
-        }
-        171 => wire__crate__api__wallet__EpicWallet_start_over_with_pin_impl(
+        171 => wire__crate__api__wallet__EpicWallet_start_listener_via_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
         172 => {
+            wire__crate__api__wallet__EpicWallet_start_over_impl(port, ptr, rust_vec_len, data_len)
+        }
+        173 => wire__crate__api__wallet__EpicWallet_start_over_with_pin_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        174 => {
             wire__crate__api__wallet__EpicWallet_start_tor_impl(port, ptr, rust_vec_len, data_len)
         }
-        176 => wire__crate__api__wallet__EpicWallet_store_at_rest_impl(
+        178 => wire__crate__api__wallet__EpicWallet_store_at_rest_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        177 => wire__crate__api__wallet__EpicWallet_summary_impl(port, ptr, rust_vec_len, data_len),
-        178 => wire__crate__api__wallet__EpicWallet_sweep_invoices_impl(
+        179 => wire__crate__api__wallet__EpicWallet_summary_impl(port, ptr, rust_vec_len, data_len),
+        180 => wire__crate__api__wallet__EpicWallet_sweep_invoices_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        179 => wire__crate__api__wallet__EpicWallet_tor_network_lost_impl(
+        181 => wire__crate__api__wallet__EpicWallet_tor_network_lost_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        181 => {
+        183 => {
             wire__crate__api__wallet__EpicWallet_transaction_impl(port, ptr, rust_vec_len, data_len)
         }
-        182 => wire__crate__api__wallet__EpicWallet_transactions_impl(
+        184 => wire__crate__api__wallet__EpicWallet_transactions_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        183 => wire__crate__api__wallet__EpicWallet_watch_epicbox_sessions_impl(
+        185 => wire__crate__api__wallet__EpicWallet_watch_epicbox_sessions_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        185 => wire__crate__api__runtime__LepicRuntime_logs_impl(port, ptr, rust_vec_len, data_len),
-        187 => wire__crate__api__runtime__LepicRuntime_open_log_ring_impl(
+        187 => wire__crate__api__runtime__LepicRuntime_logs_impl(port, ptr, rust_vec_len, data_len),
+        189 => wire__crate__api__runtime__LepicRuntime_open_log_ring_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        189 => wire__crate__api__runtime__LepicRuntime_store_migration_progress_impl(
+        191 => wire__crate__api__runtime__LepicRuntime_store_migration_progress_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        219 => wire__crate__api__testing__MockStockPeer_return_messages_impl(
+        221 => wire__crate__api__testing__MockStockPeer_return_messages_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        220 => {
+        222 => {
             wire__crate__api__testing__MockStockPeer_send_impl(port, ptr, rust_vec_len, data_len)
         }
-        221 => wire__crate__api__wallet__decode_ur_slate_impl(port, ptr, rust_vec_len, data_len),
-        222 => wire__crate__api__wallet__delete_wallet_impl(port, ptr, rust_vec_len, data_len),
-        223 => wire__crate__api__wallet__encode_ur_slate_impl(port, ptr, rust_vec_len, data_len),
-        224 => {
+        223 => wire__crate__api__wallet__decode_ur_slate_impl(port, ptr, rust_vec_len, data_len),
+        224 => wire__crate__api__wallet__delete_wallet_impl(port, ptr, rust_vec_len, data_len),
+        225 => wire__crate__api__wallet__encode_ur_slate_impl(port, ptr, rust_vec_len, data_len),
+        226 => {
             wire__crate__api__policy__host_policy_default_impl(port, ptr, rust_vec_len, data_len)
         }
-        225 => wire__crate__api__types__in_person_invoice_options_default_impl(
+        227 => wire__crate__api__types__in_person_invoice_options_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        230 => {
+        232 => {
             wire__crate__api__types__inbox_report_default_impl(port, ptr, rust_vec_len, data_len)
         }
-        231 => wire__crate__api__runtime__init_app_impl(port, ptr, rust_vec_len, data_len),
-        232 => wire__crate__api__wallet__inspect_slate_impl(port, ptr, rust_vec_len, data_len),
-        233 => wire__crate__api__wallet__node_tip_impl(port, ptr, rust_vec_len, data_len),
-        234 => {
+        233 => wire__crate__api__runtime__init_app_impl(port, ptr, rust_vec_len, data_len),
+        234 => wire__crate__api__wallet__inspect_slate_impl(port, ptr, rust_vec_len, data_len),
+        235 => wire__crate__api__wallet__node_tip_impl(port, ptr, rust_vec_len, data_len),
+        236 => {
             wire__crate__api__policy__pin_settings_default_impl(port, ptr, rust_vec_len, data_len)
         }
-        235 => wire__crate__api__wallet__reset_password_impl(port, ptr, rust_vec_len, data_len),
-        241 => {
+        237 => wire__crate__api__wallet__reset_password_impl(port, ptr, rust_vec_len, data_len),
+        243 => {
             wire__crate__api__error__wallet_error_kind_code_impl(port, ptr, rust_vec_len, data_len)
         }
-        242 => wire__crate__api__wallet__wallet_exists_impl(port, ptr, rust_vec_len, data_len),
+        244 => wire__crate__api__wallet__wallet_exists_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -19440,170 +19621,170 @@ fn pde_ffi_dispatcher_sync_impl(
         56 => {
             wire__crate__api__wallet__EpicWallet_epic1_at_listener_impl(ptr, rust_vec_len, data_len)
         }
-        65 => {
+        66 => {
             wire__crate__api__wallet__EpicWallet_epicbox_over_tor_impl(ptr, rust_vec_len, data_len)
         }
-        66 => {
+        67 => {
             wire__crate__api__wallet__EpicWallet_epicbox_sessions_impl(ptr, rust_vec_len, data_len)
         }
-        67 => wire__crate__api__wallet__EpicWallet_epicbox_through_tor_impl(
+        68 => wire__crate__api__wallet__EpicWallet_epicbox_through_tor_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        73 => wire__crate__api__wallet__EpicWallet_expect_tor_impl(ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__wallet__EpicWallet_http_listener_status_impl(
+        74 => wire__crate__api__wallet__EpicWallet_expect_tor_impl(ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__wallet__EpicWallet_http_listener_status_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        79 => wire__crate__api__wallet__EpicWallet_http_over_tor_impl(ptr, rust_vec_len, data_len),
-        97 => {
+        80 => wire__crate__api__wallet__EpicWallet_http_over_tor_impl(ptr, rust_vec_len, data_len),
+        99 => {
             wire__crate__api__wallet__EpicWallet_listener_running_impl(ptr, rust_vec_len, data_len)
         }
-        98 => wire__crate__api__wallet__EpicWallet_lock_impl(ptr, rust_vec_len, data_len),
-        100 => wire__crate__api__wallet__EpicWallet_mailbox_list_impl(ptr, rust_vec_len, data_len),
-        102 => {
+        100 => wire__crate__api__wallet__EpicWallet_lock_impl(ptr, rust_vec_len, data_len),
+        102 => wire__crate__api__wallet__EpicWallet_mailbox_list_impl(ptr, rust_vec_len, data_len),
+        104 => {
             wire__crate__api__wallet__EpicWallet_mailbox_remove_impl(ptr, rust_vec_len, data_len)
         }
-        103 => wire__crate__api__wallet__EpicWallet_mailbox_set_impl(ptr, rust_vec_len, data_len),
-        107 => wire__crate__api__wallet__EpicWallet_node_over_tor_impl(ptr, rust_vec_len, data_len),
-        123 => wire__crate__api__wallet__EpicWallet_pause_network_impl(ptr, rust_vec_len, data_len),
-        126 => wire__crate__api__wallet__EpicWallet_poll_interval_impl(ptr, rust_vec_len, data_len),
-        129 => {
+        105 => wire__crate__api__wallet__EpicWallet_mailbox_set_impl(ptr, rust_vec_len, data_len),
+        109 => wire__crate__api__wallet__EpicWallet_node_over_tor_impl(ptr, rust_vec_len, data_len),
+        125 => wire__crate__api__wallet__EpicWallet_pause_network_impl(ptr, rust_vec_len, data_len),
+        128 => wire__crate__api__wallet__EpicWallet_poll_interval_impl(ptr, rust_vec_len, data_len),
+        131 => {
             wire__crate__api__wallet__EpicWallet_push_propagation_impl(ptr, rust_vec_len, data_len)
         }
-        132 => {
+        134 => {
             wire__crate__api__wallet__EpicWallet_reconnect_network_impl(ptr, rust_vec_len, data_len)
         }
-        142 => {
+        144 => {
             wire__crate__api__wallet__EpicWallet_resume_network_impl(ptr, rust_vec_len, data_len)
         }
-        155 => wire__crate__api__wallet__EpicWallet_set_delivery_impl(ptr, rust_vec_len, data_len),
-        156 => wire__crate__api__wallet__EpicWallet_set_epic1_at_listener_impl(
+        157 => wire__crate__api__wallet__EpicWallet_set_delivery_impl(ptr, rust_vec_len, data_len),
+        158 => wire__crate__api__wallet__EpicWallet_set_epic1_at_listener_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        157 => wire__crate__api__wallet__EpicWallet_set_epicbox_over_tor_impl(
+        159 => wire__crate__api__wallet__EpicWallet_set_epicbox_over_tor_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        158 => {
+        160 => {
             wire__crate__api__wallet__EpicWallet_set_http_over_tor_impl(ptr, rust_vec_len, data_len)
         }
-        160 => {
+        162 => {
             wire__crate__api__wallet__EpicWallet_set_node_over_tor_impl(ptr, rust_vec_len, data_len)
         }
-        161 => {
+        163 => {
             wire__crate__api__wallet__EpicWallet_set_onion_routes_impl(ptr, rust_vec_len, data_len)
         }
-        162 => wire__crate__api__wallet__EpicWallet_set_push_propagation_impl(
+        164 => wire__crate__api__wallet__EpicWallet_set_push_propagation_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        173 => wire__crate__api__wallet__EpicWallet_stop_http_listener_impl(
+        175 => wire__crate__api__wallet__EpicWallet_stop_http_listener_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        174 => wire__crate__api__wallet__EpicWallet_stop_listener_impl(ptr, rust_vec_len, data_len),
-        175 => wire__crate__api__wallet__EpicWallet_stop_tor_impl(ptr, rust_vec_len, data_len),
-        180 => wire__crate__api__wallet__EpicWallet_tor_status_impl(ptr, rust_vec_len, data_len),
-        184 => {
+        176 => wire__crate__api__wallet__EpicWallet_stop_listener_impl(ptr, rust_vec_len, data_len),
+        177 => wire__crate__api__wallet__EpicWallet_stop_tor_impl(ptr, rust_vec_len, data_len),
+        182 => wire__crate__api__wallet__EpicWallet_tor_status_impl(ptr, rust_vec_len, data_len),
+        186 => {
             wire__crate__api__runtime__LepicRuntime_log_message_impl(ptr, rust_vec_len, data_len)
         }
-        186 => wire__crate__api__runtime__LepicRuntime_new_impl(ptr, rust_vec_len, data_len),
-        188 => wire__crate__api__runtime__LepicRuntime_stop_logs_impl(ptr, rust_vec_len, data_len),
-        190 => wire__crate__api__runtime__LepicRuntime_with_pin_settings_impl(
+        188 => wire__crate__api__runtime__LepicRuntime_new_impl(ptr, rust_vec_len, data_len),
+        190 => wire__crate__api__runtime__LepicRuntime_stop_logs_impl(ptr, rust_vec_len, data_len),
+        192 => wire__crate__api__runtime__LepicRuntime_with_pin_settings_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        191 => wire__crate__api__testing__MockChain_expect_invalid_pushes_impl(
+        193 => wire__crate__api__testing__MockChain_expect_invalid_pushes_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        192 => wire__crate__api__testing__MockChain_fund_impl(ptr, rust_vec_len, data_len),
-        193 => wire__crate__api__testing__MockChain_height_impl(ptr, rust_vec_len, data_len),
-        194 => wire__crate__api__testing__MockChain_lose_next_post_reply_impl(
+        194 => wire__crate__api__testing__MockChain_fund_impl(ptr, rust_vec_len, data_len),
+        195 => wire__crate__api__testing__MockChain_height_impl(ptr, rust_vec_len, data_len),
+        196 => wire__crate__api__testing__MockChain_lose_next_post_reply_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        195 => wire__crate__api__testing__MockChain_mine_impl(ptr, rust_vec_len, data_len),
-        196 => wire__crate__api__testing__MockChain_mine_pushed_impl(ptr, rust_vec_len, data_len),
-        197 => wire__crate__api__testing__MockChain_new_impl(ptr, rust_vec_len, data_len),
-        198 => wire__crate__api__testing__MockChain_panic_on_next_node_call_impl(
+        197 => wire__crate__api__testing__MockChain_mine_impl(ptr, rust_vec_len, data_len),
+        198 => wire__crate__api__testing__MockChain_mine_pushed_impl(ptr, rust_vec_len, data_len),
+        199 => wire__crate__api__testing__MockChain_new_impl(ptr, rust_vec_len, data_len),
+        200 => wire__crate__api__testing__MockChain_panic_on_next_node_call_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        199 => wire__crate__api__testing__MockChain_pool_pushed_impl(ptr, rust_vec_len, data_len),
-        200 => wire__crate__api__testing__MockChain_pushed_count_impl(ptr, rust_vec_len, data_len),
-        201 => {
+        201 => wire__crate__api__testing__MockChain_pool_pushed_impl(ptr, rust_vec_len, data_len),
+        202 => wire__crate__api__testing__MockChain_pushed_count_impl(ptr, rust_vec_len, data_len),
+        203 => {
             wire__crate__api__testing__MockChain_refuse_next_push_impl(ptr, rust_vec_len, data_len)
         }
-        202 => wire__crate__api__testing__MockChain_refuse_pushes_impl(ptr, rust_vec_len, data_len),
-        203 => wire__crate__api__testing__MockChain_runtime_impl(ptr, rust_vec_len, data_len),
-        204 => wire__crate__api__testing__MockChain_runtime_with_relay_impl(
+        204 => wire__crate__api__testing__MockChain_refuse_pushes_impl(ptr, rust_vec_len, data_len),
+        205 => wire__crate__api__testing__MockChain_runtime_impl(ptr, rust_vec_len, data_len),
+        206 => wire__crate__api__testing__MockChain_runtime_with_relay_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        205 => wire__crate__api__testing__MockChain_set_height_impl(ptr, rust_vec_len, data_len),
-        206 => wire__crate__api__testing__MockChain_set_kernel_lookups_failing_impl(
+        207 => wire__crate__api__testing__MockChain_set_height_impl(ptr, rust_vec_len, data_len),
+        208 => wire__crate__api__testing__MockChain_set_kernel_lookups_failing_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        207 => {
+        209 => {
             wire__crate__api__testing__MockChain_set_node_behind_impl(ptr, rust_vec_len, data_len)
         }
-        208 => {
+        210 => {
             wire__crate__api__testing__MockChain_set_node_pools_impl(ptr, rust_vec_len, data_len)
         }
-        209 => wire__crate__api__testing__MockChain_set_node_ready_for_txs_impl(
+        211 => wire__crate__api__testing__MockChain_set_node_ready_for_txs_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        210 => {
+        212 => {
             wire__crate__api__testing__MockChain_set_node_stalled_impl(ptr, rust_vec_len, data_len)
         }
-        211 => wire__crate__api__testing__MockChain_set_node_unreachable_impl(
+        213 => wire__crate__api__testing__MockChain_set_node_unreachable_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        212 => wire__crate__api__testing__MockChain_spend_output_impl(ptr, rust_vec_len, data_len),
-        213 => wire__crate__api__testing__MockChain_stalled_node_calls_impl(
+        214 => wire__crate__api__testing__MockChain_spend_output_impl(ptr, rust_vec_len, data_len),
+        215 => wire__crate__api__testing__MockChain_stalled_node_calls_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        214 => wire__crate__api__testing__MockRelay_new_impl(ptr, rust_vec_len, data_len),
-        215 => wire__crate__api__testing__MockRelay_pending_impl(ptr, rust_vec_len, data_len),
-        216 => wire__crate__api__testing__MockRelay_set_refusing_impl(ptr, rust_vec_len, data_len),
-        217 => wire__crate__api__testing__MockStockPeer_address_impl(ptr, rust_vec_len, data_len),
-        218 => wire__crate__api__testing__MockStockPeer_new_impl(ptr, rust_vec_len, data_len),
-        226 => wire__crate__api__in_person__in_person_link_parse_impl(ptr, rust_vec_len, data_len),
-        227 => wire__crate__api__in_person__in_person_qr_parts_impl(ptr, rust_vec_len, data_len),
-        228 => wire__crate__api__in_person__in_person_qr_read_impl(ptr, rust_vec_len, data_len),
-        229 => {
+        216 => wire__crate__api__testing__MockRelay_new_impl(ptr, rust_vec_len, data_len),
+        217 => wire__crate__api__testing__MockRelay_pending_impl(ptr, rust_vec_len, data_len),
+        218 => wire__crate__api__testing__MockRelay_set_refusing_impl(ptr, rust_vec_len, data_len),
+        219 => wire__crate__api__testing__MockStockPeer_address_impl(ptr, rust_vec_len, data_len),
+        220 => wire__crate__api__testing__MockStockPeer_new_impl(ptr, rust_vec_len, data_len),
+        228 => wire__crate__api__in_person__in_person_link_parse_impl(ptr, rust_vec_len, data_len),
+        229 => wire__crate__api__in_person__in_person_qr_parts_impl(ptr, rust_vec_len, data_len),
+        230 => wire__crate__api__in_person__in_person_qr_read_impl(ptr, rust_vec_len, data_len),
+        231 => {
             wire__crate__api__in_person__in_person_request_verify_impl(ptr, rust_vec_len, data_len)
         }
-        236 => wire__crate__api__contact__sealed_file_extension_impl(ptr, rust_vec_len, data_len),
-        237 => wire__crate__api__wallet__validate_epicbox_address_impl(ptr, rust_vec_len, data_len),
-        238 => wire__crate__api__wallet__validate_mnemonic_impl(ptr, rust_vec_len, data_len),
-        239 => wire__crate__api__tor__validate_onion_address_impl(ptr, rust_vec_len, data_len),
-        240 => {
+        238 => wire__crate__api__contact__sealed_file_extension_impl(ptr, rust_vec_len, data_len),
+        239 => wire__crate__api__wallet__validate_epicbox_address_impl(ptr, rust_vec_len, data_len),
+        240 => wire__crate__api__wallet__validate_mnemonic_impl(ptr, rust_vec_len, data_len),
+        241 => wire__crate__api__tor__validate_onion_address_impl(ptr, rust_vec_len, data_len),
+        242 => {
             wire__crate__api__wallet__verify_address_signature_at_impl(ptr, rust_vec_len, data_len)
         }
-        243 => wire__crate__api__wallet__wallet_fingerprint_impl(ptr, rust_vec_len, data_len),
+        245 => wire__crate__api__wallet__wallet_fingerprint_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -20110,6 +20291,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::Epic1Attempt {
             self.host.into_into_dart().into_dart(),
             self.error.into_into_dart().into_dart(),
             self.uncertain.into_into_dart().into_dart(),
+            self.refusal.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -21100,6 +21282,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::InPersonReply {
             self.slate_id.into_into_dart().into_dart(),
             self.envelope.into_into_dart().into_dart(),
             self.armored.into_into_dart().into_dart(),
+            self.check_code.into_into_dart().into_dart(),
             self.mailbox.into_into_dart().into_dart(),
             self.format.into_into_dart().into_dart(),
         ]
@@ -21733,6 +21916,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::types::MailboxProbeStep>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::types::MailboxRefusal {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.reason.into_into_dart().into_dart(),
+            self.retry_after_secs.into_into_dart().into_dart(),
+            self.retryable.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::types::MailboxRefusal
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::types::MailboxRefusal>
+    for crate::api::types::MailboxRefusal
+{
+    fn into_into_dart(self) -> crate::api::types::MailboxRefusal {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::types::MailboxRemoved {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -21839,6 +22044,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::NodePostAnswer {
             Self::ChainUnread => 4.into_dart(),
             Self::Refused => 5.into_dart(),
             Self::Unreachable => 6.into_dart(),
+            Self::Dropped => 7.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -21885,7 +22091,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::NodePostView {
             self.answer.into_into_dart().into_dart(),
             self.last_error.into_into_dart().into_dart(),
             self.last_attempt_at_ms.into_into_dart().into_dart(),
-            self.next_attempt_height.into_into_dart().into_dart(),
             self.accepted_once.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -23052,6 +23257,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::SelfSendRequest {
             self.outputs.into_into_dart().into_dart(),
             self.count.into_into_dart().into_dart(),
             self.amounts.into_into_dart().into_dart(),
+            self.slate_id.into_into_dart().into_dart(),
+            self.max_fee.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -23096,6 +23303,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::SendOptions {
             self.strategy.into_into_dart().into_dart(),
             self.change_outputs.into_into_dart().into_dart(),
             self.exclude_outputs.into_into_dart().into_dart(),
+            self.slate_id.into_into_dart().into_dart(),
+            self.max_fee.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -23610,6 +23819,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::TransactionDetails {
             self.counterparty.into_into_dart().into_dart(),
             self.receive_listing.into_into_dart().into_dart(),
             self.ttl_cutoff_height.into_into_dart().into_dart(),
+            self.post_cutoff_height.into_into_dart().into_dart(),
             self.undelivered.into_into_dart().into_dart(),
             self.messages.into_into_dart().into_dart(),
             self.flow.into_into_dart().into_dart(),
@@ -23870,6 +24080,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::error::WalletError {
             self.code.into_into_dart().into_dart(),
             self.message.into_into_dart().into_dart(),
             self.tx_id.into_into_dart().into_dart(),
+            self.needed_fee.into_into_dart().into_dart(),
             self.set_aside.into_into_dart().into_dart(),
             self.retry_after_secs.into_into_dart().into_dart(),
             self.mailbox.into_into_dart().into_dart(),
@@ -24006,6 +24217,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::error::WalletErrorKind {
             Self::SignInRelatedUnavailable => 111.into_dart(),
             Self::SignInSiteRefused => 112.into_dart(),
             Self::SignInSiteUnreachable => 113.into_dart(),
+            Self::FeeAboveMaximum => 114.into_dart(),
+            Self::SlateIdTaken => 115.into_dart(),
+            Self::InPersonSameCode => 116.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -24091,33 +24305,34 @@ impl flutter_rust_bridge::IntoDart for crate::api::types::WalletEventKind {
             Self::InvoiceWithdrawn => 10.into_dart(),
             Self::SelfSend => 11.into_dart(),
             Self::UnknownSlate => 12.into_dart(),
-            Self::ReceiveSuperseded => 13.into_dart(),
-            Self::PaymentPosted => 14.into_dart(),
-            Self::PairingReplied => 15.into_dart(),
-            Self::PairingConfirmed => 16.into_dart(),
-            Self::PairingFailed => 17.into_dart(),
-            Self::ContactUpdated => 18.into_dart(),
-            Self::HomeRelayUnreachable => 19.into_dart(),
-            Self::ContactKeysRestored => 20.into_dart(),
-            Self::ContactKeysChanged => 21.into_dart(),
-            Self::InvoiceFromContact => 22.into_dart(),
-            Self::WithdrawalFromContact => 23.into_dart(),
-            Self::SealedReceived => 24.into_dart(),
-            Self::SealedUnopenable => 25.into_dart(),
-            Self::OutboxDelivered => 26.into_dart(),
-            Self::OutboxStuck => 27.into_dart(),
-            Self::ContactPaymentFinalized => 28.into_dart(),
-            Self::ContactUnpaired => 29.into_dart(),
-            Self::ContactPayload => 30.into_dart(),
-            Self::PaymentCancelled => 31.into_dart(),
-            Self::NotPosted => 32.into_dart(),
-            Self::ContactRelayMoveRequested => 33.into_dart(),
-            Self::ContactPayloadsParked => 34.into_dart(),
-            Self::PaymentDeclined => 35.into_dart(),
-            Self::InPersonAnswer => 36.into_dart(),
-            Self::RecoveryChanged => 37.into_dart(),
-            Self::DeliveryChanged => 38.into_dart(),
-            Self::PaymentRefused => 39.into_dart(),
+            Self::UnknownSlateRefused => 13.into_dart(),
+            Self::ReceiveSuperseded => 14.into_dart(),
+            Self::PaymentPosted => 15.into_dart(),
+            Self::PairingReplied => 16.into_dart(),
+            Self::PairingConfirmed => 17.into_dart(),
+            Self::PairingFailed => 18.into_dart(),
+            Self::ContactUpdated => 19.into_dart(),
+            Self::HomeRelayUnreachable => 20.into_dart(),
+            Self::ContactKeysRestored => 21.into_dart(),
+            Self::ContactKeysChanged => 22.into_dart(),
+            Self::InvoiceFromContact => 23.into_dart(),
+            Self::WithdrawalFromContact => 24.into_dart(),
+            Self::SealedReceived => 25.into_dart(),
+            Self::SealedUnopenable => 26.into_dart(),
+            Self::OutboxDelivered => 27.into_dart(),
+            Self::OutboxStuck => 28.into_dart(),
+            Self::ContactPaymentFinalized => 29.into_dart(),
+            Self::ContactUnpaired => 30.into_dart(),
+            Self::ContactPayload => 31.into_dart(),
+            Self::PaymentCancelled => 32.into_dart(),
+            Self::NotPosted => 33.into_dart(),
+            Self::ContactRelayMoveRequested => 34.into_dart(),
+            Self::ContactPayloadsParked => 35.into_dart(),
+            Self::PaymentDeclined => 36.into_dart(),
+            Self::InPersonAnswer => 37.into_dart(),
+            Self::RecoveryChanged => 38.into_dart(),
+            Self::DeliveryChanged => 39.into_dart(),
+            Self::PaymentRefused => 40.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -24694,6 +24909,7 @@ impl SseEncode for crate::api::types::Epic1Attempt {
         <String>::sse_encode(self.host, serializer);
         <Option<String>>::sse_encode(self.error, serializer);
         <bool>::sse_encode(self.uncertain, serializer);
+        <Option<crate::api::types::MailboxRefusal>>::sse_encode(self.refusal, serializer);
     }
 }
 
@@ -25269,6 +25485,7 @@ impl SseEncode for crate::api::types::InPersonReply {
         <String>::sse_encode(self.slate_id, serializer);
         <Vec<u8>>::sse_encode(self.envelope, serializer);
         <String>::sse_encode(self.armored, serializer);
+        <String>::sse_encode(self.check_code, serializer);
         <Option<crate::api::types::InPersonHost>>::sse_encode(self.mailbox, serializer);
         <crate::api::types::SlateWire>::sse_encode(self.format, serializer);
     }
@@ -25896,6 +26113,15 @@ impl SseEncode for crate::api::types::MailboxProbeStep {
     }
 }
 
+impl SseEncode for crate::api::types::MailboxRefusal {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Option<String>>::sse_encode(self.reason, serializer);
+        <Option<u64>>::sse_encode(self.retry_after_secs, serializer);
+        <bool>::sse_encode(self.retryable, serializer);
+    }
+}
+
 impl SseEncode for crate::api::types::MailboxRemoved {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -25963,6 +26189,7 @@ impl SseEncode for crate::api::types::NodePostAnswer {
                 crate::api::types::NodePostAnswer::ChainUnread => 4,
                 crate::api::types::NodePostAnswer::Refused => 5,
                 crate::api::types::NodePostAnswer::Unreachable => 6,
+                crate::api::types::NodePostAnswer::Dropped => 7,
                 _ => {
                     unimplemented!("");
                 }
@@ -25997,7 +26224,6 @@ impl SseEncode for crate::api::types::NodePostView {
         <crate::api::types::NodePostAnswer>::sse_encode(self.answer, serializer);
         <Option<String>>::sse_encode(self.last_error, serializer);
         <i64>::sse_encode(self.last_attempt_at_ms, serializer);
-        <Option<u64>>::sse_encode(self.next_attempt_height, serializer);
         <bool>::sse_encode(self.accepted_once, serializer);
     }
 }
@@ -26249,6 +26475,16 @@ impl SseEncode for Option<crate::api::types::ListingRef> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::types::ListingRef>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::types::MailboxRefusal> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::types::MailboxRefusal>::sse_encode(value, serializer);
         }
     }
 }
@@ -27190,6 +27426,8 @@ impl SseEncode for crate::api::types::SelfSendRequest {
         <crate::api::types::SelfOutputs>::sse_encode(self.outputs, serializer);
         <u32>::sse_encode(self.count, serializer);
         <Vec<u64>>::sse_encode(self.amounts, serializer);
+        <Option<String>>::sse_encode(self.slate_id, serializer);
+        <Option<u64>>::sse_encode(self.max_fee, serializer);
     }
 }
 
@@ -27211,6 +27449,8 @@ impl SseEncode for crate::api::types::SendOptions {
         <crate::api::types::SelectionStrategy>::sse_encode(self.strategy, serializer);
         <u32>::sse_encode(self.change_outputs, serializer);
         <Vec<String>>::sse_encode(self.exclude_outputs, serializer);
+        <Option<String>>::sse_encode(self.slate_id, serializer);
+        <Option<u64>>::sse_encode(self.max_fee, serializer);
     }
 }
 
@@ -27555,6 +27795,7 @@ impl SseEncode for crate::api::types::TransactionDetails {
         <Option<String>>::sse_encode(self.counterparty, serializer);
         <Option<crate::api::types::ListingRef>>::sse_encode(self.receive_listing, serializer);
         <Option<u64>>::sse_encode(self.ttl_cutoff_height, serializer);
+        <Option<u64>>::sse_encode(self.post_cutoff_height, serializer);
         <bool>::sse_encode(self.undelivered, serializer);
         <Vec<crate::api::types::SlateMessage>>::sse_encode(self.messages, serializer);
         <crate::api::types::TxFlow>::sse_encode(self.flow, serializer);
@@ -27783,6 +28024,7 @@ impl SseEncode for crate::api::error::WalletError {
         <u32>::sse_encode(self.code, serializer);
         <String>::sse_encode(self.message, serializer);
         <Option<u32>>::sse_encode(self.tx_id, serializer);
+        <Option<u64>>::sse_encode(self.needed_fee, serializer);
         <Option<String>>::sse_encode(self.set_aside, serializer);
         <Option<u32>>::sse_encode(self.retry_after_secs, serializer);
         <Option<String>>::sse_encode(self.mailbox, serializer);
@@ -27908,6 +28150,9 @@ impl SseEncode for crate::api::error::WalletErrorKind {
                 crate::api::error::WalletErrorKind::SignInRelatedUnavailable => 111,
                 crate::api::error::WalletErrorKind::SignInSiteRefused => 112,
                 crate::api::error::WalletErrorKind::SignInSiteUnreachable => 113,
+                crate::api::error::WalletErrorKind::FeeAboveMaximum => 114,
+                crate::api::error::WalletErrorKind::SlateIdTaken => 115,
+                crate::api::error::WalletErrorKind::InPersonSameCode => 116,
                 _ => {
                     unimplemented!("");
                 }
@@ -27981,33 +28226,34 @@ impl SseEncode for crate::api::types::WalletEventKind {
                 crate::api::types::WalletEventKind::InvoiceWithdrawn => 10,
                 crate::api::types::WalletEventKind::SelfSend => 11,
                 crate::api::types::WalletEventKind::UnknownSlate => 12,
-                crate::api::types::WalletEventKind::ReceiveSuperseded => 13,
-                crate::api::types::WalletEventKind::PaymentPosted => 14,
-                crate::api::types::WalletEventKind::PairingReplied => 15,
-                crate::api::types::WalletEventKind::PairingConfirmed => 16,
-                crate::api::types::WalletEventKind::PairingFailed => 17,
-                crate::api::types::WalletEventKind::ContactUpdated => 18,
-                crate::api::types::WalletEventKind::HomeRelayUnreachable => 19,
-                crate::api::types::WalletEventKind::ContactKeysRestored => 20,
-                crate::api::types::WalletEventKind::ContactKeysChanged => 21,
-                crate::api::types::WalletEventKind::InvoiceFromContact => 22,
-                crate::api::types::WalletEventKind::WithdrawalFromContact => 23,
-                crate::api::types::WalletEventKind::SealedReceived => 24,
-                crate::api::types::WalletEventKind::SealedUnopenable => 25,
-                crate::api::types::WalletEventKind::OutboxDelivered => 26,
-                crate::api::types::WalletEventKind::OutboxStuck => 27,
-                crate::api::types::WalletEventKind::ContactPaymentFinalized => 28,
-                crate::api::types::WalletEventKind::ContactUnpaired => 29,
-                crate::api::types::WalletEventKind::ContactPayload => 30,
-                crate::api::types::WalletEventKind::PaymentCancelled => 31,
-                crate::api::types::WalletEventKind::NotPosted => 32,
-                crate::api::types::WalletEventKind::ContactRelayMoveRequested => 33,
-                crate::api::types::WalletEventKind::ContactPayloadsParked => 34,
-                crate::api::types::WalletEventKind::PaymentDeclined => 35,
-                crate::api::types::WalletEventKind::InPersonAnswer => 36,
-                crate::api::types::WalletEventKind::RecoveryChanged => 37,
-                crate::api::types::WalletEventKind::DeliveryChanged => 38,
-                crate::api::types::WalletEventKind::PaymentRefused => 39,
+                crate::api::types::WalletEventKind::UnknownSlateRefused => 13,
+                crate::api::types::WalletEventKind::ReceiveSuperseded => 14,
+                crate::api::types::WalletEventKind::PaymentPosted => 15,
+                crate::api::types::WalletEventKind::PairingReplied => 16,
+                crate::api::types::WalletEventKind::PairingConfirmed => 17,
+                crate::api::types::WalletEventKind::PairingFailed => 18,
+                crate::api::types::WalletEventKind::ContactUpdated => 19,
+                crate::api::types::WalletEventKind::HomeRelayUnreachable => 20,
+                crate::api::types::WalletEventKind::ContactKeysRestored => 21,
+                crate::api::types::WalletEventKind::ContactKeysChanged => 22,
+                crate::api::types::WalletEventKind::InvoiceFromContact => 23,
+                crate::api::types::WalletEventKind::WithdrawalFromContact => 24,
+                crate::api::types::WalletEventKind::SealedReceived => 25,
+                crate::api::types::WalletEventKind::SealedUnopenable => 26,
+                crate::api::types::WalletEventKind::OutboxDelivered => 27,
+                crate::api::types::WalletEventKind::OutboxStuck => 28,
+                crate::api::types::WalletEventKind::ContactPaymentFinalized => 29,
+                crate::api::types::WalletEventKind::ContactUnpaired => 30,
+                crate::api::types::WalletEventKind::ContactPayload => 31,
+                crate::api::types::WalletEventKind::PaymentCancelled => 32,
+                crate::api::types::WalletEventKind::NotPosted => 33,
+                crate::api::types::WalletEventKind::ContactRelayMoveRequested => 34,
+                crate::api::types::WalletEventKind::ContactPayloadsParked => 35,
+                crate::api::types::WalletEventKind::PaymentDeclined => 36,
+                crate::api::types::WalletEventKind::InPersonAnswer => 37,
+                crate::api::types::WalletEventKind::RecoveryChanged => 38,
+                crate::api::types::WalletEventKind::DeliveryChanged => 39,
+                crate::api::types::WalletEventKind::PaymentRefused => 40,
                 _ => {
                     unimplemented!("");
                 }

@@ -15,7 +15,7 @@ use lepic_wallet::invoice::InvoiceError;
 use lepic_wallet::refresh::{CancelOutcome, RecoverOutcome};
 use lepic_wallet::send::SendError;
 use lepic_wallet::slate::{MediaType, WireSlate};
-use lepic_wallet_contacts::WalletContacts as _;
+use lepic_wallet_contacts::{ContactError, SealedAnswer, WalletContacts as _};
 use serde::Deserialize;
 
 pub(in super::super) use checkout::{
@@ -32,10 +32,12 @@ use crate::api::model::{Handoff, Payment};
 use crate::api::{Category, Context, Listener, Problem, Request, ok};
 use crate::api_clients::Role;
 use crate::cli::{
-    AccountArg, Command, ContactArgs, ContactCommand, ContactPayArgs, ContactSlateIdArg,
-    DEFAULT_CHANGE_OUTPUTS, DestinationArgs, Epic1Args, Epic1Command, Epic1PostNextArgs, FluffArg,
-    MessageArg, PlainHttpArg, PostArgs, ResendArgs, SelectionArg, SpendArgs, TxCommand, TxIdArgs,
+    AccountArg, Command, ContactArgs, ContactCommand, ContactIdArg, ContactPayArgs,
+    ContactSendSlateArgs, ContactSlateIdArg, DEFAULT_CHANGE_OUTPUTS, DestinationArgs, Epic1Args,
+    Epic1Command, Epic1PostNextArgs, FluffArg, MessageArg, PlainHttpArg, PostArgs, ResendArgs,
+    SelectionArg, SpendArgs, TxCommand, TxIdArgs,
 };
+use crate::commands::contact::contact_id;
 use crate::exit::CliError;
 use crate::host::Host;
 use view::{Book, Held, Waiting};
@@ -700,7 +702,7 @@ async fn tx_of<H: Host>(service: &Service<'_, H>, id: &str) -> Result<TxId, Prob
 }
 
 /// Posts epic1 payment `id` by its next route, as `lepic epic1 post-next` does: 409
-/// `no_more_routes` when none is left.
+/// `no_more_routes` when a route took it.
 async fn next_route<H: Host>(service: &Service<'_, H>, id: &str) -> Reply {
     let command = Command::Epic1(Epic1Args {
         command: Epic1Command::PostNext(Epic1PostNextArgs {
@@ -711,7 +713,7 @@ async fn next_route<H: Host>(service: &Service<'_, H>, id: &str) -> Reply {
     if let Err(error) = run(service, command).await {
         let problem = Problem::from(error);
         let refused = if problem.code() == "epic1_no_more_relays" {
-            Problem::conflict("no_more_routes", "every route of the payment was tried")
+            Problem::conflict("no_more_routes", "a route of the payment already took it")
         } else {
             problem
         };
@@ -753,6 +755,26 @@ pub(super) async fn deliver<H: Host>(
             .is_some()
     {
         return next_route(service, &payment.id).await;
+    }
+    if let Some(contact) = payment
+        .counterparty
+        .as_ref()
+        .and_then(|each| each.contact_id.clone())
+    {
+        let tx = tx_of(service, &payment.id).await?;
+        let slate = ContactSendSlateArgs {
+            contact: ContactIdArg { contact },
+            tx: TxIdArgs { tx_id: tx.0 },
+            purpose: None,
+        };
+        let command = Command::Contact(ContactArgs {
+            command: ContactCommand::SendSlate(slate),
+            offline: false,
+        });
+        run(service, command).await?;
+        events::payment(service, &payment.id, Change::Updated(&["delivery"])).await;
+        let (payment, _) = found(service, &payment.id).await?;
+        return ok(&payment);
     }
     let to = payment
         .counterparty
@@ -1064,19 +1086,34 @@ pub(super) async fn proof<H: Host>(
 }
 
 /// The handoff of `payment`: the one stored with it; else, for a payment this wallet handed over
-/// by hand as a plain slate, that slate made again from the store, the text the create returned.
+/// by hand as a plain slate, that slate made again from the store, the text the create returned,
+/// and for an invoice paid by hand, its answer made again.
 async fn handoff_of<H: Host>(
     service: &Service<'_, H>,
     payment: &Payment,
 ) -> Result<Option<Handoff>, Problem> {
+    let paid_invoice = payment.kind == "invoice" && payment.direction == "out";
+    // A payment that ended or is spent back, or a paid invoice past its cutoff, is handed to
+    // nobody again.
+    if payment.recovery.is_some()
+        || matches!(payment.state.as_str(), "cancelled" | "declined" | "expired")
+        || (paid_invoice
+            && matches!(
+                (payment.expires_at_height, view::known_tip(service)?),
+                (Some(cutoff), Some(tip)) if tip >= cutoff
+            ))
+    {
+        return Ok(None);
+    }
     if let Some(handoff) = view::note(service, &payment.id)?.handoff {
         return Ok(Some(handoff));
     }
-    if payment
-        .delivery
-        .as_ref()
-        .is_none_or(|delivery| delivery.state != "by_hand")
-    {
+    // Serve notes how a paid invoice's answer went after the payment, so it may have stopped first.
+    let by_hand = match &payment.delivery {
+        Some(delivery) => delivery.state == "by_hand",
+        None => paid_invoice && payment.via == "file",
+    };
+    if !by_hand {
         return Ok(None);
     }
     let tx = tx_of(service, &payment.id).await?;
@@ -1085,7 +1122,7 @@ async fn handoff_of<H: Host>(
         .send_method(lepic_transport::file::FILE)
         .map_err(CliError::from)?;
     // A slate the wallet no longer gives, as the transaction has ended, is no handoff.
-    let wire = if payment.kind == "invoice" {
+    let wire = if payment.kind == "invoice" && !paid_invoice {
         match service.held.wallet.issued_invoice(method, tx).await {
             Err(InvoiceError::NotFinalizable { .. }) => return Ok(None),
             wire => wire.map_err(CliError::from)?,
@@ -1096,6 +1133,30 @@ async fn handoff_of<H: Host>(
             wire => wire.map_err(CliError::from)?,
         }
     };
+    if paid_invoice {
+        let peer = payment.counterparty.as_ref();
+        let answer = match peer.and_then(|peer| peer.contact_id.as_deref()) {
+            Some(id) => {
+                let book = service.held.wallet.contact_book();
+                match book.contact_seal_slate(contact_id(id)?, tx, None).await {
+                    // Answered meanwhile.
+                    Err(ContactError::UnknownTransaction) => return Ok(None),
+                    Err(ContactError::UnknownContact) => {
+                        return Err(Problem::conflict(
+                            "no_handoff",
+                            "the contact of this payment is no longer paired under the same \
+                             keys, so its answer is not sealed again",
+                        )
+                        .with_payment(&payment.id));
+                    }
+                    sealed => SealedAnswer::Sealed(sealed.map_err(CliError::from)?),
+                }
+            }
+            None => SealedAnswer::Plain(wire),
+        };
+        let handoff = super::handed::answer_handoff(&payment.id, answer, false);
+        return Ok(Some(handoff));
+    }
     let text = String::from_utf8(wire.as_bytes().to_vec()).map_err(|_| {
         Problem::of(
             Category::Internal,

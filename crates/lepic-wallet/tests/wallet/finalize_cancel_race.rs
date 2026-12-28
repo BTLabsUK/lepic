@@ -21,7 +21,6 @@ use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use lepic_crypto::Commitment;
@@ -36,8 +35,8 @@ use lepic_primitives::params::Network;
 use lepic_primitives::tx::Transaction;
 use lepic_slate::codec::{Codec as _, MediaType, WireSlate};
 use lepic_store::{
-    OutputStatus, Repositories, SlateStage, StoreError, StoreKey, StoreKeys, TxId, TxState,
-    WalletStore,
+    NodeOutcome, OutputStatus, RecoveryState, Repositories, SlateStage, StoreError, StoreKey,
+    StoreKeys, TxId, TxState, WalletStore,
 };
 use lepic_transport::file::FILE;
 use lepic_transport::method::Method;
@@ -77,67 +76,6 @@ async fn until_reached<T: Debug>(
         biased;
         () = reached => {}
         done = held => panic!("ended before reaching its gate: {done:?}"),
-    }
-}
-
-/// Waits for `reached`, and fails the test with `what` instead of hanging it when `reached` has
-/// not come after a minute. The harness runtime runs no timer, so a thread keeps the time.
-async fn within_a_minute(what: &str, reached: impl Future<Output = ()>) {
-    let (expired, deadline) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(60));
-        let _ = expired.send(());
-    });
-    tokio::select! {
-        biased;
-        () = reached => {}
-        _ = deadline => panic!("{what}"),
-    }
-}
-
-/// Notifies when a span named `name` is left for the first time. For an instrumented future
-/// that is when its first poll returns, so the test knows the future waits on what it awaited
-/// first.
-struct SpanLeft {
-    name: &'static str,
-    left: Arc<Notify>,
-    spans: Mutex<Vec<&'static str>>,
-}
-
-impl SpanLeft {
-    fn new(name: &'static str, left: Arc<Notify>) -> Self {
-        Self {
-            name,
-            left,
-            spans: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl tracing::Subscriber for SpanLeft {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        let mut spans = self.spans.lock().unwrap();
-        spans.push(span.metadata().name());
-        tracing::span::Id::from_u64(u64::try_from(spans.len()).unwrap())
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, span: &tracing::span::Id) {
-        let index = usize::try_from(span.into_u64()).unwrap() - 1;
-        if self.spans.lock().unwrap()[index] == self.name {
-            self.left.notify_one();
-        }
     }
 }
 
@@ -571,25 +509,24 @@ impl Race {
         })
     }
 
-    /// Starts the cancel and, while it is held at the gate, runs the finalize until it commits,
-    /// then lets the cancel go on.
-    fn finalize_while_cancel_is_held(
+    /// Starts the cancel and, while it is held at the gate, starts the post, then lets the cancel
+    /// go on.
+    fn post_while_cancel_is_held(
         &self,
     ) -> (
-        Result<Finalized, FinalizeError>,
+        Result<Posted, FinalizeError>,
         Result<CancelOutcome, WalletError>,
     ) {
         self.gate.arm();
-        let method = self.sender.harness.method();
         self.sender.harness.block_on(async {
             let mut cancel = pin!(self.wallet.cancel(self.tx_id));
             until_reached(cancel.as_mut(), self.gate.reached.notified()).await;
-            let finalize = self.run_while_held(
-                self.wallet.finalize(&method, &self.s2, Propagation::Stem),
-                Until::Committed,
+            let post = self.run_while_held(
+                self.wallet.post(self.tx_id, Propagation::Stem),
+                Until::Waits,
             );
-            let (cancelled, finalized) = tokio::join!(cancel, finalize);
-            (finalized, cancelled)
+            let (cancelled, posted) = tokio::join!(cancel, post);
+            (posted, cancelled)
         })
     }
 
@@ -738,19 +675,18 @@ fn a_post_while_cancel_waits_on_the_kernel_lookup_waits_and_pushes_nothing() {
     assert_eq!(race.state(), TxState::Finalized);
     // The node refused the push, so the send is still this wallet's alone to cancel.
 
-    let (finalized, cancelled) = race.finalize_while_cancel_is_held();
+    let (posted, cancelled) = race.post_while_cancel_is_held();
 
-    // The finalize read the send as finalized and committed before the cancel went on; its
-    // post waits for the cancel that started first, then finds the send cancelled and leaves
-    // it with the wallet: the node never gets it.
+    // The post waits for the cancel that started first, then finds the send cancelled: the node
+    // never gets it. It reads the send before or after the cancel's write.
     cancelled.unwrap();
-    let error = finalized.unwrap_err();
+    let error = posted.unwrap_err();
     assert!(
         matches!(
             &error,
             FinalizeError::Wallet(WalletError::Transition(transition))
                 if transition.from == TxState::Cancelled && transition.to == TxState::Posted
-        ),
+        ) || matches!(&error, FinalizeError::NotPostable { .. }),
         "{error:?}"
     );
     race.assert_cancelled();
@@ -786,8 +722,8 @@ fn a_cancel_while_finalize_pushes_does_not_release_inputs_the_node_took() {
     }
 }
 
-both_stores!(a_post_while_a_refresh_reads_the_pool_is_not_pushed_again_by_the_refresh);
-fn a_post_while_a_refresh_reads_the_pool_is_not_pushed_again_by_the_refresh() {
+both_stores!(a_post_while_a_refresh_reads_the_pool_is_not_recorded_as_dropped);
+fn a_post_while_a_refresh_reads_the_pool_is_not_recorded_as_dropped() {
     let race = Race::new(Held::Pool);
     race.fund_on_chain();
     let harness = &race.sender.harness;
@@ -797,12 +733,12 @@ fn a_post_while_a_refresh_reads_the_pool_is_not_pushed_again_by_the_refresh() {
                 .finalize(&harness.method(), &race.s2, Propagation::Stem),
         )
         .unwrap();
-    // Missing from the pool ten blocks after the accepted push, so a refresh pushes it again.
+    // Missing from the pool ten blocks after the accepted push, which a refresh records.
     harness
         .node
         .update_chain(|chain| chain.tip.height = Height::new(TIP + 10));
 
-    // The refresh found the send due and reads the pool while the user posts it.
+    // The refresh reads the pool while the user posts it.
     race.gate.arm();
     let (refreshed, posted) = harness.block_on(async {
         let mut refresh = pin!(race.wallet.refresh());
@@ -814,15 +750,19 @@ fn a_post_while_a_refresh_reads_the_pool_is_not_pushed_again_by_the_refresh() {
 
     refreshed.unwrap();
     posted.unwrap();
-    // Once by the finalize and once by the post: the refresh sees the post's push in the record
-    // and leaves the send to the next recheck.
+    // Once by the finalize and once by the post, whose answer the refresh leaves in the record.
     race.assert_posted(2);
+    let post = race
+        .sender
+        .read(|repos| repos.node_post(race.tx_id))
+        .unwrap();
+    assert_eq!(post.last_outcome, NodeOutcome::Accepted);
 }
 
-both_stores!(a_post_just_before_the_cutoff_while_a_refresh_reads_the_pool_is_not_expired);
-fn a_post_just_before_the_cutoff_while_a_refresh_reads_the_pool_is_not_expired() {
+both_stores!(a_refresh_at_the_cutoff_leaves_a_send_to_a_post_that_read_an_earlier_tip);
+fn a_refresh_at_the_cutoff_leaves_a_send_to_a_post_that_read_an_earlier_tip() {
     const TTL: u64 = 20;
-    let race = Race::with_ttl(Held::Pool, Some(TTL));
+    let race = Race::with_ttl(Held::Tip, Some(TTL));
     race.fund_on_chain();
     let harness = &race.sender.harness;
     let cutoff = TIP + TTL;
@@ -836,25 +776,25 @@ fn a_post_just_before_the_cutoff_while_a_refresh_reads_the_pool_is_not_expired()
         )
         .unwrap_err();
     assert_eq!(race.state(), TxState::Finalized);
-    // The unanswered push no longer holds the send when the refresh at the cutoff reads it.
+    // The unanswered push no longer holds the send at the cutoff.
     harness.pass_stem_window();
+
+    // A post reads the tip a block before the cutoff and waits; the refresh at the cutoff leaves
+    // the send open, so the post finds it as it was and pushes it.
     harness
         .node
-        .update_chain(|chain| chain.tip.height = Height::new(cutoff));
-
-    // The refresh at the cutoff found the send in neither the pool nor the chain; meanwhile a
-    // post that read the tip a block before the cutoff takes the turn and pushes it, so the
-    // node holds it in its unlisted stempool.
+        .update_chain(|chain| chain.tip.height = Height::new(cutoff - 1));
     race.gate.arm();
     let (refreshed, posted) = harness.block_on(async {
-        let mut refresh = pin!(race.wallet.refresh());
-        until_reached(refresh.as_mut(), race.gate.reached.notified()).await;
+        let mut post = pin!(race.wallet.post(race.tx_id, Propagation::Stem));
+        until_reached(post.as_mut(), race.gate.reached.notified()).await;
         harness
             .node
-            .update_chain(|chain| chain.tip.height = Height::new(cutoff - 1));
-        let posted = race.wallet.post(race.tx_id, Propagation::Stem).await;
+            .update_chain(|chain| chain.tip.height = Height::new(cutoff));
+        let refreshed = race.wallet.refresh().await;
+        assert_eq!(race.state(), TxState::Finalized);
         race.gate.release.notify_one();
-        (refresh.await, posted)
+        (refreshed, post.await)
     });
 
     refreshed.unwrap();
@@ -885,8 +825,8 @@ fn a_refresh_while_a_finalize_stores_its_send_leaves_the_first_push_to_the_final
     race.assert_posted(1);
 }
 
-both_stores!(a_finalize_storing_one_send_does_not_stop_a_refresh_pushing_another);
-fn a_finalize_storing_one_send_does_not_stop_a_refresh_pushing_another() {
+both_stores!(a_refresh_beside_a_finalize_leaves_another_unposted_send_to_a_post);
+fn a_refresh_beside_a_finalize_leaves_another_unposted_send_to_a_post() {
     let race = Race::new(Held::Push);
     race.fund_on_chain();
     let harness = &race.sender.harness;
@@ -941,9 +881,14 @@ fn a_finalize_storing_one_send_does_not_stop_a_refresh_pushing_another() {
 
     refreshed.unwrap();
     assert!(finalized.unwrap().pushed);
-    // The refresh pushed the first send; the finalize pushed the second.
-    assert_eq!(race.state_of(race.tx_id), TxState::Posted);
+    // The finalize pushed the second send, and only a post pushes the first.
+    assert_eq!(race.state_of(race.tx_id), TxState::Finalized);
     assert_eq!(race.state_of(other.tx_id), TxState::Posted);
+    assert_eq!(race.pushed(), 1);
+    harness
+        .block_on(race.wallet.post(race.tx_id, Propagation::Stem))
+        .unwrap();
+    assert_eq!(race.state_of(race.tx_id), TxState::Posted);
     assert_eq!(race.pushed(), 2);
 }
 
@@ -967,22 +912,14 @@ fn a_refresh_while_a_recover_stores_its_recovery_leaves_one_push() {
     );
     let pushed = race.pushed();
 
-    // The refresh finds the recovery due after the recover stored it and waits to push it
-    // before the recover pushes it.
-    let waits = Arc::new(Notify::new());
-    let _spans = tracing::subscriber::set_default(SpanLeft::new("push_again", Arc::clone(&waits)));
+    // The refresh runs while the recover has stored the recovery and not pushed it yet.
     race.write_gate.arm();
     let (recovered, refreshed) = harness.block_on(async {
         let mut recover = pin!(race.wallet.recover(race.tx_id));
         until_reached(recover.as_mut(), race.write_gate.reached.notified()).await;
-        let mut refresh = pin!(race.wallet.refresh());
-        until_reached(
-            refresh.as_mut(),
-            within_a_minute("the refresh never left span push_again", waits.notified()),
-        )
-        .await;
+        let refreshed = race.wallet.refresh().await;
         race.write_gate.release();
-        tokio::join!(recover, refresh)
+        (recover.await, refreshed)
     });
 
     refreshed.unwrap();
@@ -1039,13 +976,11 @@ fn a_recovery_stored_while_a_refresh_ends_the_spent_payment_keeps_it_to_the_reco
     recovered.unwrap();
     refreshed.unwrap();
     let tx_id = race.tx_id;
-    let recoveries = race.sender.read(|repos| repos.recoveries());
-    assert!(
-        recoveries.iter().any(|recovery| recovery.tx_id == tx_id),
-        "{recoveries:?}"
-    );
-    // The recovery settles the payment; the refresh did not end it as spent elsewhere.
-    assert_ne!(race.state_of(tx_id), TxState::Cancelled);
+    // Another wallet spent the input: the refresh ends the recovery with the payment, and leaves
+    // no open recovery behind a payment it ended.
+    let recovery = race.sender.read(|repos| repos.recovery(tx_id)).unwrap();
+    assert_eq!(recovery.state, RecoveryState::Failed, "{recovery:?}");
+    assert_eq!(race.state_of(tx_id), TxState::Cancelled);
 }
 
 /// What confirms a send outside a refresh, while the refresh waits between its output lookup

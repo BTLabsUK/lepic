@@ -18,13 +18,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
 
-use super::http::{EPIC, Pair, funded_pair, funded_pair_with, password, sends};
+use super::http::{EPIC, Pair, funded_pair, funded_pair_with, password, sends, tampering_port};
 use super::{eventually, kind};
 use crate::api::diagnostics::LogLevel;
 use crate::api::error::WalletErrorKind;
 use crate::api::secret_store::AppSecretStore;
 use crate::api::tor::{TorEvent, TorEventKind, TorFailureKind, TorStatusKind};
-use crate::api::types::{Chain, TxStatus, WalletConfig};
+use crate::api::types::{Chain, SelectionStrategy, SendOptions, TxStatus, WalletConfig};
 use crate::api::wallet::EpicWallet;
 use crate::session::{SeedOrigin, Session, TorReport};
 
@@ -953,6 +953,78 @@ async fn the_onion_answers_more_senders_at_once_than_one_address_may_hold() {
 
     assert!(sent.posted);
     drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tor_send_whose_answer_cannot_be_finalized_names_its_payment() {
+    let (pair, network) = tor_pair().await;
+    start_tor(&network, &pair.alice, pair.dirs[0].path()).await;
+    let bob_onion = pair.bob.onion_address().unwrap();
+    let port = tampering_port(&pair.bob).await;
+    network.onions.lock().unwrap().insert(
+        bob_onion.trim_end_matches(".onion").to_owned(),
+        OnionTarget::Port(port),
+    );
+
+    let failed = pair
+        .alice
+        .send_tor(EPIC, 1, &bob_onion, None, None)
+        .await
+        .unwrap_err();
+
+    let stored = sends(&pair.alice).await;
+    let [sent] = stored.as_slice() else {
+        panic!("{stored:?}");
+    };
+    assert_eq!(sent.status, TxStatus::Sent);
+    assert_eq!(failed.kind, WalletErrorKind::InvalidSlate, "{failed:?}");
+    assert_eq!(failed.tx_id, Some(sent.tx_id), "{failed:?}");
+    let again = pair
+        .alice
+        .resend_tor(sent.tx_id, &bob_onion)
+        .await
+        .unwrap_err();
+    assert_eq!(again.kind, WalletErrorKind::InvalidSlate, "{again:?}");
+    assert_eq!(again.tx_id, Some(sent.tx_id), "{again:?}");
+    assert_eq!(pair.chain.pushed_count(), 0);
+}
+
+/// The first payment holds the wallet's only coin, so the second could not be paid either; the
+/// used id is what the caller must hear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tor_send_under_a_used_slate_id_names_the_payment_and_reports_no_sending() {
+    let (pair, network) = tor_pair().await;
+    let (events, _) = start_tor(&network, &pair.alice, pair.dirs[0].path()).await;
+    let bob_onion = pair.bob.onion_address().unwrap();
+    let approved = || {
+        Some(SendOptions {
+            strategy: SelectionStrategy::All,
+            change_outputs: 1,
+            exclude_outputs: Vec::new(),
+            slate_id: Some("6f1d9c52-3a47-4e0b-9c1e-2b7f5d8a4c10".to_owned()),
+            max_fee: None,
+        })
+    };
+    let first = pair
+        .alice
+        .create_send_slate_with(EPIC, 1, None, approved())
+        .await
+        .unwrap();
+
+    let again = pair
+        .alice
+        .send_tor(EPIC, 1, &bob_onion, None, approved())
+        .await
+        .unwrap_err();
+
+    assert_eq!(again.kind, WalletErrorKind::SlateIdTaken, "{again:?}");
+    assert_eq!(again.tx_id, Some(first.tx_id));
+    assert!(
+        events.find(TorEventKind::Sending).is_none(),
+        "{:?}",
+        events.kinds()
+    );
+    assert_eq!(sends(&pair.alice).await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

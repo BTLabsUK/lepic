@@ -19,8 +19,8 @@ use lepic_node::NodeApi;
 use lepic_primitives::error_chain::ErrorChain;
 use lepic_slate::model::SlateId;
 use lepic_store::{
-    ContactId, ContactOutboxId, ContactOutboxState, NativeOutboxId, OutboxState, Repositories,
-    SlateStage, StoreError, StoredNativeOutbox, TxDirection, TxState, WalletStore,
+    ContactId, ContactOutboxId, ContactOutboxState, NativeOutboxEntry, NativeOutboxId, OutboxState,
+    Repositories, SlateStage, StoreError, StoredNativeOutbox, TxDirection, TxState, WalletStore,
 };
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
@@ -28,8 +28,9 @@ use uuid::Uuid;
 use super::relay::check_online;
 use super::{ContactError, ContactRelays};
 use crate::ContactBook;
-use crate::delivery::outbox::{self, Owed, Sender, link_carrier};
+use crate::delivery::outbox::{self, Cause, Owed, Sender, link_carrier};
 use lepic_wallet::SlateFormat;
+use lepic_wallet::invoice::payment_past_cutoff;
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 
 /// Waits before the next try, one step per failed try; the last repeats.
@@ -88,9 +89,9 @@ pub struct MailboxRefusal {
     pub reason: Option<String>,
     /// The wait the mailbox asked for before the next post, at most a day.
     pub retry_after: Option<Duration>,
-    /// The refusal passes, for a rate limit or for want of room: the outbox posts again after
-    /// `retry_after` and its own back-off, until the payment's cutoff. Any other refusal is
-    /// final: the row fails and the next route, if any, goes.
+    /// The refusal passes, for a rate limit or for want of room: the same post may be taken
+    /// after `retry_after`. The outbox makes it again by itself except for a payment of this
+    /// wallet. Any other refusal is final: the row fails and the next route, if any, goes.
     pub retryable: bool,
 }
 
@@ -112,9 +113,9 @@ pub struct RefusedPost {
     pub refusal: MailboxRefusal,
 }
 
-/// A payment the outbox holds marked stuck: no route took it within [`OUTBOX_STUCK_AFTER`] of
-/// its newest row. A mark only: the outbox tries on until the payment's cutoff, and the host may
-/// offer a cancel.
+/// A payment the outbox holds marked stuck: a payment of this wallet that no route is known to
+/// have taken, which only the user sends again, or an answer no route took within
+/// [`OUTBOX_STUCK_AFTER`] of its newest row, which the outbox tries until the cutoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StuckPayment {
     pub slate_id: SlateId,
@@ -131,10 +132,11 @@ pub struct PaymentPost {
     /// A route took the payment: a mailbox or the payee's endpoint holds it.
     pub delivered: bool,
     /// A row of the payment waits: the outbox posts it again at [`PaymentPost::next_at`].
+    /// Never set for a payment of this wallet, which only the user sends again.
     pub waiting: bool,
-    /// No route took the payment within [`OUTBOX_STUCK_AFTER`] of its newest row. A mark
-    /// only: the outbox tries on until the chain reaches the payment's cutoff, and the host
-    /// may offer a cancel.
+    /// No route is known to have taken a payment of this wallet, set as soon as it is stored;
+    /// or no route took an answer within [`OUTBOX_STUCK_AFTER`] of its newest row, which the
+    /// outbox tries until the chain reaches the cutoff.
     pub stuck: bool,
     /// When the payment is, or will be, marked stuck; `None` once delivered.
     pub stuck_at: Option<Timestamp>,
@@ -158,7 +160,7 @@ pub(crate) fn payment_post_of(
     posts().next()?;
     let delivered = posts().any(|row| row.entry.state == OutboxState::Posted);
     let next_at = posts()
-        .filter(|row| waiting(row.entry.state))
+        .filter(|row| waiting(row.entry.state) && !outbox::pays(&row.entry))
         .map(|row| row.entry.next_at)
         .min();
     let stuck_at = outbox::stuck_mark(rows);
@@ -182,6 +184,20 @@ pub(crate) fn contact_rows(
     rows.extend(repos.native_outbox_from(&Sender::ContactOldSalt(contact_id).from_ref())?);
     rows.sort_by_key(|row| row.id);
     Ok(rows)
+}
+
+/// Whether a notice about the slate `slate_id` still waits to be posted to the contact. A row
+/// does not say which notice it carries, so ask only before a `withdrawn` or a `declined`: a
+/// slate owed one of them gets no other notice. A `posted` follows the final slate, and an
+/// invoice that has one is never withdrawn.
+pub(crate) fn notice_waits(
+    repos: &dyn Repositories,
+    contact_id: ContactId,
+    slate_id: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(contact_rows(repos, contact_id)?.iter().any(|stored| {
+        stored.entry.payment_id == slate_id && stored.entry.notice && waiting(stored.entry.state)
+    }))
 }
 
 /// Whether a row still waits for its post.
@@ -296,9 +312,13 @@ pub(crate) fn queue_mail(
     outbox::enqueue(repos, &owed, now)
 }
 
-/// The state an outbox entry shows as.
-fn shown(state: OutboxState) -> ContactOutboxState {
-    match state {
+/// The state an outbox entry shows as. One that pays and that no relay took is stuck at once:
+/// nothing posts it before the user asks.
+fn shown(entry: &NativeOutboxEntry) -> ContactOutboxState {
+    match entry.state {
+        OutboxState::Queued | OutboxState::Uncertain if outbox::pays(entry) => {
+            ContactOutboxState::Stuck
+        }
         OutboxState::Queued | OutboxState::Uncertain => ContactOutboxState::Queued,
         OutboxState::Posted => ContactOutboxState::Delivered,
         OutboxState::Failed => ContactOutboxState::Stuck,
@@ -312,6 +332,51 @@ pub(crate) fn retry_after(attempts: u32) -> Duration {
         .or(RETRY.last())
         .copied()
         .unwrap_or_default()
+}
+
+/// Queues `payload`, an armored envelope, for the contact's mailbox in the write of `repos`, as
+/// [`ContactBook::enqueue_for_contact`] does. A payment no relay took yet keeps its row, which
+/// carries `payload` from now on, so asking again never leaves two of them waiting. One that
+/// may have arrived stays so.
+pub(crate) fn queue_for_contact(
+    repos: &mut dyn Repositories,
+    contact_id: ContactId,
+    slate_id: Uuid,
+    stage: SlateStage,
+    payload: String,
+    now: Timestamp,
+) -> Result<NativeOutboxId, ContactError> {
+    let mailbox = repos
+        .contact_mailbox(contact_id)?
+        .ok_or(ContactError::UnknownContact)?;
+    for direction in [TxDirection::Outgoing, TxDirection::Incoming] {
+        if let Some(mut tx) = repos.transaction_by_slate(slate_id, direction)?
+            && tx.entry.transport.as_deref() != Some(TRANSPORT_ID.as_str())
+            && lepic_wallet::contact_link::tx_contact(repos, tx.id)? == Some(contact_id)
+        {
+            tx.entry.transport = Some(TRANSPORT_ID.as_str().to_owned());
+            repos.update_transaction(tx.id, &tx.entry)?;
+        }
+    }
+    let owed = contact_owed(contact_id, slate_id, stage, &mailbox.peer_mailbox, payload);
+    let undelivered = contact_rows(repos, contact_id)?.into_iter().rfind(|row| {
+        row.entry.payment_id == slate_id
+            && row.entry.stage == Some(stage)
+            && row.entry.state != OutboxState::Posted
+            && outbox::pays(&row.entry)
+    });
+    if let Some(mut row) = undelivered {
+        row.entry.from_ref = owed.sender.from_ref();
+        row.entry.route_value = owed.route.value;
+        row.entry.envelope = owed.envelope;
+        if row.entry.state == OutboxState::Failed {
+            row.entry.state = OutboxState::Queued;
+        }
+        row.entry.next_at = now;
+        repos.update_native_outbox(row.id, &row.entry)?;
+        return Ok(row.id);
+    }
+    Ok(outbox::enqueue(repos, &owed, now)?)
 }
 
 impl<N, S, V> ContactBook<'_, N, S, V>
@@ -345,23 +410,9 @@ where
         let session = self.wallet.session()?;
         self.contact_work(move |ports, _| {
             let now = ports.clock.now();
-            session.store.write(|repos| {
-                let mailbox = repos
-                    .contact_mailbox(contact_id)?
-                    .ok_or(ContactError::UnknownContact)?;
-                for direction in [TxDirection::Outgoing, TxDirection::Incoming] {
-                    if let Some(mut tx) = repos.transaction_by_slate(slate_id, direction)?
-                        && tx.entry.transport.as_deref() != Some(TRANSPORT_ID.as_str())
-                        && lepic_wallet::contact_link::tx_contact(repos, tx.id)? == Some(contact_id)
-                    {
-                        tx.entry.transport = Some(TRANSPORT_ID.as_str().to_owned());
-                        repos.update_transaction(tx.id, &tx.entry)?;
-                    }
-                }
-                let owed =
-                    contact_owed(contact_id, slate_id, stage, &mailbox.peer_mailbox, payload);
-                Ok(outbox::enqueue(repos, &owed, now)?)
-            })
+            session
+                .store
+                .write(|repos| queue_for_contact(repos, contact_id, slate_id, stage, payload, now))
         })
         .await
     }
@@ -379,7 +430,7 @@ where
         // Boxed: the post's future is large, and every pairing step that awaits this one would
         // carry it on its own state and stack.
         let carrier = link_carrier(relays);
-        let delivery = Box::pin(self.outbox_deliver(&carrier, id, true));
+        let delivery = Box::pin(self.outbox_deliver(&carrier, id, Cause::Made));
         match delivery.await {
             Ok((tried, failure)) => {
                 let posted = tried
@@ -405,8 +456,11 @@ where
     /// Posts every outbox row that is due: messages to contacts' mailboxes, from our mailbox
     /// key for that contact, and the posts of epic1 payments. Raises
     /// [`lepic_wallet::event::Event::OutboxDelivered`] for each message a contact's relay took.
-    /// A payment no route took within [`OUTBOX_STUCK_AFTER`] is marked stuck and raises
-    /// [`lepic_wallet::event::Event::OutboxStuck`] once, and is tried on until the chain
+    /// A payment of this wallet, a send or the answer that pays an invoice, is never posted
+    /// here: the call that made it posts it, and after that only the user does
+    /// ([`ContactBook::contact_outbox_resend`], [`ContactBook::epic1_post_next`]). An answer to
+    /// an incoming payment that no route took within [`OUTBOX_STUCK_AFTER`] is marked stuck and
+    /// raises [`lepic_wallet::event::Event::OutboxStuck`] once, and is tried on until the chain
     /// reaches its cutoff, or for one with no cutoff, until a mailbox would have dropped it;
     /// see [`ContactBook::payment_post`].
     ///
@@ -455,12 +509,13 @@ where
         Ok(report)
     }
 
-    /// Deletes outbox rows nothing waits for any more: posted ones older than the
-    /// relay keeps messages, failed ones of no transaction as old, and any whose transaction
-    /// confirmed, was cancelled or expired, except the waiting `withdrawn` of an invoice this
-    /// wallet issued and cancelled, and the waiting `cancelled` of a send, a contact's or an
-    /// epic1 payer's, which the payer and the receiver must still get. The posted payment of a
-    /// cancelled epic1 payment also stays while the payment is kept: its route is where
+    /// Deletes outbox rows nothing waits for any more: posted ones older than the relay keeps
+    /// messages, failed ones of no transaction as old, and any whose transaction confirmed, was
+    /// cancelled or expired, except the waiting `withdrawn` of an invoice this wallet issued that
+    /// was cancelled or expired, and the waiting `cancelled` of a send, a contact's or an epic1
+    /// payer's, which the payer and the receiver must still get. The waiting `posted` of an
+    /// invoice that ended after it was finalized goes. The posted payment of a cancelled
+    /// epic1 payment also stays while the payment is kept: its route is where
     /// [`ContactBook::tend_epic1`] sends the `cancelled`, whichever of the two runs first. An
     /// epic1 row of a transaction stays until the transaction ends, so a `posted` not yet sent
     /// when its transaction confirms goes unsent: the payee sees the confirmation itself. One of
@@ -506,9 +561,23 @@ where
                                 // A cancelled payment still has its notice to deliver, an
                                 // issued invoice its `withdrawn` and a send its `cancelled`:
                                 // a waiting notice stays until it goes or gets stuck, else
-                                // the payer could still pay the invoice.
-                                let notice_owed =
-                                    entry.notice && tx.entry.state == TxState::Cancelled && pending;
+                                // the payer could still pay the invoice. So has an expired
+                                // invoice, whose payer is told when it pays too late. The
+                                // notice of an invoice finalized before it ended is a
+                                // `posted`, which no longer holds.
+                                let told_posted = direction == TxDirection::Incoming
+                                    && repos
+                                        .slate(entry.payment_id, SlateStage::Invoice3)?
+                                        .is_some();
+                                let notice_owed = entry.notice
+                                    && pending
+                                    && !told_posted
+                                    && (tx.entry.state == TxState::Cancelled
+                                        || (tx.entry.state == TxState::Expired
+                                            && direction == TxDirection::Incoming
+                                            && repos
+                                                .slate(entry.payment_id, SlateStage::Invoice1)?
+                                                .is_some()));
                                 let notice_route = direction == TxDirection::Outgoing
                                     && crate::epic1::held_for_notice(
                                         repos,
@@ -542,15 +611,17 @@ where
     }
 
     /// Posts an outbox entry again, whatever its state: "Send again" for a payment the contact
-    /// has not posted, or a stuck one. It goes to the contact's mailbox as it is now, and stays
-    /// queued for the next run when the relay does not take it. The contact treats a repeated
-    /// slate id as a duplicate.
+    /// has not posted, or a stuck one. It goes to the contact's mailbox as it is now. When the
+    /// relay does not take it, a payment is not sent again until the next call, and any other
+    /// message stays queued for the next run. The contact treats a repeated slate id as a
+    /// duplicate.
     ///
     /// Fails with [`ContactError::UnknownTransaction`] for an id that is no message to a
     /// contact, or whose transaction no longer waits for the contact (finalized, posted,
     /// confirmed, cancelled or expired, or a payment the user started spending back with
-    /// [`lepic_wallet::Wallet::recover`]), with [`ContactError::Offline`], and with
-    /// [`ContactError::Relay`] when the relay fails.
+    /// [`lepic_wallet::Wallet::recover`]), or that is the answer to an invoice past its
+    /// payment's cutoff, which leaves the entry as it is; with [`ContactError::Offline`], and
+    /// with [`ContactError::Relay`] when the relay fails.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
     pub async fn contact_outbox_resend(
         &self,
@@ -561,6 +632,7 @@ where
         let _turn = self.wallet.contact_turn().await;
         let session = self.wallet.session()?;
         let id = NativeOutboxId(id.0);
+        let network = self.wallet.config().network;
         let payload = self
             .contact_work(move |ports, _| {
                 let now = ports.clock.now();
@@ -598,9 +670,19 @@ where
                     if outbox::spent_back(repos, stored.entry.payment_id)? {
                         return Ok(None);
                     }
+                    // Refused before the row is written, so a delivered answer stays delivered.
+                    if outbox::answers_invoice(&stored.entry)
+                        && payment_past_cutoff(repos, network, stored.entry.payment_id)?
+                    {
+                        return Ok(None);
+                    }
                     let entry = &mut stored.entry;
                     entry.route_value = route.to_owned();
-                    entry.state = OutboxState::Queued;
+                    // One that was posted, or may have been, stays so when this post does not go.
+                    entry.state = match entry.state {
+                        OutboxState::Queued | OutboxState::Failed => OutboxState::Queued,
+                        OutboxState::Uncertain | OutboxState::Posted => OutboxState::Uncertain,
+                    };
                     entry.next_at = now;
                     // The user asked for it: the day it may take starts now.
                     entry.created_at = now;
@@ -612,7 +694,7 @@ where
             .await?
             .ok_or(ContactError::UnknownTransaction)?;
         let (tried, failure) = self
-            .outbox_deliver(&link_carrier(relays), id, false)
+            .outbox_deliver(&link_carrier(relays), id, Cause::Asked)
             .await?;
         if !tried.iter().any(|post| post.state == OutboxState::Posted) {
             return Err(failure.unwrap_or(ContactError::UnknownTransaction));
@@ -648,6 +730,47 @@ where
             })?)
         })
         .await
+    }
+
+    /// Posts the payment `payment_id` this call stored for a contact, when relays may be reached,
+    /// then runs the outbox for what else is due. A payment not taken stays stored as not
+    /// delivered, and only the user sends it again.
+    pub(crate) async fn deliver_payment(&self, relays: &ContactRelays, payment_id: Uuid) {
+        if check_online(relays).is_err() {
+            return;
+        }
+        if let Err(error) = self.post_payment(relays, payment_id).await {
+            warn!(error = %ErrorChain(&error), "stored payment not posted to its contact");
+        }
+        self.deliver_soon(relays).await;
+    }
+
+    async fn post_payment(
+        &self,
+        relays: &ContactRelays,
+        payment_id: Uuid,
+    ) -> Result<(), ContactError> {
+        let _turn = self.wallet.contact_turn().await;
+        let session = self.wallet.session()?;
+        let row = self
+            .contact_work(move |_, _| {
+                Ok(session.store.read(|repos| {
+                    Ok::<_, StoreError>(
+                        repos
+                            .native_outbox_of(payment_id)?
+                            .into_iter()
+                            .filter(|row| waiting(row.entry.state) && outbox::pays(&row.entry))
+                            .map(|row| row.id)
+                            .max(),
+                    )
+                })?)
+            })
+            .await?;
+        if let Some(id) = row {
+            self.outbox_deliver(&link_carrier(relays), id, Cause::Made)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The payments the outbox holds marked stuck, sent to or from a contact or over epic1,
@@ -714,7 +837,7 @@ where
                         .posted_at
                         .and_then(|at| at.checked_add(NOT_POSTED_AFTER).ok())
                         .is_some_and(|end| end <= now);
-                    let state = shown(entry.state);
+                    let state = shown(entry);
                     views.push(OutboxView {
                         id: ContactOutboxId(stored.id.0),
                         contact_id,

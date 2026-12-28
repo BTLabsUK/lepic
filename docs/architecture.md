@@ -218,10 +218,9 @@ not know. While the session is online and before its cutoff, `Wallet::refresh` p
 finalized transaction again 1, 2, 4, 8 and 16 blocks after its first five pushes and then every
 30 blocks, and a posted one that neither the pool nor the chain holds 10 blocks after the node
 last took it. The first push that finds the node unreachable ends them for that refresh. A
-finalized send expires at its cutoff only when every recorded push was refused by the node's
-pool and neither the pool nor the chain holds its kernel; with no push recorded, or with one
-accepted or unreachable, it stays open. `TransactionDetails::expired_reason` then reads
-`RejectedByNode`.
+finalized or posted send never expires at its cutoff, whatever its pushes brought, since it can
+still be mined: its inputs stay locked until it is mined, or until `Wallet::recover` spends them
+back to this wallet. A paid invoice is held the same way on the payer's side.
 
 **Invoice** (I1 → I2 → I3). `Wallet::issue_invoice` creates I1 for the payer.
 `Wallet::pay_invoice` adds the payer's inputs and signature (I2). `Wallet::finalize_invoice`
@@ -277,13 +276,16 @@ at a time, under the contact engine's turn, over the carrier for an Epicbox rout
 `http` route and the host's Tor for a `tor` route. A post that was not sent or was refused moves the
 payment to its next route; one sent and not answered is posted again on the same route with the
 same bytes, after a back-off, until a day passes or the payment's cutoff; only a caller's
-`next_route` moves it on. A row posted to up to 3 usable relays keeps one copy per mailbox that took it, taken,
-owed or owing a cancel: the row is posted once one mailbox took it, the owed copies are posted
-again on the same back-off until the payment is answered or ends, and the cancel of an answered
-payment goes to the mailboxes that took a copy, again on the back-off while the payment is open.
-The first post is made in the call that made the row. Every later one reads the tip the wallet
-confirmed and waits while there is none, and nothing is posted at or past the cutoff. The
-collect runs the due rows.
+`next_route` moves it on. A post that pays (the first slate of a send, the signed answer to an
+invoice) is the exception: its routes are tried in the call that made it, or that the user asked
+for, and it is never posted again by itself, so it reads failed or uncertain and stuck at once. A
+row posted to up to 3 usable relays keeps one copy per mailbox that took it, taken, owed or owing a
+cancel: the row is posted once one mailbox took it, the owed copies are posted again on the same
+back-off until the payment is answered or ends (a post that pays owes none), and the cancel of an
+answered payment goes to the mailboxes that took a copy, again on the back-off while the payment is
+open. The first post is made in the call that made the row. Every later one reads the tip the wallet
+confirmed and waits while there is none, and nothing is posted at or past the cutoff. The collect
+runs the due rows.
 
 **Boosts and the service API.** `lepic serve` holds one wallet open and answers `/api/v1` for a
 service that takes payments (see the [API guide](api/README.md)). A client can ask for a boost, a

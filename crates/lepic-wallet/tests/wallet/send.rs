@@ -29,7 +29,7 @@ use lepic_transport::file::FILE;
 use lepic_transport::method::Method;
 use lepic_transport::policy::FormatPolicy;
 use lepic_transport::transport::{
-    BoxFuture, Destination, Location, Outbound, PostedSize, Transport, TransportId,
+    BoxFuture, Destination, Location, Outbound, PostedSize, RelayTxId, Transport, TransportId,
 };
 use lepic_wallet::WalletError;
 use lepic_wallet::selection::{SelectionError, SelectionStrategy};
@@ -426,6 +426,44 @@ fn a_send_never_pays_more_than_its_maximum_fee() {
     assert_eq!(sent.fee, estimate.fee);
 }
 
+both_stores!(a_send_costs_what_its_estimate_said);
+fn a_send_costs_what_its_estimate_said() {
+    for strategy in [SelectionStrategy::Smallest, SelectionStrategy::All] {
+        for change_outputs in [1, 2, 10] {
+            let sender = Sender::new();
+            sender.fund(1, FUNDING);
+            let asked = SendRequest {
+                strategy,
+                change_outputs: change_outputs.try_into().unwrap(),
+                ..request(AMOUNT)
+            };
+            let estimate = sender
+                .harness
+                .block_on(
+                    sender
+                        .wallet
+                        .estimate_fee(asked.amount, asked.selection_options()),
+                )
+                .unwrap();
+            assert_eq!(estimate.change.len(), change_outputs);
+
+            let sent = sender
+                .harness
+                .block_on(sender.wallet.send(
+                    &sender.harness.method(),
+                    SendRequest {
+                        max_fee: Some(estimate.fee),
+                        ..asked
+                    },
+                    to(PEER),
+                ))
+                .unwrap();
+
+            assert_eq!(sent.fee, estimate.fee, "{strategy:?} {change_outputs}");
+        }
+    }
+}
+
 both_stores!(refuses_a_send_the_outputs_cannot_cover_before_storing_anything);
 fn refuses_a_send_the_outputs_cannot_cover_before_storing_anything() {
     let sender = Sender::new();
@@ -499,6 +537,7 @@ fn a_failed_delivery_leaves_the_transaction_waiting_and_resend_delivers_it() {
     let SendError::Undelivered {
         tx_id,
         slate_id,
+        signed: false,
         source: TransportError::UnknownDestination { .. },
     } = error
     else {
@@ -770,6 +809,91 @@ fn inputs_are_locked_and_the_s1_stored_before_the_transport_is_called() {
             outbox_pending: 1,
         })
     );
+}
+
+/// Locks the sender's wallet while a slate goes out: before it is delivered, as it asks for a
+/// relay transaction id, or once it was taken.
+struct Locking {
+    sender: Arc<Sender>,
+    before: bool,
+}
+
+const LOCKING: TransportId = TransportId::new("locking");
+
+impl Transport for Locking {
+    fn id(&self) -> TransportId {
+        LOCKING
+    }
+
+    fn policy(&self) -> &dyn FormatPolicy {
+        &lepic_transport::file::FilePolicy
+    }
+
+    fn outbound(&self) -> Option<&dyn Outbound> {
+        Some(self)
+    }
+}
+
+impl Method for Locking {}
+
+impl Outbound for Locking {
+    fn new_relay_txid(&self) -> Result<Option<RelayTxId>, TransportError> {
+        if self.before {
+            self.sender.wallet.lock();
+        }
+        Ok(Some(RelayTxId::new("relay-tx".to_owned())))
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _: &'a Destination,
+        _: &'a WireSlate,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        if !self.before {
+            self.sender.wallet.lock();
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Sends over [`Locking`], which locks the wallet before or after the slate is taken.
+fn send_while_locking(before: bool) -> (Arc<Sender>, Result<SentSlate, SendError>) {
+    let sender = Arc::new(Sender::new());
+    let method: Arc<dyn Method> = Arc::new(Locking {
+        sender: Arc::clone(&sender),
+        before,
+    });
+    let sent = sender
+        .harness
+        .block_on(sender.wallet.send(&method, request(AMOUNT), to(PEER)));
+    (sender, sent)
+}
+
+both_stores!(a_send_the_locked_wallet_interrupts_names_its_stored_transaction);
+fn a_send_the_locked_wallet_interrupts_names_its_stored_transaction() {
+    let (sender, sent) = send_while_locking(true);
+
+    let stored = sender.transactions();
+    assert_eq!(stored.len(), 1);
+    let error = sent.unwrap_err();
+    let SendError::Interrupted {
+        tx_id,
+        source: WalletError::Locked,
+        ..
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(tx_id, stored[0].id);
+}
+
+both_stores!(a_delivered_send_is_returned_though_its_delivery_cannot_be_recorded);
+fn a_delivered_send_is_returned_though_its_delivery_cannot_be_recorded() {
+    let (sender, sent) = send_while_locking(false);
+
+    let stored = sender.transactions();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(sent.unwrap().tx_id, stored[0].id);
 }
 
 /// A method that delivers everything and measures a post as its text, with `limit` the most

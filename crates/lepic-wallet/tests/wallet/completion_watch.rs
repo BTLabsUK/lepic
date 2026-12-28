@@ -27,7 +27,9 @@ use lepic_node::mock::{ChainOutput, MockFailure};
 use lepic_node::{LocatedKernel, NodeError, Propagation, RejectionKind};
 use lepic_primitives::amount::{Amount, Height};
 use lepic_primitives::crypto_ser::BlindingFactor;
-use lepic_primitives::output::OutputFeatures;
+use lepic_primitives::input::Input;
+use lepic_primitives::kernel::TxKernel;
+use lepic_primitives::output::{Output, OutputFeatures};
 use lepic_primitives::params::Network;
 use lepic_primitives::ser::ProtocolVersion;
 use lepic_primitives::tx::{Transaction, TransactionBody};
@@ -283,18 +285,26 @@ impl Payment {
     /// and kernel are on chain.
     fn mined_at(&self, height: u64) {
         let posted = self.posted();
+        self.mine(
+            posted.inputs(),
+            posted.outputs(),
+            posted.kernels()[0],
+            height,
+        );
+    }
+
+    fn mine(&self, inputs: &[Input], outputs: &[Output], kernel: TxKernel, height: u64) {
         self.node().update_chain(|chain| {
             chain.pool.clear();
             for output in &mut chain.outputs {
-                if posted
-                    .inputs()
+                if inputs
                     .iter()
                     .any(|input| input.commitment == output.commitment)
                 {
                     output.spent = true;
                 }
             }
-            for (position, output) in posted.outputs().iter().enumerate() {
+            for (position, output) in outputs.iter().enumerate() {
                 crate::support::mine_output(
                     chain,
                     ChainOutput {
@@ -308,7 +318,7 @@ impl Payment {
                 );
             }
             chain.kernels.push(LocatedKernel {
-                kernel: posted.kernels()[0],
+                kernel,
                 height: Height::new(height),
                 mmr_index: 9,
             });
@@ -527,13 +537,7 @@ fn a_sender_cancel_of_a_finalized_send_keeps_a_watch_that_restores_its_change() 
             s3.bytes,
         ))
         .unwrap();
-    payment.node().update_chain(|chain| {
-        chain.kernels.push(LocatedKernel {
-            kernel: s3.kernel().unwrap(),
-            height: Height::new(TIP + 1),
-            mmr_index: 9,
-        });
-    });
+    payment.mine(s3.inputs(), s3.outputs(), s3.kernel().unwrap(), TIP + 1);
     payment.chain_reaches(TIP + 1);
     payment.sender.refresh();
 

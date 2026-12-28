@@ -9,13 +9,20 @@
 //!
 //! - taken: posted;
 //! - not sent, or refused with a time to come back: failed, and the next route at once; on the
-//!   last route, queued again later;
+//!   last route, queued again later, or failed for a row that pays;
 //! - refused, or an address or envelope not taken: failed, and the next route at once;
-//! - sent and not answered: uncertain, and the same bytes again on the same route later.
+//! - sent and not answered: uncertain, and the same bytes again on the same route later, or
+//!   left so for a row that pays.
 //!
-//! A payment's row ends failed once the chain reached its cutoff height; one with no cutoff
-//! once it is as old as a mailbox keeps a post ([`RELAY_RETENTION`]). Any other row ends
-//! failed once it is [`OUTBOX_STUCK_AFTER`] old. A payment no route took within
+//! A row that pays ([`pays`]: a new send, or the signed answer to an invoice) is posted only in
+//! the call the user made, over the routes and mailboxes that call reaches. A due run never
+//! posts it, whatever state it was left in; the user sends it again.
+//!
+//! A payment's row ends failed once the chain reached its cutoff height, an answer to an
+//! invoice at the cutoff of its payment. A row that pays has no other end: its age never stops
+//! the user from sending it. An answer to a send with no cutoff ends once it is as old as a
+//! mailbox keeps a post ([`RELAY_RETENTION`]). Any other row ends
+//! failed once it is [`OUTBOX_STUCK_AFTER`] old. An answer no route took within
 //! [`OUTBOX_STUCK_AFTER`] of its newest row is marked stuck ([`stuck_mark`]) and still tried.
 //! Nothing moves on from an uncertain row but the host, by asking for the next route: the
 //! first post may have arrived.
@@ -27,8 +34,9 @@
 //!   was set from that tip, so it cannot have passed within the call. A restored wallet that
 //!   pays before its first refresh posts at once.
 //! - Every later post (a due run, the next route, a post again) reads the wallet's confirmed
-//!   tip. Nothing is posted at or past the cutoff, and a row with a cutoff stays as it is while
-//!   the wallet has confirmed no tip.
+//!   tip, and nothing is posted at or past the cutoff. While the wallet has confirmed no tip, a
+//!   post the user asked for asks the node for it and fails when the node does not answer; a
+//!   due run leaves a row with a cutoff as it is.
 
 use std::time::Duration;
 
@@ -53,6 +61,7 @@ use lepic_store::{
     WalletStore,
 };
 use lepic_wallet::event::{DeliveryNews, Event, OutboxNews};
+use lepic_wallet::invoice::payment_past_cutoff;
 use lepic_wallet::namespace::PostRole;
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 use sha2::Sha256;
@@ -303,7 +312,8 @@ fn settle_mail(
 }
 
 /// Stores the payment's delivery state from `rows`, its rows as written: posted when any row
-/// is posted, as the payment's news says, else the state of its newest row; with `reason` when
+/// is posted, as the payment's news says, else uncertain when any row that [`pays`] is, as it
+/// may have arrived, else the state of its newest row; with `reason` when
 /// that row is the one just written, else the reason stored before. A posted row has no
 /// reason. A post of no transaction has no delivery state, and a notice counts for none.
 fn put_delivery_with(
@@ -316,6 +326,8 @@ fn put_delivery_with(
     let rows = || rows.iter().filter(|row| !row.entry.notice);
     let state = if rows().any(|row| row.entry.state == OutboxState::Posted) {
         Some(OutboxState::Posted)
+    } else if rows().any(|row| row.entry.state == OutboxState::Uncertain && pays(&row.entry)) {
+        Some(OutboxState::Uncertain)
     } else {
         rows().max_by_key(|row| row.id).map(|row| row.entry.state)
     };
@@ -335,6 +347,17 @@ fn put_delivery_with(
     })
 }
 
+/// Why a row is posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// This call stored the row: an unknown tip does not hold its posts (see the module notes).
+    Made,
+    /// The user asked for the post of a stored row.
+    Asked,
+    /// A run posts what is due. It never posts a row that [`pays`].
+    Due,
+}
+
 /// Whether a due row is posted now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -349,10 +372,13 @@ pub(crate) enum Gate {
 pub(crate) enum Ending {
     #[error("the chain reached the payment's cutoff height")]
     Cutoff,
+    /// An answer to an invoice whose earlier post had no clear outcome.
+    #[error("the chain reached the payment's cutoff height; the answer may have arrived")]
+    CutoffUncertain,
     /// A row of no payment.
     #[error("no route took the post within a day")]
     Stuck,
-    /// A payment's row of no cutoff.
+    /// An answer to a send, of no cutoff.
     #[error("no route took the post in the 7 days a mailbox keeps one")]
     Outlived,
 }
@@ -368,6 +394,7 @@ pub(crate) fn gate(
     // A payment's row with a cutoff is tried until the cutoff, however long that is.
     let life = match (payment(entry), entry.cutoff_height) {
         (true, Some(_)) => None,
+        (true, None) if pays(entry) => None,
         (true, None) => Some((RELAY_RETENTION, Ending::Outlived)),
         (false, _) => Some((OUTBOX_STUCK_AFTER, Ending::Stuck)),
     };
@@ -388,14 +415,63 @@ pub(crate) fn gate(
     }
 }
 
+/// What [`gate`] says of the row `entry`, which also ends at the cutoff of the invoice payment
+/// it answers with: `past_cutoff` is [`payment_past_cutoff`] of it. Such a row carries no cutoff
+/// of its own, and its payment stays open past it.
+fn answer_gate(
+    entry: &NativeOutboxEntry,
+    past_cutoff: bool,
+    now: Timestamp,
+    tip: Option<Height>,
+    made_now: bool,
+) -> Gate {
+    match gate(entry, now, tip, made_now) {
+        Gate::Post if past_cutoff && answers_invoice(entry) => {
+            Gate::End(if entry.state == OutboxState::Uncertain {
+                Ending::CutoffUncertain
+            } else {
+                Ending::Cutoff
+            })
+        }
+        gate => gate,
+    }
+}
+
+/// Whether `entry` carries the signed answer to an invoice, which nobody is handed past its
+/// payment's cutoff.
+pub(crate) fn answers_invoice(entry: &NativeOutboxEntry) -> bool {
+    entry.stage == Some(SlateStage::Invoice2) && !entry.notice
+}
+
 /// Whether `entry` carries a payment's slate, not a notice or other mail.
 pub(crate) fn payment(entry: &NativeOutboxEntry) -> bool {
     entry.stage.is_some() && !entry.notice
 }
 
+/// Whether `entry` pays: it carries a new send, or the signed answer to an invoice. Such a row
+/// is posted only when the user asks (see the module notes).
+pub(crate) fn pays(entry: &NativeOutboxEntry) -> bool {
+    !entry.notice
+        && matches!(
+            entry.stage,
+            Some(SlateStage::Standard1 | SlateStage::Invoice2)
+        )
+        && !contact_message(entry)
+}
+
+/// Whether `entry` carries a contact's message, a card or a check: its row is kept under the
+/// contact's own id, with the stage of a send.
+fn contact_message(entry: &NativeOutboxEntry) -> bool {
+    matches!(
+        Sender::parse(&entry.from_ref),
+        Some(Sender::Contact(contact_id) | Sender::ContactOldSalt(contact_id))
+            if contact_id.0 == *entry.payment_id.as_bytes()
+    )
+}
+
 /// When the payment of `rows`, its rows, is marked stuck: [`OUTBOX_STUCK_AFTER`] after its
-/// newest payment row was stored. `None` once a route took it, and for no payment row. The
-/// mark changes nothing: the outbox tries the payment until its row ends.
+/// newest payment row was stored, or at once for a row that [`pays`], which nothing posts
+/// later. `None` once a route took it, and for no payment row. The mark changes nothing.
 pub(crate) fn stuck_mark(rows: &[StoredNativeOutbox]) -> Option<Timestamp> {
     let rows = rows.iter().filter(|row| payment(&row.entry));
     if rows
@@ -404,13 +480,16 @@ pub(crate) fn stuck_mark(rows: &[StoredNativeOutbox]) -> Option<Timestamp> {
     {
         return None;
     }
-    let newest = rows.max_by_key(|row| row.id)?;
-    newest.entry.created_at.checked_add(OUTBOX_STUCK_AFTER).ok()
+    let newest = &rows.max_by_key(|row| row.id)?.entry;
+    if pays(newest) {
+        return Some(newest.created_at);
+    }
+    newest.created_at.checked_add(OUTBOX_STUCK_AFTER).ok()
 }
 
 /// Whether the payment of `rows` crossed its stuck mark between `last`, when its delivery
 /// state was stored before, and `now` (it is marked once per mark), and whether it had crossed
-/// it by `last`.
+/// it by `last`. A payment whose row [`pays`] crosses none: its post says at once how it went.
 fn crossed_mark(
     rows: &[StoredNativeOutbox],
     last: Option<Timestamp>,
@@ -419,6 +498,9 @@ fn crossed_mark(
     let (Some(mark), Some(last)) = (stuck_mark(rows), last) else {
         return (false, false);
     };
+    if rows.iter().any(|row| pays(&row.entry)) {
+        return (false, false);
+    }
     (last < mark && mark <= now, mark <= last)
 }
 
@@ -493,8 +575,10 @@ pub(crate) fn settle(
             entry.state = OutboxState::Uncertain;
             entry.next_at = backoff(entry.attempts, None);
         }
+        // The post before may have arrived, which this one does not change.
+        Outcome::Unsent { .. } | Outcome::Refused if was_uncertain && pays(&entry) => {}
         // An uncertain row stays on its route: the post before may have arrived.
-        Outcome::Unsent { wait } if was_uncertain || !has_next => {
+        Outcome::Unsent { wait } if was_uncertain || (!has_next && !pays(&entry)) => {
             entry.next_at = backoff(entry.attempts, wait);
         }
         Outcome::Unsent { .. } | Outcome::Refused => {
@@ -798,6 +882,8 @@ struct Due {
     routes: Vec<RouteEntry>,
     /// What the payment's transaction makes of the row.
     by_tx: ByTx,
+    /// The row answers an invoice whose payment is past its cutoff.
+    past_cutoff: bool,
     now: Timestamp,
 }
 
@@ -826,7 +912,8 @@ impl PostedRow {
 }
 
 /// The copies a post to a key's mailbox on the relays of the list leaves: one taken on each
-/// relay of `took`, and one owed to each of `missed`, posted there again on the back-off.
+/// relay of `took`, and one owed to each of `missed`, posted there again on the back-off. A row
+/// that [`pays`] owes none.
 fn copies_of(took: &[String], missed: &[Missed], now: Timestamp) -> Vec<OutboxCopy> {
     let taken = took.iter().map(|mailbox| OutboxCopy {
         mailbox: mailbox.clone(),
@@ -864,6 +951,8 @@ struct DueCopy {
     copy: StoredOutboxCopy,
     stored: StoredNativeOutbox,
     by_tx: ByTx,
+    /// The row answers an invoice whose payment is past its cutoff.
+    past_cutoff: bool,
 }
 
 /// What a try leaves of a copy.
@@ -945,7 +1034,7 @@ fn by_tx(
 
 /// Whether the user started spending the payment `payment_id` back: its outgoing transaction
 /// has a recovery. From then on this wallet hands the payment to nobody. A recovery that
-/// failed leaves it so: the payment holds its coins until it expires or a new recovery ends
+/// failed leaves it so: the payment holds its coins until it is mined or a new recovery ends
 /// it, and a recovery that is done cancelled it.
 pub(crate) fn spent_back(repos: &dyn Repositories, payment_id: Uuid) -> Result<bool, StoreError> {
     let Some(payment) = repos.transaction_by_slate(payment_id, TxDirection::Outgoing)? else {
@@ -972,28 +1061,28 @@ where
 {
     /// Posts the row `id` when it is queued or uncertain, and the routes that follow it while
     /// a post fails where nothing reached. Returns each post made and the error of the last
-    /// post when it did not go. `made_now` says the caller stored the row in this call: an
-    /// unknown tip does not hold its posts (see the module notes). The caller holds the
-    /// contact turn.
+    /// post when it did not go. `cause` is why it is posted (see [`Cause`]). The caller holds
+    /// the contact turn.
     pub(crate) async fn outbox_deliver(
         &self,
         carrier: &Carrier,
         id: NativeOutboxId,
-        made_now: bool,
+        cause: Cause,
     ) -> Result<(Vec<Tried>, Option<ContactError>), ContactError> {
         let mut tried = Vec::new();
         let mut failure = None;
         let mut next = Some(id);
         while let Some(id) = next.take() {
             next = self
-                .outbox_post(carrier, id, made_now, &mut tried, &mut failure)
+                .outbox_post(carrier, id, cause, &mut tried, &mut failure)
                 .await?;
         }
         Ok((tried, failure))
     }
 
     /// Posts every row that is due, or with `all` every queued and uncertain row, due or
-    /// not, then the copies owed to relays that missed a post or owed a cancel. A row whose
+    /// not, then the copies owed to relays that missed a post or owed a cancel. A row that
+    /// [`pays`] is ended when its payment did, and not posted. A row whose
     /// post fails is stored so and the run goes on. Returns each post of a row made. The
     /// caller holds the contact turn.
     pub(crate) async fn outbox_due(
@@ -1016,7 +1105,7 @@ where
             .await?;
         let mut tried = Vec::new();
         for stored in due {
-            tried.extend(self.outbox_deliver(carrier, stored.id, false).await?.0);
+            tried.extend(self.outbox_deliver(carrier, stored.id, Cause::Due).await?.0);
         }
         self.outbox_copies_due(carrier, all).await?;
         if !tried.is_empty() {
@@ -1026,38 +1115,47 @@ where
     }
 
     /// Queues the envelope of `payment_id`'s newest row for the route that follows the routes
-    /// it tried, and posts it. Once every route was tried and the payment is past its stuck
-    /// mark ([`stuck_mark`]), the newest row's route is posted again: a row still waiting
-    /// there is made due now, and one that ended is queued again on it. The caller holds the
-    /// contact turn.
+    /// it tried, and posts it; a row never posted is posted on its own route. Once every route
+    /// was tried and none took the payment, the newest row's route is posted again: a row still
+    /// waiting there is posted now, and one that ended is queued again on it. The caller holds
+    /// the contact turn.
     pub(crate) async fn outbox_next_route(
         &self,
         carrier: &Carrier,
         payment_id: Uuid,
     ) -> Result<Vec<Tried>, NextRouteError> {
         let session = self.wallet.session()?;
+        let network = self.wallet.config().network;
         let tip = self.wallet.confirmed_tip()?.map(|tip| tip.height);
         let id = self
             .contact_work(move |ports, _| {
                 let now = ports.clock.now();
                 Ok(session.store.write(|repos| {
-                    let rows = repos.native_outbox_of(payment_id)?;
+                    let mut rows = repos.native_outbox_of(payment_id)?;
+                    // A notice of the payment is not the payment.
+                    rows.retain(|row| payment(&row.entry));
                     let Some(last) = rows.iter().max_by_key(|row| row.id) else {
                         return Ok(Err(NextRouteError::NotOpen));
                     };
                     if !open(repos, payment_id)? {
                         return Ok(Err(NextRouteError::NotOpen));
                     }
-                    if past_cutoff(&last.entry, tip) {
+                    if past_cutoff(&last.entry, tip)
+                        || payment_past_cutoff(repos, network, payment_id)?
+                    {
                         return Ok(Err(NextRouteError::PastCutoff));
                     }
                     let Some(route) = route_of(&last.entry) else {
                         return Ok(Err(NextRouteError::NoMoreRoutes));
                     };
                     let routes = routes_of(repos, last, &route)?;
+                    // A row no post was made of, as when the app was closed during the call that
+                    // stored it, still has its own route to try.
+                    let unposted =
+                        last.entry.state == OutboxState::Queued && last.entry.attempts == 0;
                     let next = match next_route(&rows, &last.entry.envelope, &routes) {
-                        Some(next) => next,
-                        None if stuck_mark(&rows).is_some_and(|mark| mark <= now) => {
+                        Some(next) if !unposted => next,
+                        _ if unposted || stuck_mark(&rows).is_some() => {
                             if waiting(last.entry.state) {
                                 let mut entry = last.entry.clone();
                                 entry.next_at = now;
@@ -1066,7 +1164,7 @@ where
                             }
                             &route
                         }
-                        None => return Ok(Err(NextRouteError::NoMoreRoutes)),
+                        _ => return Ok(Err(NextRouteError::NoMoreRoutes)),
                     };
                     let mut entry = follow(&last.entry, next, now);
                     // The host asked for it: the day it may take starts now.
@@ -1077,7 +1175,7 @@ where
                 })?)
             })
             .await??;
-        Ok(self.outbox_deliver(carrier, id, false).await?.0)
+        Ok(self.outbox_deliver(carrier, id, Cause::Asked).await?.0)
     }
 
     /// Posts `owed` now, as the user asked: its newest row of the same sender and bytes when
@@ -1120,7 +1218,7 @@ where
             })
             .await?;
         let (tried, failure) = self
-            .outbox_deliver(&link_carrier(relays), id, false)
+            .outbox_deliver(&link_carrier(relays), id, Cause::Asked)
             .await?;
         if tried.iter().any(|tried| tried.state == OutboxState::Posted) {
             return Ok(());
@@ -1139,11 +1237,12 @@ where
         &self,
         carrier: &Carrier,
         id: NativeOutboxId,
-        made_now: bool,
+        cause: Cause,
         tried: &mut Vec<Tried>,
         failure: &mut Option<ContactError>,
     ) -> Result<Option<NativeOutboxId>, ContactError> {
         let session = self.wallet.session()?;
+        let network = self.wallet.config().network;
         let tip = self.wallet.confirmed_tip()?.map(|tip| tip.height);
         let due = {
             let session = std::sync::Arc::clone(&session);
@@ -1162,6 +1261,7 @@ where
                     let sender = Sender::parse(&stored.entry.from_ref);
                     Ok(Some(Due {
                         by_tx: by_tx(repos, sender, &stored.entry)?,
+                        past_cutoff: payment_past_cutoff(repos, network, stored.entry.payment_id)?,
                         sender,
                         route,
                         stored,
@@ -1180,6 +1280,7 @@ where
             rows,
             routes,
             by_tx,
+            past_cutoff,
             now,
         }) = due
         else {
@@ -1211,7 +1312,13 @@ where
                 .outbox_store(stored, None, settled, None, Some(reason), tried)
                 .await;
         };
-        let ending = match gate(&stored.entry, now, tip, made_now) {
+        let tip = if tip.is_none() && cause == Cause::Asked && stored.entry.cutoff_height.is_some()
+        {
+            Some(self.wallet.cutoff_tip().await?)
+        } else {
+            tip
+        };
+        let ending = match answer_gate(&stored.entry, past_cutoff, now, tip, cause == Cause::Made) {
             Gate::Wait => return Ok(None),
             Gate::Post => None,
             Gate::End(ending) => Some(ending),
@@ -1233,6 +1340,9 @@ where
                     tried,
                 )
                 .await;
+        }
+        if cause == Cause::Due && pays(&stored.entry) {
+            return Ok(None);
         }
         let mut named = None;
         let result = match self
@@ -1316,7 +1426,7 @@ where
             None => settle(stored.entry.clone(), outcome, next.is_some(), now),
         };
         let copies = if settled.entry.state == OutboxState::Posted {
-            copies_of(&took, &missed, now)
+            copies_of(&took, if pays(&stored.entry) { &[] } else { &missed }, now)
         } else {
             Vec::new()
         };
@@ -1464,6 +1574,7 @@ where
     /// copy. The caller holds the contact turn.
     async fn outbox_copies_due(&self, carrier: &Carrier, all: bool) -> Result<(), ContactError> {
         let session = self.wallet.session()?;
+        let network = self.wallet.config().network;
         let tip = self.wallet.confirmed_tip()?.map(|tip| tip.height);
         let (due, now) = self
             .contact_work(move |ports, _| {
@@ -1481,10 +1592,13 @@ where
                         };
                         let sender = Sender::parse(&stored.entry.from_ref);
                         let by_tx = by_tx(repos, sender, &stored.entry)?;
+                        let past_cutoff =
+                            payment_past_cutoff(repos, network, stored.entry.payment_id)?;
                         due.push(DueCopy {
                             copy,
                             stored,
                             by_tx,
+                            past_cutoff,
                         });
                     }
                     Ok::<_, StoreError>((due, now))
@@ -1506,7 +1620,8 @@ where
     }
 
     /// Posts the owed copy `due` to its relay, and returns what that leaves of it. A copy of a
-    /// row no longer posted, or of a payment that no longer owes the post, is deleted.
+    /// row no longer posted, or of a payment that no longer owes the post, is deleted, as is one
+    /// of a row that [`pays`], which an earlier release stored.
     async fn post_owed_copy(
         &self,
         carrier: &Carrier,
@@ -1517,13 +1632,13 @@ where
         let id = due.copy.id;
         let copy = &due.copy.copy;
         let entry = &due.stored.entry;
-        if entry.state != OutboxState::Posted || due.by_tx != ByTx::Owed {
+        if entry.state != OutboxState::Posted || due.by_tx != ByTx::Owed || pays(entry) {
             return CopyAfter::Delete;
         }
         let (Some(sender), Some(route)) = (Sender::parse(&entry.from_ref), route_of(entry)) else {
             return CopyAfter::Delete;
         };
-        match gate(entry, now, tip, false) {
+        match answer_gate(entry, due.past_cutoff, now, tip, false) {
             Gate::Post => {}
             Gate::Wait => return CopyAfter::Same,
             Gate::End(_) => return CopyAfter::Delete,
@@ -2187,8 +2302,8 @@ mod tests {
 
     use super::{
         Ending, Gate, Missed, Outcome, RELAY_RETENTION, Sender, clip, contact_error, copies_of,
-        crossed_mark, gate, next_route, outcome, post_txid, put_delivery, reason, retried, settle,
-        stuck_mark,
+        crossed_mark, gate, next_route, outcome, pays, post_txid, put_delivery, reason, retried,
+        settle, stuck_mark,
     };
     use crate::ContactError;
     use crate::delivery::epicbox::{
@@ -2223,6 +2338,35 @@ mod tests {
             notice: false,
             created_at: at(0),
             posted_at: None,
+        }
+    }
+
+    /// A send and the signed answer to an invoice pay, to a contact as to an address; an answer,
+    /// a notice and a card for a contact, which carries a send's stage, do not.
+    #[test]
+    fn only_a_send_and_a_signed_invoice_answer_pay() {
+        let contact = lepic_store::ContactId([9; lepic_store::CONTACT_ID_LEN]);
+        let row = |sender: Sender, id, stage| NativeOutboxEntry {
+            payment_id: id,
+            from_ref: sender.from_ref(),
+            stage: Some(stage),
+            ..entry(&route(MethodId::Epicbox, "key"))
+        };
+        let slate = Uuid::from_u128(7);
+        for sender in [Sender::Payer(AccountIndex(0)), Sender::Contact(contact)] {
+            let row = |stage| row(sender, slate, stage);
+            assert!(pays(&row(SlateStage::Standard1)));
+            assert!(pays(&row(SlateStage::Invoice2)));
+            assert!(!pays(&row(SlateStage::Standard2)));
+            assert!(!pays(&row(SlateStage::Invoice1)));
+            assert!(!pays(&NativeOutboxEntry {
+                notice: true,
+                ..row(SlateStage::Standard1)
+            }));
+        }
+        let own = Uuid::from_bytes(contact.0);
+        for sender in [Sender::Contact(contact), Sender::ContactOldSalt(contact)] {
+            assert!(!pays(&row(sender, own, SlateStage::Standard1)));
         }
     }
 
@@ -2327,8 +2471,8 @@ mod tests {
         );
     }
 
-    /// A payment's row is posted past the day, up to its cutoff; one with no cutoff up to the
-    /// time a mailbox keeps a post.
+    /// A payment's row is posted past the day, up to its cutoff. Without a cutoff, one that pays
+    /// is posted at any age, and an answer up to the time a mailbox keeps a post.
     #[test]
     fn a_payment_row_runs_past_the_day() {
         let day = i64::try_from(OUTBOX_STUCK_AFTER.as_secs()).unwrap();
@@ -2354,12 +2498,40 @@ mod tests {
             cutoff_height: None,
             ..row
         };
+        assert_eq!(gate(&open, at(kept * 2), None, false), Gate::Post);
+        let open = NativeOutboxEntry {
+            stage: Some(SlateStage::Standard2),
+            ..open
+        };
         assert_eq!(gate(&open, at(day + 3600), None, false), Gate::Post);
         assert_eq!(gate(&open, at(kept - 1), None, false), Gate::Post);
         assert_eq!(
             gate(&open, at(kept), None, false),
             Gate::End(Ending::Outlived)
         );
+    }
+
+    /// Past its payment's cutoff only the answer to an invoice ends, and one whose post had no
+    /// clear outcome does not claim that it never arrived.
+    #[test]
+    fn only_an_invoice_answer_ends_at_its_cutoff() {
+        let row = |stage, state| NativeOutboxEntry {
+            stage: Some(stage),
+            state,
+            ..entry(&route(MethodId::Epicbox, "a"))
+        };
+        let gate_of = |row: &NativeOutboxEntry| super::answer_gate(row, true, at(1), None, false);
+        let reason = |row: &NativeOutboxEntry| match gate_of(row) {
+            Gate::End(ending) => ending.to_string(),
+            other => panic!("the row did not end: {other:?}"),
+        };
+        let queued = row(SlateStage::Invoice2, OutboxState::Queued);
+        assert!(!reason(&queued).contains("may have arrived"));
+        let uncertain = row(SlateStage::Invoice2, OutboxState::Uncertain);
+        assert!(reason(&uncertain).contains("may have arrived"));
+        for other in [SlateStage::Standard1, SlateStage::Standard2] {
+            assert_eq!(gate_of(&row(other, OutboxState::Queued)), Gate::Post);
+        }
     }
 
     fn stored(id: u64, entry: NativeOutboxEntry) -> StoredNativeOutbox {
@@ -2381,32 +2553,45 @@ mod tests {
         }
     }
 
-    /// The mark falls a day after the newest row of the payment; a posted row clears it, and
-    /// a notice neither sets nor clears it.
+    /// The answer to an incoming payment, which a due run posts again.
+    fn answered(state: OutboxState, created: i64) -> NativeOutboxEntry {
+        NativeOutboxEntry {
+            stage: Some(SlateStage::Standard2),
+            ..paid(state, created)
+        }
+    }
+
+    /// The mark falls a day after the newest row of an answer, and at once for a payment of
+    /// this wallet; a posted row clears it, and a notice neither sets nor clears it.
     #[test]
     fn the_stuck_mark_follows_the_newest_payment_row() {
         let day = i64::try_from(OUTBOX_STUCK_AFTER.as_secs()).unwrap();
         let rows = [
-            stored(1, paid(OutboxState::Failed, 0)),
-            stored(2, paid(OutboxState::Queued, 600)),
+            stored(1, answered(OutboxState::Failed, 0)),
+            stored(2, answered(OutboxState::Queued, 600)),
         ];
         assert_eq!(stuck_mark(&rows), Some(at(600 + day)));
         let notice = NativeOutboxEntry {
             notice: true,
-            ..paid(OutboxState::Posted, 900)
+            ..answered(OutboxState::Posted, 900)
         };
         let with_notice = [rows[0].clone(), rows[1].clone(), stored(3, notice)];
         assert_eq!(stuck_mark(&with_notice), Some(at(600 + day)));
-        let posted = [rows[0].clone(), stored(2, paid(OutboxState::Posted, 600))];
+        let posted = [
+            rows[0].clone(),
+            stored(2, answered(OutboxState::Posted, 600)),
+        ];
         assert_eq!(stuck_mark(&posted), None);
         assert_eq!(stuck_mark(&[]), None);
+        let own = [stored(1, paid(OutboxState::Failed, 600))];
+        assert_eq!(stuck_mark(&own), Some(at(600)));
     }
 
     /// The mark is raised once: on the store that crosses it, not on a later one.
     #[test]
     fn the_stuck_mark_is_crossed_once() {
         let day = i64::try_from(OUTBOX_STUCK_AFTER.as_secs()).unwrap();
-        let rows = [stored(1, paid(OutboxState::Queued, 0))];
+        let rows = [stored(1, answered(OutboxState::Queued, 0))];
         assert_eq!(
             crossed_mark(&rows, Some(at(day - 60)), at(day - 1)),
             (false, false)
@@ -2420,6 +2605,8 @@ mod tests {
             (false, true)
         );
         assert_eq!(crossed_mark(&rows, None, at(day + 60)), (false, false));
+        let own = [stored(1, paid(OutboxState::Queued, 0))];
+        assert_eq!(crossed_mark(&own, Some(at(-1)), at(1)), (false, false));
     }
 
     /// An undelivered payment reads its reason, its next post and its mark; a delivered one
@@ -2428,12 +2615,12 @@ mod tests {
     fn a_payment_post_reads_not_delivered_with_the_reason() {
         let day = i64::try_from(OUTBOX_STUCK_AFTER.as_secs()).unwrap();
         let rows = [
-            stored(1, paid(OutboxState::Failed, 0)),
+            stored(1, answered(OutboxState::Failed, 0)),
             stored(
                 2,
                 NativeOutboxEntry {
                     next_at: at(day + 1800),
-                    ..paid(OutboxState::Queued, 60)
+                    ..answered(OutboxState::Queued, 60)
                 },
             ),
         ];
@@ -2448,19 +2635,36 @@ mod tests {
         assert_eq!(post.reason, reason);
         let early = payment_post_of(&rows, None, at(day)).unwrap();
         assert!(!early.stuck);
-        let ended = [stored(1, paid(OutboxState::Failed, 0))];
+        let ended = [stored(1, answered(OutboxState::Failed, 0))];
         let ended = payment_post_of(&ended, reason.clone(), at(day + 120)).unwrap();
         assert!(!ended.waiting && !ended.delivered && ended.stuck);
         assert_eq!(ended.next_at, None);
-        let delivered = [rows[0].clone(), stored(2, paid(OutboxState::Posted, 60))];
+        let delivered = [
+            rows[0].clone(),
+            stored(2, answered(OutboxState::Posted, 60)),
+        ];
         let delivered = payment_post_of(&delivered, reason, at(day + 120)).unwrap();
         assert!(delivered.delivered && !delivered.waiting && !delivered.stuck);
         assert_eq!((delivered.next_at, delivered.reason), (None, None));
         let notice = NativeOutboxEntry {
             notice: true,
-            ..paid(OutboxState::Queued, 0)
+            ..answered(OutboxState::Queued, 0)
         };
         assert_eq!(payment_post_of(&[stored(1, notice)], None, at(0)), None);
+    }
+
+    /// A payment of this wallet waits for the user from the moment its post did not go.
+    #[test]
+    fn a_payment_of_this_wallet_reads_no_next_post() {
+        for state in [
+            OutboxState::Queued,
+            OutboxState::Uncertain,
+            OutboxState::Failed,
+        ] {
+            let post = payment_post_of(&[stored(1, paid(state, 60))], None, at(60)).unwrap();
+            assert!(!post.delivered && !post.waiting && post.stuck, "{state:?}");
+            assert_eq!((post.stuck_at, post.next_at), (Some(at(60)), None));
+        }
     }
 
     #[test]
@@ -2542,6 +2746,30 @@ mod tests {
             at(5),
         );
         assert_eq!(later.entry.next_at, at(5 + 600));
+    }
+
+    /// Nothing posts a payment of this wallet later: not sent on its last route it fails, and
+    /// one that may have arrived stays uncertain whatever a post after it meets.
+    #[test]
+    fn a_payment_not_sent_fails_unless_it_may_have_arrived() {
+        let unsent = Outcome::Unsent { wait: None };
+        for stage in [SlateStage::Standard1, SlateStage::Invoice2] {
+            let row = NativeOutboxEntry {
+                stage: Some(stage),
+                ..paid(OutboxState::Queued, 0)
+            };
+            let last = settle(row.clone(), unsent, false, at(5));
+            assert_eq!(last.entry.state, OutboxState::Failed);
+            assert!(!last.move_on);
+
+            let first = settle(row, Outcome::Unanswered, true, at(5)).entry;
+            assert_eq!(first.state, OutboxState::Uncertain);
+            for outcome in [unsent, Outcome::Refused] {
+                let after = settle(first.clone(), outcome, true, at(40));
+                assert_eq!(after.entry.state, OutboxState::Uncertain);
+                assert!(!after.move_on);
+            }
+        }
     }
 
     #[test]

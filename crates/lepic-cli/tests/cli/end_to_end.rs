@@ -102,9 +102,10 @@ fn send_receive_and_finalize_through_files() {
     assert_eq!(reply, format!("{}.response", slate.display()));
 
     let finalized = sender.run(&host, &["tx", "finalize", &reply]).ok().json();
-    assert_eq!(keys(&finalized), ["slate_id", "state", "tx_id"]);
+    assert_eq!(keys(&finalized), ["posted", "slate_id", "state", "tx_id"]);
     assert_eq!(finalized["tx_id"], sent["tx_id"]);
     assert_eq!(finalized["state"], "posted");
+    assert_eq!(finalized["posted"], true);
     assert_eq!(host.node.pushed_transactions().len(), 1);
 
     let outgoing = transaction(&sender, &host, &sent["slate_id"]);
@@ -578,6 +579,43 @@ fn a_finalized_send_pushed_unanswered_is_not_cancelled() {
     assert_eq!(shown["state"], "finalized", "{shown}");
 }
 
+/// The relay tells the payee that a payment is cancelled, so it hears of a cancel only once
+/// this wallet cancelled the payment itself.
+#[test]
+fn a_cancel_asks_the_relay_only_after_the_wallet_cancelled() {
+    let (host, sender, receiver) = two_wallets();
+    host.relay.set_version(Some("3.1.0"));
+    let address = receiver.run(&host, &["wallet", "address"]).ok().json();
+    let address = text(&address, "address").to_owned();
+    let send = || {
+        let sent = sender
+            .run(&host, &["tx", "send", "1", "--to", &address])
+            .ok()
+            .json();
+        sent["tx_id"].to_string()
+    };
+    let open = send();
+    let cancelled = sender.run(&host, &["tx", "cancel", &open]).ok().json();
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["relay"], "cancelled", "{cancelled}");
+    assert_eq!(host.relay.received("CancelTx"), 1);
+
+    let held = send();
+    receiver.run(&host, &["epicbox", "drain"]).ok();
+    host.node.fail_every(
+        "push_transaction",
+        lepic_node::mock::MockFailure::Unreachable,
+    );
+    sender.run(&host, &["epicbox", "drain"]);
+    let shown = sender.run(&host, &["tx", "show", &held]).ok().json();
+    assert_eq!(shown["state"], "finalized", "{shown}");
+    host.clock.advance(support::PAST_STEM_WINDOW);
+
+    let refused = sender.run(&host, &["tx", "cancel", &held]);
+    assert_eq!(refused.code, 7, "{refused:?}");
+    assert_eq!(host.relay.received("CancelTx"), 1);
+}
+
 #[test]
 fn a_cancelled_send_releases_its_inputs() {
     let (host, sender, _) = two_wallets();
@@ -776,6 +814,18 @@ fn invoice_pay_from_a_file_asks_first_and_refuses_without_a_terminal() {
     assert_eq!(error["kind"], "usage", "{error}");
     assert!(text(error, "message").contains("--yes"), "{error}");
     assert!(!issuer.path("invoice.slate.response").exists());
+    let after = payer.run(&host, &["tx", "list"]).ok().json();
+    assert_eq!(after["transactions"], before["transactions"]);
+
+    // A reply that cannot be written stops the payment before any of it is stored.
+    let blocked = issuer.path("invoice.slate.response");
+    std::fs::create_dir(&blocked).unwrap();
+    let unwritable = payer.run(
+        &host,
+        &["invoice", "pay", invoice.to_str().unwrap(), "3", "--yes"],
+    );
+    assert_ne!(unwritable.code, 0, "{unwritable:?}");
+    std::fs::remove_dir(&blocked).unwrap();
     let after = payer.run(&host, &["tx", "list"]).ok().json();
     assert_eq!(after["transactions"], before["transactions"]);
 

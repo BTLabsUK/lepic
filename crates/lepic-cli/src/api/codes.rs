@@ -53,7 +53,7 @@ pub(crate) struct Classified {
 
 /// The size of the slate of a payment refused as longer than the relay takes.
 pub(crate) fn slate_size(error: &CliError) -> Option<SlateSize> {
-    let (CliError::Send(send) | CliError::Contact(ContactError::Send(send))) = error else {
+    let CliError::Send(send) = error else {
         return None;
     };
     match *send {
@@ -178,7 +178,9 @@ fn fine(error: &CliError) -> Option<&'static str> {
         CliError::Wallet(error) => engine(error),
         CliError::Send(error) => send(error),
         CliError::Receive(error) => receive(error),
-        CliError::Finalize(error) => finalize(error),
+        CliError::Finalize(error) | CliError::AnswerNotFinalized { source: error, .. } => {
+            finalize(error)
+        }
         CliError::Invoice(error) => invoice(error),
         CliError::Inbox(error) => inbox(error),
         CliError::Refresh(RefreshError::Wallet(error))
@@ -190,7 +192,9 @@ fn fine(error: &CliError) -> Option<&'static str> {
         CliError::Contact(error) => contact(error),
         CliError::Store(error) => Some(store(error)),
         // As the app maps the engine's failures to read or write a slate file or reach a relay.
-        CliError::Transport(_) | CliError::SlateFile { .. } => Some("transport_failed"),
+        CliError::Transport(_) | CliError::SlateFile { .. } | CliError::AnswerUnwritten { .. } => {
+            Some("transport_failed")
+        }
         CliError::Address(_) => Some("invalid_argument"),
         CliError::HttpUrl(UrlError::PlainHttpNotAllowed) => Some("plain_http_not_allowed"),
         CliError::HttpUrl(_) => Some("http_url_invalid"),
@@ -267,7 +271,9 @@ fn app_data(error: &AppDataError) -> Option<&'static str> {
 
 fn send(error: &SendError) -> Option<&'static str> {
     Some(match error {
-        SendError::Wallet(inner) => return engine(inner),
+        SendError::Wallet(inner) | SendError::Interrupted { source: inner, .. } => {
+            return engine(inner);
+        }
         SendError::Node(_) => "node_unreachable",
         SendError::Selection(SelectionError::NotEnoughFunds { .. }) => "insufficient_funds",
         SendError::Selection(SelectionError::ChangeTooSmall { .. }) => "change_too_small",
@@ -371,6 +377,7 @@ fn invoice(error: &InvoiceError) -> Option<&'static str> {
         | E::UnknownTransport { .. }
         | E::CannotExport { .. }
         | E::SlateIdTaken { .. }
+        | E::FeeAboveMaximum { .. }
         | E::NotFinalizable { .. } => "invalid_argument",
         E::Decode(_)
         | E::WrongStage { .. }
@@ -412,6 +419,7 @@ fn contact(error: &ContactError) -> Option<&'static str> {
         E::Invoice(inner) => return invoice(inner),
         E::Finalize(inner) => return finalize(inner),
         E::Send(inner) => return send(inner),
+        E::NotWritten(_) => "transport_failed",
         E::Offline => "contacts_offline",
         E::NetworkMismatch
         | E::RelayAddress
@@ -477,6 +485,7 @@ const fn in_person(refusal: InPersonRefusal) -> &'static str {
         R::StoredAnswer => "other",
         R::TtlTooShort { .. } => "invalid_argument",
         R::Ended => "cancelled",
+        R::SameCode => "same_check_code",
         _ => "invalid_slate",
     }
 }

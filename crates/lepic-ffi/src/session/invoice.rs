@@ -81,7 +81,8 @@ impl Session {
     }
 
     /// Pays the I1 in the file at `path`. Returns the I2, also written next to the file as
-    /// `epic-wallet` names a response, when `write_response` is set.
+    /// `epic-wallet` names a response, when `write_response` is set. An answer that cannot be
+    /// written fails with the id of the payment, which is stored.
     pub(crate) async fn pay_invoice_file(
         &self,
         path: &Path,
@@ -96,13 +97,18 @@ impl Session {
             .import(&Location::File(path.to_owned()))
             .await
             .map_err(|error| transport_error(&error))?;
+        if write_response {
+            file.check_export(&response_path(path))
+                .await
+                .map_err(|error| transport_error(&error))?;
+        }
         let paid = self
             .pay_invoice_wire(&wire, amount, minimum_confirmations, message, options)
             .await?;
         if write_response {
             file.export(&paid.reply, &Location::File(response_path(path)))
                 .await
-                .map_err(|error| transport_error(&error))?;
+                .map_err(|error| transport_error(&error).with_tx(paid.tx_id.0))?;
         }
         paid_invoice_slate(&paid)
     }

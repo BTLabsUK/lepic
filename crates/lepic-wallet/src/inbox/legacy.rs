@@ -6,7 +6,9 @@ use lepic_primitives::error_chain::ErrorChain;
 use lepic_slate::codec::WireSlate;
 use lepic_slate::model::Slate;
 use lepic_slate::stage::Stage;
-use lepic_store::{AccountIndex, InboxStatus, SlateStage, WalletStore};
+use lepic_store::{
+    AccountIndex, InboxStatus, OutboxState, PaymentDelivery, SlateStage, WalletStore,
+};
 use lepic_transport::error::TransportError;
 use lepic_transport::method::Method;
 use lepic_transport::transport::{Destination, Envelope, RelayTxId};
@@ -15,7 +17,7 @@ use uuid::Uuid;
 
 use crate::account;
 use crate::error::WalletError;
-use crate::event::{Event, SlateId, UndeliveredReply, UnknownSlate};
+use crate::event::{DeliveryNews, Event, SlateId, UnknownSlate};
 use crate::finalize::{Answerer, FinalizeError};
 use crate::namespace::{self, Listing};
 use crate::payment_check::{Asked, Via};
@@ -191,11 +193,12 @@ where
 
     /// Tells the host that an answer arrived for a slate this store does not know: it may
     /// belong to another install of the same wallet (ADR 0016).
-    fn unknown_slate(&self, slate_id: SlateId, stage: Stage, sender: &Destination) {
+    fn unknown_slate(&self, slate_id: SlateId, stage: Stage, sender: &Destination, refused: bool) {
         self.emit(Event::UnknownSlate(UnknownSlate {
             slate_id,
             stage,
             sender: sender.as_str().to_owned(),
+            refused,
         }));
     }
 
@@ -232,7 +235,7 @@ where
                 msg_id = msg_id.unwrap_or(""),
                 "answer for an unknown slate held for another install"
             );
-            self.unknown_slate(slate_id, stage, sender);
+            self.unknown_slate(slate_id, stage, sender, false);
         }
         match step {
             Step::Hold { .. } => Err(Hold::UnknownSlate.into()),
@@ -262,7 +265,7 @@ where
                     msg_id = msg_id.unwrap_or(""),
                     "answer for an unknown slate refused"
                 );
-                self.unknown_slate(slate_id, stage, sender);
+                self.unknown_slate(slate_id, stage, sender, true);
                 Err(refusal.into())
             }
             Step::Refuse(Refused::WindowPassed) => {
@@ -352,12 +355,13 @@ where
                     debug!(tx_id = %received.tx_id, "answer withheld at another address");
                     return Ok(Handled::Repeated);
                 }
+                let slate_id = received.slate.id();
                 // The answer goes under the relay transaction id the S1 came under, so either
                 // party can cancel the payment on the relay; an S1 without one gets a plain
                 // answer.
                 let txid = match envelope.relay_txid() {
                     Some(txid) => self
-                        .file_relay_txid(received.slate.id(), txid.clone())
+                        .file_relay_txid(slate_id, txid.clone())
                         .await
                         .map_err(Hold::Wallet)?,
                     None => None,
@@ -372,20 +376,21 @@ where
                     )
                     .await
                 {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.reply_delivery(slate_id, reply_to, OutboxState::Posted)
+                            .await?;
+                    }
                     Err(Hold::Reply(source)) if method.delivery_cancelled_on_relay(&source) => {
                         info!(tx_id = %received.tx_id, "answer refused, the payment was cancelled on the relay");
-                        self.cancelled_on_relay(received.slate.id()).await;
+                        self.cancelled_on_relay(slate_id).await;
                     }
                     Err(hold)
                         if reply_is_permanent(&**method, &hold)
                             || self.hold_exhausted(msg_id, attempt).await? =>
                     {
                         warn!(tx_id = %received.tx_id, error = %ErrorChain(&hold), "slate reply undelivered");
-                        self.emit(Event::ReplyUndelivered(UndeliveredReply {
-                            tx_id: received.tx_id,
-                            slate_id: received.slate.id(),
-                        }));
+                        self.reply_delivery(slate_id, reply_to, OutboxState::Failed)
+                            .await?;
                     }
                     Err(hold) => return Err(hold.into()),
                 }
@@ -406,6 +411,45 @@ where
             Err(error) if receive_is_permanent(&error) => Err(Refusal::Receive(error).into()),
             Err(error) => Err(Hold::Receive(error).into()),
         }
+    }
+
+    /// Records on the received payment of `slate_id` that its answer to `to` was given up
+    /// (`Failed`), or got through (`Posted`) after it was given up, and raises
+    /// [`Event::DeliveryChanged`] when that is new.
+    async fn reply_delivery(
+        &self,
+        slate_id: SlateId,
+        to: &Destination,
+        state: OutboxState,
+    ) -> Result<(), Hold> {
+        let payment_id = Uuid::from_bytes(*slate_id.as_bytes());
+        let changed = self
+            .inbox_write(move |repos, now| {
+                let before = repos.payment_delivery(payment_id)?;
+                let failed = before
+                    .as_ref()
+                    .is_some_and(|row| row.state == Some(OutboxState::Failed));
+                if failed == (state == OutboxState::Failed) {
+                    return Ok(false);
+                }
+                repos.put_payment_delivery(&PaymentDelivery {
+                    payment_id,
+                    alias: before.and_then(|row| row.alias),
+                    state: Some(state),
+                    state_reason: None,
+                    updated_at: now,
+                })?;
+                Ok(true)
+            })
+            .await?;
+        if changed {
+            self.emit(Event::DeliveryChanged(DeliveryNews {
+                slate_id,
+                state,
+                route: to.as_str().to_owned(),
+            }));
+        }
+        Ok(())
     }
 
     /// Delivers the answer `wire` to `to` through `method`'s outbound, under the relay
@@ -437,7 +481,7 @@ where
     /// Finalizes an S2 and posts it. A transaction that was finalized but not posted is
     /// settled: it waits in state `finalized` for [`Wallet::post`].
     /// An S2 finalized before, which arrives again when the receiver resent it, counts as
-    /// repeated; finalizing it again posts only if the first post did not succeed.
+    /// repeated and posts nothing.
     async fn complete(
         &self,
         method: &Arc<dyn Method>,
@@ -474,7 +518,7 @@ where
             Ok(_) => Ok(handled),
             Err(
                 FinalizeError::NotPosted { tx_id, source, .. }
-                | FinalizeError::InputsReorged { tx_id, source },
+                | FinalizeError::InputsReorged { tx_id, source, .. },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "finalized transaction not posted");
                 Ok(handled)

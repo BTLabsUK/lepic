@@ -16,7 +16,7 @@ use lepic_wallet_contacts::{
 };
 
 use super::contact::{from_hex, relays_in_mode, to_hex};
-use super::{Opened, Run, Spend, propagation};
+use super::{Opened, Run, Spend, finalize_report, propagation};
 use crate::amount::{format_amount, format_fee, parse_amount};
 use crate::cli::{
     InPersonArgs, InPersonCodeArg, InPersonCommand, InPersonInvoiceArgs, InPersonPayArgs,
@@ -25,9 +25,9 @@ use crate::cli::{
 use crate::exit::CliError;
 use crate::host::Host;
 use crate::output::{
-    FinalizeReport, InPersonAnswerReport, InPersonAnswersReport, InPersonCodeReport,
-    InPersonDomainReport, InPersonHostReport, InPersonPaidReport, InPersonPostReport,
-    InPersonReadReport, InPersonRoutePostReport, InPersonRouteReport, InPersonTakenReport, Report,
+    InPersonAnswerReport, InPersonAnswersReport, InPersonCodeReport, InPersonDomainReport,
+    InPersonHostReport, InPersonPaidReport, InPersonPostReport, InPersonReadReport,
+    InPersonRoutePostReport, InPersonRouteReport, InPersonTakenReport, Report,
 };
 
 /// The most a code or answer file is read: far past the largest either is.
@@ -97,10 +97,18 @@ impl<H: Host> Run<'_, H> {
                     message: message.message,
                     ..ReceiveRequest::default()
                 };
+                if let Some(path) = &out.out {
+                    super::check_answer_file(path)?;
+                }
                 let paid = book
                     .in_person_receive(&relays, &code_bytes(&code)?, request)
                     .await?;
-                paid_report(out.out.as_deref(), &paid, None)?
+                paid_report(out.out.as_deref(), &paid, None, false)?
+            }
+            InPersonCommand::Answer(args) => {
+                let slate_id = slate_id(&args.slate.slate_id)?;
+                let answer = book.in_person_answer(&relays, slate_id).await?;
+                again_report(args.out.out.as_deref(), &answer)?
             }
             InPersonCommand::Post(args) => {
                 let slate_id = slate_id(&args.slate_id)?;
@@ -120,16 +128,7 @@ impl<H: Host> Run<'_, H> {
                         propagation(&opened.wallet, args.fluff.fluff),
                     )
                     .await?;
-                Report::Finalize(FinalizeReport {
-                    tx_id: finalized.tx_id.0,
-                    slate_id: finalized.slate.id().to_string(),
-                    state: if finalized.pushed {
-                        "posted"
-                    } else {
-                        "finalized"
-                    }
-                    .to_owned(),
-                })
+                Report::Finalize(finalize_report(&finalized))
             }
         })
     }
@@ -227,8 +226,11 @@ async fn pay<N: lepic_node::NodeApi + 'static>(
     let spend = Spend::from_args(&spend)?;
     let account = wallet.account(&account.account)?.index;
     let request = spend.pay_request(account, amount, message.message);
+    if let Some(path) = &out.out {
+        super::check_answer_file(path)?;
+    }
     let paid = book.in_person_pay(relays, &bytes, request).await?;
-    paid_report(out.out.as_deref(), &paid, domain)
+    paid_report(out.out.as_deref(), &paid, domain, true)
 }
 
 /// The domain `claim` of the scanned code `bytes` names, checked against the domain file the
@@ -310,21 +312,44 @@ fn code_report(out: Option<&Path>, code: InPersonCode) -> Result<Report, CliErro
     }))
 }
 
-/// Writes the sealed answer to `out` or prints it.
+/// The report of an answer just made. When it cannot be written, the error names the command that
+/// gives it again; a payment is `signed`.
 fn paid_report(
     out: Option<&Path>,
     paid: &InPersonPaid,
     domain: Option<InPersonDomainReport>,
+    signed: bool,
 ) -> Result<Report, CliError> {
+    let again = format!("lepic in-person answer {} --out <FILE>", paid.slate_id);
+    answer_report(out, paid, domain)
+        .map(Report::InPersonPaid)
+        .map_err(super::answer_unwritten(paid.tx_id, again, signed))
+}
+
+/// The report of an answer given again, with its check code. An answer written to `out` has none:
+/// that file is yet to be handed over.
+fn again_report(out: Option<&Path>, answer: &InPersonPaid) -> Result<Report, CliError> {
+    let mut report = answer_report(out, answer, None)?;
+    report.check_code = out.is_none().then(|| answer.check_code.clone());
+    Ok(Report::InPersonPaid(report))
+}
+
+/// Writes the sealed answer to `out` or prints it.
+fn answer_report(
+    out: Option<&Path>,
+    paid: &InPersonPaid,
+    domain: Option<InPersonDomainReport>,
+) -> Result<InPersonPaidReport, CliError> {
     let (envelope, file) = write_or_hex(out, &paid.envelope)?;
-    Ok(Report::InPersonPaid(InPersonPaidReport {
+    Ok(InPersonPaidReport {
         tx_id: paid.tx_id.0,
         slate_id: paid.slate_id.to_string(),
         envelope,
         file,
+        check_code: None,
         mailbox: paid.mailbox.as_ref().map(host_report),
         domain,
-    }))
+    })
 }
 
 /// Takes an answer from a file, from hex digits, from armoured text or from UR parts.
@@ -471,6 +496,30 @@ mod tests {
                 ..
             }) => pay.code,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_that_was_not_written_names_the_command_that_gives_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let slate_id = SlateId::from_bytes([1; 16]);
+        let paid = InPersonPaid {
+            tx_id: lepic_store::TxId(7),
+            slate_id,
+            envelope: vec![1],
+            check_code: "0042".to_owned(),
+            mailbox: None,
+        };
+        for (signed, end) in [(true, "recover"), (false, "cancel")] {
+            let file = dir.path().join("missing/answer");
+            let error = paid_report(Some(&file), &paid, None, signed).unwrap_err();
+            assert_eq!(
+                crate::hint::recovery(&error),
+                [
+                    format!("lepic in-person answer {slate_id} --out <FILE>"),
+                    format!("lepic tx {end} 7"),
+                ]
+            );
         }
     }
 

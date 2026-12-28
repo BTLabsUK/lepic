@@ -19,11 +19,11 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use lepic_node::mock::{ChainOutput, MockFailure};
 use lepic_node::{LocatedKernel, Propagation};
-use lepic_primitives::amount::{Amount, Height};
+use lepic_primitives::amount::{Amount, Fee, Height};
 use lepic_primitives::output::OutputFeatures;
 use lepic_primitives::params::Network;
-use lepic_primitives::tx::Transaction;
-use lepic_store::OutputStatus::{self, Locked, Unconfirmed, Unspent};
+use lepic_primitives::tx::{Transaction, TransactionBody};
+use lepic_store::OutputStatus::{self, Locked, Spent, Unconfirmed, Unspent};
 use lepic_store::{AccountIndex, AccountRecord, TxDirection, TxId, TxState, WalletStore as _};
 use lepic_wallet::WalletError;
 use lepic_wallet::event::{Balance, Event, SelfSentTransaction, TransactionState};
@@ -37,6 +37,8 @@ use lepic_wallet::self_send::{SELF, SelfSendError};
 use lepic_wallet::send::SendError;
 use send_support::{ACCOUNT, FUNDING, Sender, TIP, output};
 use support::{MovableClock, fixed_time, some_proof};
+
+use crate::signed_cutoff::unplaced;
 
 fn options() -> SelectionOptions {
     SelectionOptions {
@@ -405,23 +407,25 @@ impl Failed {
     fn pushed(shape: SelfOutputs, statuses: &[OutputStatus], push: MockFailure) -> Self {
         let clock = MovableClock::starting_at(fixed_time());
         let sender = Sender::with_clock(Arc::new(clock.clone()));
-        let funding = sender.outputs().remove(0);
-        sender.harness.node.update_chain(|chain| {
-            crate::support::mine_output(
-                chain,
-                ChainOutput {
-                    commitment: funding.id.commitment,
-                    features: funding.id.features,
-                    proof: some_proof(),
-                    height: Height::new(1),
-                    mmr_index: 1,
-                    spent: false,
-                },
-            );
-        });
         if shape == SelfOutputs::Count(1) {
             sender.fund(1, FUNDING);
         }
+        let outputs = sender.outputs();
+        sender.harness.node.update_chain(|chain| {
+            for (position, output) in outputs.iter().enumerate() {
+                crate::support::mine_output(
+                    chain,
+                    ChainOutput {
+                        commitment: output.id.commitment,
+                        features: output.id.features,
+                        proof: some_proof(),
+                        height: Height::new(1),
+                        mmr_index: 1 + position as u64,
+                        spent: false,
+                    },
+                );
+            }
+        });
         let before = sender.wallet.balance(ACCOUNT).unwrap();
         sender.harness.node.fail_every("push_transaction", push);
 
@@ -479,6 +483,24 @@ impl Failed {
         let balance = self.sender.wallet.balance(ACCOUNT).unwrap();
         assert_eq!(balance.total, self.before.total);
         assert_eq!(balance.locked, Amount::ZERO);
+    }
+
+    /// The self-send as the wallet finalized it.
+    fn final_transaction(&self) -> Transaction {
+        let finished = self
+            .sender
+            .harness
+            .block_on(self.sender.wallet.finished_payment(self.tx_id))
+            .unwrap();
+        let slate = send_support::legacy_codecs().decode(&finished).unwrap();
+        Transaction::new(
+            slate.offset().clone(),
+            TransactionBody::new(
+                slate.inputs().to_vec(),
+                slate.outputs().to_vec(),
+                vec![slate.kernel().unwrap()],
+            ),
+        )
     }
 
     /// The node's tip moves to `height` a day of blocks at a time, a day and an hour later by
@@ -560,16 +582,125 @@ fn a_self_send_the_node_did_not_take_is_posted_again() {
 }
 
 #[test]
-fn a_refresh_ends_both_entries_of_a_self_send_the_node_never_took() {
+fn a_refresh_keeps_both_entries_of_a_self_send_the_node_never_took() {
     let failed = Failed::split();
     // The first refresh records when the incoming entry was first seen.
     failed.chain_reaches(TIP);
 
     failed.chain_reaches(TIP + UNFINALIZED_RECEIVE_BLOCKS + 1);
 
-    // The incoming entry's window passed first; the outgoing one ends with it.
-    assert_eq!(failed.state(failed.tx_id), TxState::Cancelled);
-    assert_eq!(failed.state(failed.received_tx_id), TxState::Expired);
+    // The incoming entry's window passed, but the signed outgoing one can still be mined.
+    assert_eq!(failed.state(failed.tx_id), TxState::Finalized);
+    assert_eq!(failed.state(failed.received_tx_id), TxState::Received);
+    assert_eq!(failed.statuses(), vec![Locked, Unconfirmed, Unconfirmed]);
+}
+
+/// Gives the entries of `failed` that `ids` names a cutoff of their own at `height`.
+fn cut_off_at(failed: &Failed, ids: &[TxId], height: u64) {
+    failed
+        .sender
+        .store
+        .write(|repos| {
+            for id in ids {
+                let mut marks = repos.tx_marks(*id)?;
+                marks.local_cutoff = Some(Height::new(height));
+                repos.put_tx_marks(*id, &marks)?;
+            }
+            Ok::<_, lepic_store::StoreError>(())
+        })
+        .unwrap();
+}
+
+/// Names entries of a failed self-send.
+type Named = fn(&Failed) -> Vec<TxId>;
+
+/// Whichever entry's cutoff comes first, a signed self-send stays open in both entries, its
+/// coin locked, until its recovery, paid from that coin alone, is mined.
+#[test]
+fn a_signed_self_send_stays_locked_in_both_entries_past_either_cutoff() {
+    let cutoff = TIP + 20;
+    let first: [Named; 3] = [
+        |failed| vec![failed.tx_id],
+        |failed| vec![failed.received_tx_id],
+        |failed| vec![failed.tx_id, failed.received_tx_id],
+    ];
+    for ids in first {
+        for failed in [Failed::split(), Failed::unanswered()] {
+            cut_off_at(&failed, &ids(&failed), cutoff);
+            let funding = unplaced(failed.sender.outputs());
+            // Each step refreshes twice.
+            for height in [cutoff, cutoff + 1] {
+                failed.chain_reaches(height);
+                assert_eq!(failed.state(failed.tx_id), TxState::Finalized);
+                assert_eq!(failed.state(failed.received_tx_id), TxState::Received);
+                assert_eq!(unplaced(failed.sender.outputs()), funding);
+            }
+            let wallet = &failed.sender.wallet;
+            let harness = &failed.sender.harness;
+            let again =
+                harness.block_on(wallet.send_to_self(options(), all(split(2)), Propagation::Fluff));
+            assert!(again.is_err(), "{again:?}");
+            assert_eq!(unplaced(failed.sender.outputs()), funding);
+
+            harness.node.stop_failing("push_transaction");
+            let RecoverOutcome::Recovering(recovery) =
+                harness.block_on(wallet.recover(failed.tx_id)).unwrap()
+            else {
+                panic!("not recovering");
+            };
+            let spend_back = harness.node.pushed_transactions().last().unwrap().clone();
+            let signed = failed.final_transaction();
+            assert_eq!(spend_back.inputs(), signed.inputs());
+            mine(&failed, &spend_back, cutoff + 2);
+            failed.chain_reaches(cutoff + 1 + wallet.minimum_confirmations().unwrap());
+
+            assert_eq!(failed.state(failed.tx_id), TxState::Cancelled);
+            assert_eq!(failed.state(failed.received_tx_id), TxState::Cancelled);
+            harness.node.update_chain(|chain| {
+                assert!(signed.inputs().iter().all(|input| {
+                    chain
+                        .outputs
+                        .iter()
+                        .any(|output| output.commitment == input.commitment && output.spent)
+                }));
+            });
+            let balance = wallet.balance(ACCOUNT).unwrap();
+            assert_eq!(balance.locked, Amount::ZERO);
+            let outputs = failed.sender.outputs();
+            let unspent: Vec<_> = outputs
+                .iter()
+                .filter(|output| output.status == Unspent)
+                .collect();
+            assert_eq!(unspent.len(), 1, "{outputs:?}");
+            assert_eq!(unspent[0].tx, Some(recovery.received_tx));
+        }
+    }
+}
+
+/// A self-send stopped before its outgoing entry was finalized can be on no chain: both
+/// entries end at the cutoff.
+#[test]
+fn an_unsigned_self_send_ends_in_both_entries_at_its_cutoff() {
+    let failed = Failed::split();
+    failed
+        .sender
+        .store
+        .write(|repos| {
+            let mut entry = repos.transaction(failed.tx_id)?.unwrap();
+            entry.state = TxState::Sent;
+            repos.update_transaction(failed.tx_id, &entry)
+        })
+        .unwrap();
+    cut_off_at(&failed, &[failed.tx_id], TIP + 20);
+
+    failed.chain_reaches(TIP + 20);
+
+    for id in [failed.tx_id, failed.received_tx_id] {
+        assert!(matches!(
+            failed.state(id),
+            TxState::Expired | TxState::Cancelled
+        ));
+    }
     assert!(failed.statuses().iter().all(|status| *status == Unspent));
     let balance = failed.sender.wallet.balance(ACCOUNT).unwrap();
     assert_eq!(balance.total, failed.before.total);
@@ -620,6 +751,24 @@ fn cancel_of_the_incoming_entry_of_a_self_send_ends_the_outgoing_one_too() {
         .unwrap();
 
     failed.assert_ended();
+}
+
+#[test]
+fn a_self_send_given_out_is_cancelled_by_neither_entry() {
+    let failed = Failed::split();
+    let wallet = &failed.sender.wallet;
+    let harness = &failed.sender.harness;
+    harness
+        .block_on(wallet.finished_payment(failed.tx_id))
+        .unwrap();
+
+    for entry in [failed.tx_id, failed.received_tx_id] {
+        let error = harness.block_on(wallet.cancel(entry)).unwrap_err();
+        assert!(
+            matches!(error, WalletError::NeedsSpendBack(id) if id == failed.tx_id),
+            "{error:?}"
+        );
+    }
 }
 
 /// A self-send whose push went unanswered may sit in the node's pool, so neither entry is
@@ -694,6 +843,136 @@ fn a_self_send_pushed_unanswered_is_spent_back_and_neither_entry_is_cancelled() 
     assert_eq!(balance.locked, Amount::ZERO);
 }
 
+#[test]
+fn a_self_send_mined_after_a_reorg_took_its_finished_recovery_is_confirmed_in_both_entries() {
+    let failed = Failed::unanswered();
+    let wallet = &failed.sender.wallet;
+    let harness = &failed.sender.harness;
+    // Past the stem window, where the node may still hold the push unlisted.
+    let tip = TIP + 11;
+    failed.clock.advance(SignedDuration::from_mins(6));
+    harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(tip));
+    let split = failed.final_transaction();
+    harness.node.stop_failing("push_transaction");
+    let RecoverOutcome::Recovering(recovery) =
+        harness.block_on(wallet.recover(failed.tx_id)).unwrap()
+    else {
+        panic!("not recovering");
+    };
+    let spend_back = harness.node.pushed_transactions().last().unwrap().clone();
+    mine(&failed, &spend_back, tip + 1);
+    let count = wallet.minimum_confirmations().unwrap();
+    failed.chain_reaches(tip + count);
+    assert_eq!(failed.state(failed.tx_id), TxState::Cancelled);
+    assert_eq!(failed.state(failed.received_tx_id), TxState::Cancelled);
+
+    take_off_chain(&failed, &spend_back);
+    mine(&failed, &split, tip + count + 1);
+    failed.chain_reaches(tip + count + 2);
+
+    assert_eq!(failed.state(failed.tx_id), TxState::Confirmed);
+    assert_eq!(failed.state(failed.received_tx_id), TxState::Confirmed);
+    for id in [recovery.sent_tx, recovery.received_tx] {
+        assert_eq!(failed.state(id), TxState::Cancelled);
+    }
+    let outputs = failed.sender.outputs();
+    let unspent: Vec<_> = outputs
+        .iter()
+        .filter(|output| output.status == Unspent)
+        .collect();
+    assert_eq!(unspent.len(), 2, "{outputs:?}");
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    let balance = wallet.balance(ACCOUNT).unwrap();
+    assert_eq!(
+        balance.total.value(),
+        unspent
+            .iter()
+            .map(|output| output.amount.value())
+            .sum::<u64>()
+    );
+    assert_eq!(balance.locked, Amount::ZERO);
+}
+
+/// A consolidation adds no change: the only coin a scan finds of it belongs to its incoming
+/// entry, so the scan confirms that one alone. The next refresh looks up the outgoing entry's
+/// kernel, confirms it too and ends the finished recovery.
+#[test]
+fn one_refresh_settles_a_consolidation_mined_after_a_reorg_took_its_finished_recovery() {
+    let failed = Failed::consolidation();
+    let wallet = &failed.sender.wallet;
+    let harness = &failed.sender.harness;
+    let merge = failed.final_transaction();
+    harness.node.stop_failing("push_transaction");
+    let RecoverOutcome::Recovering(recovery) =
+        harness.block_on(wallet.recover(failed.tx_id)).unwrap()
+    else {
+        panic!("not recovering");
+    };
+    let spend_back = harness.node.pushed_transactions().last().unwrap().clone();
+    mine(&failed, &spend_back, TIP + 1);
+    let count = wallet.minimum_confirmations().unwrap();
+    failed.chain_reaches(TIP + count);
+    assert_eq!(failed.state(failed.tx_id), TxState::Cancelled);
+    let entries = failed.sender.transactions().len();
+    let mined = TIP + count + 1;
+    take_off_chain(&failed, &spend_back);
+    mine(&failed, &merge, mined);
+    harness
+        .node
+        .update_chain(|chain| chain.tip.height = Height::new(mined));
+    let unspent = || -> Vec<_> {
+        let outputs = failed.sender.outputs().into_iter();
+        outputs.filter(|output| output.status == Unspent).collect()
+    };
+    let stored = || {
+        (
+            failed.sender.transactions(),
+            failed.sender.outputs(),
+            failed.sender.read(|repos| repos.recoveries()),
+        )
+    };
+
+    harness
+        .block_on(wallet.scan(ScanOptions::update(Network::Floonet), &ScanCancel::new()))
+        .unwrap();
+    // Until the refresh, the coins of the merge and of its recovery are both counted.
+    assert_eq!(unspent().len(), 2);
+    assert_eq!(failed.state(failed.received_tx_id), TxState::Confirmed);
+    assert_eq!(failed.state(failed.tx_id), TxState::Cancelled);
+    harness.block_on(wallet.refresh()).unwrap();
+
+    for id in [failed.tx_id, failed.received_tx_id] {
+        assert_eq!(failed.state(id), TxState::Confirmed);
+    }
+    for id in [recovery.sent_tx, recovery.received_tx] {
+        assert_eq!(failed.state(id), TxState::Cancelled);
+    }
+    let coins = unspent();
+    assert_eq!(coins.len(), 1, "{coins:?}");
+    assert_eq!(coins[0].tx, Some(failed.received_tx_id));
+    let balance = wallet.balance(ACCOUNT).unwrap();
+    assert_eq!(balance.total, coins[0].amount);
+    assert_eq!(balance.locked, Amount::ZERO);
+    for output in failed.sender.outputs() {
+        assert!(
+            output.status == Unspent || (output.status == Spent && output.tx == Some(failed.tx_id)),
+            "{output:?}"
+        );
+    }
+    let settled = stored();
+    assert_eq!(settled.0.len(), entries);
+    assert!(settled.2.iter().all(|recovery| !recovery.state.is_open()));
+
+    harness.block_on(wallet.refresh()).unwrap();
+    assert_eq!(stored(), settled);
+    for height in mined + 1..=mined + 15 {
+        failed.chain_reaches(height);
+    }
+    assert_eq!(stored(), settled);
+}
+
 /// A repair scan ends a pushed self-send once: it spends the outgoing entry back and lists the
 /// incoming entry by what that did to both.
 #[test]
@@ -705,12 +984,8 @@ fn a_repair_scan_lists_both_entries_of_a_pushed_self_send_by_its_one_spend_back(
     harness
         .node
         .update_chain(|chain| chain.tip.height = Height::new(TIP + 11));
-    // The scan's refresh pushes the send again; the pool refuses it, so no stem window holds
-    // the payment, and the spend back is taken.
+    // The node takes the spend back.
     harness.node.stop_failing("push_transaction");
-    harness
-        .node
-        .fail_next("push_transaction", MockFailure::PoolRefused);
 
     let options = ScanOptions {
         delete_unconfirmed: true,
@@ -743,6 +1018,32 @@ fn a_repair_scan_lists_both_entries_of_a_pushed_self_send_by_its_one_spend_back(
         .block_on(failed.sender.wallet.transaction_details(failed.tx_id))
         .unwrap();
     assert!(recovering.recovery.is_some(), "{recovering:?}");
+}
+
+/// The block that held `transaction` is replaced by one that does not: its kernel and outputs
+/// leave the chain and its inputs are unspent again.
+fn take_off_chain(failed: &Failed, transaction: &Transaction) {
+    let excess = transaction.kernels()[0].excess;
+    failed.sender.harness.node.update_chain(|chain| {
+        chain
+            .kernels
+            .retain(|kernel| kernel.kernel.excess != excess);
+        chain.outputs.retain(|output| {
+            !transaction
+                .outputs()
+                .iter()
+                .any(|made| made.commitment == output.commitment)
+        });
+        for output in &mut chain.outputs {
+            if transaction
+                .inputs()
+                .iter()
+                .any(|input| input.commitment == output.commitment)
+            {
+                output.spent = false;
+            }
+        }
+    });
 }
 
 /// A miner includes `transaction` at `height`: its inputs are spent and its outputs and
@@ -1308,6 +1609,42 @@ fn a_consolidation_estimate_stores_and_locks_nothing_and_charges_the_fee_of_the_
 }
 
 #[test]
+fn a_self_send_never_pays_more_than_its_maximum_fee() {
+    let sender = Sender::new();
+    let request = || all(SelfOutputs::Count(3));
+    let estimate = sender
+        .harness
+        .block_on(sender.wallet.estimate_send_to_self(options(), request()))
+        .unwrap();
+    let send = |max_fee| {
+        sender.harness.block_on(sender.wallet.send_to_self_as(
+            options(),
+            request(),
+            Propagation::Fluff,
+            None,
+            Some(max_fee),
+        ))
+    };
+    let before = sender.outputs();
+    let below = Fee::new(estimate.fee.value() - 1);
+
+    let error = send(below).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SelfSendError::Send(SendError::FeeAboveMaximum { fee, max_fee })
+                if fee == estimate.fee && max_fee == below
+        ),
+        "{error:?}"
+    );
+    assert!(sender.transactions().is_empty());
+    assert_eq!(sender.outputs(), before);
+    assert!(sender.harness.node.pushed_transactions().is_empty());
+    assert_eq!(send(estimate.fee).unwrap().selection.fee, estimate.fee);
+}
+
+#[test]
 fn a_self_send_under_a_slate_id_already_stored_is_refused_and_stores_nothing() {
     let sender = Sender::new();
     sender.fund(1, 2 * FUNDING);
@@ -1319,6 +1656,7 @@ fn a_self_send_under_a_slate_id_already_stored_is_refused_and_stores_nothing() {
             request,
             Propagation::Fluff,
             Some(slate_id),
+            None,
         ))
     };
     let sent = send(all(SelfOutputs::Count(2))).unwrap();

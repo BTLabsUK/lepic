@@ -852,7 +852,7 @@
         "operationId": "deliverPayment",
         "x-role": "full",
         "summary": "Send the current slate to the payment's own address again.",
-        "description": "On an epic1 payment whose post is `uncertain` or `failed`, posts it on the link's next `http` or `tor` entry, and on the entries after it while each is refused or out of reach. A next route exists only for a link with `http` or `tor` entries. Each entry waits at most the relay's connect and response limits, 15 s each by default, and a link holds at most three entries, the first already tried, so the call can take up to 60 s; its outcome also arrives as `payment.delivery_changed`. 409 `no_more_routes` when every entry was tried, and the payment is unchanged. A payment that went to the payee's mailbox was posted to every usable relay of the list on its first post, so the call answers 409 `no_more_routes` for it, though its `actions` can list `deliver`. A payment past its cutoff height has expired and offers no `deliver`. Its `fluff` steers the push of an answer that comes back at once.",
+        "description": "On an epic1 payment whose post is `uncertain` or `failed`, posts it on the link's next `http` or `tor` entry, and on the entries after it while each is refused or out of reach. A next route exists only for a link with `http` or `tor` entries. Each entry waits at most the relay's connect and response limits, 15 s each by default, and a link holds at most three entries, the first already tried, so the call can take up to 60 s; its outcome also arrives as `payment.delivery_changed`. When every route was tried, the call posts the payment once more, with the same bytes, on the route tried last. A payment that a route took offers no `deliver`; a call that meets one answers 409 `no_more_routes` and changes nothing. A payment past its cutoff height has expired and offers no `deliver`. Its `fluff` steers the push of an answer that comes back at once.",
         "tags": [
           "Payments"
         ],
@@ -1021,7 +1021,7 @@
         "tags": [
           "Payments"
         ],
-        "description": "For a send that is `finalized`, `posted`, `cancelled` or `expired`, or a payment of an invoice this wallet signed, and whose inputs are still held for it (`recover` in `actions`). Serve asks the node first and refuses while the node's pool or chain holds the send. The recovery is a send to this wallet that spends all of the send's inputs into one output, so the send can never be mined once the recovery is. It is two ordinary transactions, a self payment (`direction: self`, `via: chain`) whose id is `recovery.tx_id`.\n\nThe answer is the payment with its `recovery`: `posted` when the node took it, `confirming` when the node already held it, `uncertain` when the node could not be reached (each refresh posts it again), `failed` with `error` when the node refused it; nothing else changed then. Once the recovery has `needed` confirmations it is `done`, and a payment still open ends `cancelled` with `state_reason` `recovered`. Pay again only after `recovered`: until then the send may still be mined. While a recovery is open, the payment and the recovery's self payment offer no `post` and no `cancel`, and another recover answers 409 `recovery_open`.\n\nThe recovery's fee is 0.004 EPIC for one input, 0.001 EPIC less for each further input, and at least 0.001 EPIC. A send whose inputs total less cannot be recovered. The node must accept the recovery.\n\nA send another wallet on this phrase already spent an input of needs no recovery: it is closed as `cancelled` and the answer is 200 with no `recovery`.\n\n409 codes: `in_pool` and `on_chain` when the node holds the send, `recovery_open`, `not_recoverable` for any other payment.",
+        "description": "For a send that is `finalized`, `posted`, `cancelled` or `expired`, or a payment of an invoice this wallet signed, and whose inputs are still held for it (`recover` in `actions`). Serve asks the node first and refuses while the node's pool or chain holds the send. The recovery is a send to this wallet that spends all of the send's inputs into one output, so the send can never be mined once the recovery is. It is two ordinary transactions, a self payment (`direction: self`, `via: chain`) whose id is `recovery.tx_id`.\n\nThe answer is the payment with its `recovery`: `posted` when the node took it, `confirming` when the node already held it, `uncertain` when the node could not be reached (`recover` posts it again), `failed` with `error` when the node refused it; nothing else changed then. Once the recovery has `needed` confirmations it is `done`, and a payment still open ends `cancelled` with `state_reason` `recovered`. Pay again only after `recovered`: until then the send may still be mined. While a recovery is open, the payment and the recovery's self payment offer no `post` and no `cancel`. Another recover posts the same recovery again, and answers 409 `recovery_open` once a block holds it; `recover` is in `actions` while the recovery is `uncertain`.\n\nThe recovery's fee is 0.004 EPIC for one input, 0.001 EPIC less for each further input, and at least 0.001 EPIC. A send whose inputs total less cannot be recovered. The node must accept the recovery.\n\nA send another wallet on this phrase already spent an input of needs no recovery: it is closed as `cancelled` and the answer is 200 with no `recovery`.\n\n409 codes: `in_pool` and `on_chain` when the node holds the send, `recovery_open`, `not_recoverable` for any other payment.",
         "requestBody": {
           "required": false,
           "content": {
@@ -2986,7 +2986,7 @@
           },
           "attempts": {
             "type": "integer",
-            "description": "Posts of the slate so far, over every route: the first and each later one, whether a mailbox refused it or not. A repost by serve or by `POST /payments/{id}/deliver` counts as one more."
+            "description": "Posts of the slate so far, over every route: the first and each later one, whether a mailbox refused it or not. Each `POST /payments/{id}/deliver` counts as one more."
           },
           "updated_at": {
             "type": "string",
@@ -2998,11 +2998,11 @@
           },
           "undelivered": {
             "type": "boolean",
-            "description": "No route took the slate yet: no mailbox or endpoint holds it. The outbox keeps posting it until the payment's cutoff. `false` for a payment handed over by hand."
+            "description": "No route took the slate yet: no mailbox or endpoint holds it. Serve does not post it again by itself: `POST /payments/{id}/deliver` does. `false` for a payment handed over by hand."
           },
           "stuck": {
             "type": "boolean",
-            "description": "Undelivered for longer than the outbox allows before it marks a payment, or, for a send over stock Epicbox, unanswered for a day: its receiver may be offline or at its open receipt cap, which that route cannot report, and `error` says so. A mark only: the outbox keeps trying, an answer that comes later still completes the payment, and `POST /payments/{id}/cancel` ends the payment."
+            "description": "No route took the slate, or, for a send over stock Epicbox, unanswered for a day: its receiver may be offline or at its open receipt cap, which that route cannot report, and `error` says so. A mark only: an answer that comes later still completes the payment, and `POST /payments/{id}/cancel` ends the payment."
           },
           "stuck_at": {
             "type": "string",
@@ -3105,7 +3105,7 @@
           },
           "state_reason": {
             "type": "string",
-            "description": "Why it reached an end state: by_us, by_them, superseded, ... `expired_no_answer`: an `expired` payment or invoice this wallet started whose answer never came; it can never be mined. `expired_not_mined`: an `expired` payment that was answered but not mined by its expiry height; it may still be mined. `expired_rejected_by_node`: an `expired` send whose every push the node's pool refused until its expiry height; its inputs are spendable again. `expired_orphaned`: an `expired` block reward whose block a reorganisation replaced; its output is `unconfirmed` again and counts in no balance, and the payment becomes `confirmed` again if the chain takes the block back. `expired_inputs_reorged`: an `expired` send whose inputs a reorganisation took and that were still gone 60 blocks later; its coins went back to the transactions that made them. `recovered`: a `cancelled` send whose inputs a recovery spent back to this wallet; it can never be mined. `spent_elsewhere`: a `cancelled` send, or either entry of a send to the wallet itself, whose inputs another wallet on the same phrase spent while it was open; it can never be mined. A send you cancelled stays `by_us` when its freed inputs are spent later. An `expired` payment with no stored slate and no known kernel has no reason. A payment the chain mines later becomes `confirmed` with no reason."
+            "description": "Why it reached an end state: by_us, by_them, superseded, ... `expired_no_answer`: an `expired` payment or invoice this wallet started whose answer never came; it can never be mined. `expired_not_mined`: an `expired` payment that was answered but not mined by its expiry height; it may still be mined. `expired_rejected_by_node`: an `expired` send, ended by an earlier version, whose every push the node's pool refused; it may still be mined, and its inputs are spendable again. A `finalized` or `posted` send, or an invoice approved here, does not expire: `recover` takes its coins back. `expired_orphaned`: an `expired` block reward whose block a reorganisation replaced; its output is `unconfirmed` again and counts in no balance, and the payment becomes `confirmed` again if the chain takes the block back. `expired_inputs_reorged`: an `expired` send whose inputs a reorganisation took and that were still gone 60 blocks later; its coins went back to the transactions that made them. `recovered`: a `cancelled` send whose inputs a recovery spent back to this wallet; it can never be mined. `spent_elsewhere`: a `cancelled` send, or either entry of a send to the wallet itself, whose inputs another wallet on the same phrase spent while it was open; it can never be mined. A send you cancelled stays `by_us` when its freed inputs are spent later. An `expired` payment with no stored slate and no known kernel has no reason. A payment the chain mines later becomes `confirmed` with no reason."
           },
           "account": {
             "type": "string",
@@ -3458,7 +3458,7 @@
               "done",
               "failed"
             ],
-            "description": "`uncertain`: stored, the node could not be reached; each refresh posts it again. `posted`: the node took it. `confirming`: the chain holds it, below `needed` confirmations. `done`: it reached `needed`; the send can never be mined. `failed`: the node refused it, or the chain took the send first; the recovery's self payment is `cancelled`. After a refusal the send keeps its state and its inputs, and `recover` may be listed again."
+            "description": "`uncertain`: stored, the node did not confirm that it took it; `recover` posts it again. `posted`: the node took it. `confirming`: the chain holds it, below `needed` confirmations. `done`: it reached `needed`; the send can never be mined. `failed`: the node refused it, or the chain took the send first; the recovery's self payment is `cancelled`. After a refusal the send keeps its state and its inputs, and `recover` may be listed again."
           },
           "confirmations": {
             "type": "integer",
@@ -3485,7 +3485,7 @@
       },
       "PaymentPost": {
         "type": "object",
-        "description": "The pushes of the payment's transaction to the node, by this wallet or a refresh. Absent until the first push, and on a payment that waits for its answer. The node's text is plain text: control characters and characters that reorder or hide text (bidirectional overrides, zero-width characters, line separators) escaped, at most 256 characters, the last one `…` when it was cut.",
+        "description": "The pushes of the payment's transaction to the node. Absent until the first push, and on a payment that waits for its answer. The node's text is plain text: control characters and characters that reorder or hide text (bidirectional overrides, zero-width characters, line separators) escaped, at most 256 characters, the last one `…` when it was cut.",
         "properties": {
           "attempts": {
             "type": "integer",
@@ -3498,7 +3498,7 @@
               "refused",
               "unreachable"
             ],
-            "description": "`accepted`: the node's pool took it. `refused`: the node answered with an error. `unreachable`: no answer from the node."
+            "description": "`accepted`: the node's pool took it. `refused`: the node answered with an error. `unreachable`: no answer from the node, or the node no longer holds it."
           },
           "last_attempt_at": {
             "type": "string",
@@ -3507,10 +3507,6 @@
           "last_error": {
             "type": "string",
             "description": "The node's text for the last push that failed. Kept after a later push is accepted: read it with `accepted_once` and `last_outcome`."
-          },
-          "next_attempt_height": {
-            "type": "integer",
-            "description": "The height from which a refresh pushes it again. Only while the payment is `finalized` or `posted`."
           },
           "accepted_once": {
             "type": "boolean",
@@ -4602,7 +4598,7 @@
               },
               "reason": {
                 "type": "string",
-                "description": "Why: for `*.state_changed` the end-state reason; for `slate.unmatched` `unknown_slate`; for `slate.refused` `receipts_full` (a payment refused at an open receipt cap: not signed, not stored, nothing cancelled) or `payment_check` (the payment check refused the payment; `cap` is `payment_check`); for `events.skipped` `lagged` or `pruned`; for `relay.updated` `home_unreachable` or the transport's reason."
+                "description": "Why: for `*.state_changed` the end-state reason; for `slate.unmatched` `unknown_slate` (kept on the mailbox for up to a day for the other install of this wallet) or `unknown_slate_refused` (too many others wait: it is gone and must be sent again); for `slate.refused` `receipts_full` (a payment refused at an open receipt cap: not signed, not stored, nothing cancelled) or `payment_check` (the payment check refused the payment; `cap` is `payment_check`); for `events.skipped` `lagged` or `pruned`; for `relay.updated` `home_unreachable` or the transport's reason."
               },
               "error": {
                 "type": "string",

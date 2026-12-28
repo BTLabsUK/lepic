@@ -3,6 +3,7 @@
 //! (RFC 0003 §5.19); `lepic epictx open`: an `.epictx` file shown as JSON (§5.10).
 
 use lepic_primitives::amount::Amount;
+use lepic_wallet::WalletError;
 use lepic_wallet::details::TransactionDetails;
 use lepic_wallet::send::{SendError, SendRequest};
 use lepic_wallet::state::state_name;
@@ -61,13 +62,13 @@ impl<H: Host> Run<'_, H> {
                 let require = self.settings.epic1_require_proof;
                 let (paid, repeated) =
                     pay(&opened, &relays, args, &data_dir, (ttl, require)).await?;
-                paid_report(&opened, paid, repeated).await?
+                paid_report(&opened, paid, repeated).await
             }
             Epic1Command::PostNext(args) => {
                 let paid = book
                     .epic1_post_next(&relays, slate_id(&args.slate_id)?)
                     .await?;
-                paid_report(&opened, paid, false).await?
+                paid_report(&opened, paid, false).await
             }
             Epic1Command::Answers => Report::Epic1Answers(Epic1AnswersReport {
                 answers: book
@@ -314,14 +315,32 @@ fn answer_entry(view: Epic1AnswerView) -> Epic1AnswerReport {
 }
 
 /// The report of a payment, with the amount, fee and state of its stored transaction, so a
-/// payment to an epic1 address reads like a send to any other address.
+/// payment to an epic1 address reads like a send to any other address. Without them when the
+/// transaction cannot be read: the payment is stored, and a failed command reads as one that
+/// is not.
 async fn paid_report<N: lepic_node::NodeApi + 'static>(
     opened: &Opened<N>,
     paid: Epic1Paid,
     repeated: bool,
-) -> Result<Report, CliError> {
-    let details = opened.wallet.sent_with_slate(paid.slate_id).await?;
-    Ok(paid_report_of(paid, repeated, details.as_ref()))
+) -> Report {
+    let details = opened.wallet.sent_with_slate(paid.slate_id).await;
+    paid_report_read(paid, repeated, details)
+}
+
+fn paid_report_read(
+    paid: Epic1Paid,
+    repeated: bool,
+    details: Result<Option<TransactionDetails>, WalletError>,
+) -> Report {
+    let details = details.unwrap_or_else(|error| {
+        tracing::warn!(
+            tx_id = paid.tx_id.0,
+            %error,
+            "the payment is stored, its transaction could not be read"
+        );
+        None
+    });
+    paid_report_of(paid, repeated, details.as_ref())
 }
 
 fn paid_report_of(paid: Epic1Paid, repeated: bool, details: Option<&TransactionDetails>) -> Report {
@@ -363,9 +382,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_paid_report_names_no_proof_address() {
-        let paid = Epic1Paid {
+    fn paid() -> Epic1Paid {
+        Epic1Paid {
             tx_id: lepic_store::TxId(7),
             slate_id: SlateId::from_bytes([4; 16]),
             address: "epic1test".into(),
@@ -377,8 +395,28 @@ mod tests {
             }],
             posted: Some(0),
             uncertain: None,
+        }
+    }
+
+    #[test]
+    fn a_payment_whose_transaction_cannot_be_read_is_reported_without_its_details() {
+        let Report::Epic1Paid(report) = paid_report_read(paid(), false, Err(WalletError::Locked))
+        else {
+            panic!("a payment reads as a payment");
         };
-        let json = serde_json::to_value(paid_report_of(paid, false, None)).unwrap();
+        assert_eq!(
+            (report.tx_id, report.slate_id, report.posted),
+            (7, SlateId::from_bytes([4; 16]).to_string(), Some(0))
+        );
+        assert_eq!(
+            (report.amount, report.fee, report.state),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_paid_report_names_no_proof_address() {
+        let json = serde_json::to_value(paid_report_of(paid(), false, None)).unwrap();
         let mut fields: Vec<&str> = json
             .as_object()
             .unwrap()

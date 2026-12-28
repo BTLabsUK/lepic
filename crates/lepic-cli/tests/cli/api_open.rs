@@ -300,7 +300,7 @@ fn a_sealed_send_is_read_received_and_answered_sealed() {
             .run(client, &["contact", "open-sealed", reply.to_str().unwrap()])
             .ok()
             .json();
-        assert_eq!(finalized["action"], "finalized", "{finalized}");
+        assert_eq!(finalized["action"], "posted", "{finalized}");
         assert_eq!(client.node.pushed_transactions().len(), 1);
     });
 }
@@ -369,7 +369,7 @@ fn a_sealed_invoice_waits_for_approval_and_is_paid_sealed() {
             .run(client, &["contact", "open-sealed", reply.to_str().unwrap()])
             .ok()
             .json();
-        assert_eq!(finalized["action"], "finalized", "{finalized}");
+        assert_eq!(finalized["action"], "posted", "{finalized}");
         assert_eq!(client.node.pushed_transactions().len(), 1);
     });
 }
@@ -546,5 +546,105 @@ fn a_repeated_open_hands_back_the_stored_answer_with_frames_when_asked() {
         let stored = http(socket, "GET", &path, None).ok();
         assert_eq!(stored["text"], answer.as_str(), "{stored}");
         assert!(stored.get("qr_frames").is_none(), "{stored}");
+    });
+}
+
+/// The answer of a sealed invoice serve paid and no longer keeps is not sealed again once the
+/// contact is gone: a refusal that names the payment, not one of an unknown payment.
+#[test]
+fn an_answer_that_cannot_be_sealed_again_is_no_handoff() {
+    let Paired {
+        host,
+        payer,
+        payer_side,
+        shop,
+        shop_side,
+        ..
+    } = paired();
+    host.fund(SENDER_MNEMONIC, 1, FUNDING, 2);
+    payer.run(&host, &["wallet", "scan"]).ok();
+    let (_, id, tx_id) = invoice(&shop, &host, "1.5", "sealed.slate");
+    let sealed = seal(&shop, &host, &shop_side, tx_id);
+    let again = host.without_interrupt();
+    serving(host, &payer, |socket, _| {
+        post(socket, "/api/v1/open", &json!({ "text": sealed })).ok();
+        let path = format!("/api/v1/payments/{id}/approve");
+        post(socket, &path, &json!({ "amount": "1.5" })).ok();
+    });
+    support::with_settings(&payer, SENDER_MNEMONIC, |repos| {
+        repos.delete_setting(&format!("api.payment.{id}"))
+    });
+    payer.run(&again, &["contact", "remove", &payer_side]).ok();
+    serving(again, &payer, |socket, _| {
+        let path = format!("/api/v1/payments/{id}/handoff");
+        let refused = problem(&http(socket, "GET", &path, None), 409, "no_handoff");
+        assert_eq!(refused["payment_id"], id.as_str(), "{refused}");
+    });
+}
+
+/// Serve stopped after the wallet signed the payment of an invoice handed in here and before
+/// serve dropped the invoice and kept the answer. Once serve is back it still hands the answer
+/// back, and the paid invoice no longer waits for approval.
+#[test]
+fn an_invoice_paid_as_serve_stopped_still_hands_its_answer_back() {
+    let Paired {
+        host,
+        payer,
+        shop,
+        shop_side,
+        ..
+    } = paired();
+    host.fund(SENDER_MNEMONIC, 1, FUNDING, 2);
+    payer.run(&host, &["wallet", "scan"]).ok();
+    let (plain, plain_id, _) = invoice(&shop, &host, "1", "plain.slate");
+    let (_, sealed_id, tx_id) = invoice(&shop, &host, "1.5", "sealed.slate");
+    let sealed = seal(&shop, &host, &shop_side, tx_id);
+    let ids = [&plain_id, &sealed_id];
+    let paying = host.without_interrupt();
+    let again = host.without_interrupt();
+
+    serving(host, &payer, |socket, _| {
+        for file in [&plain, &sealed] {
+            post(socket, "/api/v1/open", &json!({ "text": file })).ok();
+        }
+    });
+    let held = support::with_settings(&payer, SENDER_MNEMONIC, |repos| {
+        repos.settings_with_prefix("api.held.")
+    });
+    assert_eq!(held.len(), 2, "{held:?}");
+    serving(paying, &payer, |socket, _| {
+        for (id, amount) in ids.iter().zip(["1", "1.5"]) {
+            let path = format!("/api/v1/payments/{id}/approve");
+            post(socket, &path, &json!({ "amount": amount })).ok();
+        }
+    });
+    support::with_settings(&payer, SENDER_MNEMONIC, |repos| {
+        for (key, row) in &held {
+            repos.put_setting(key, row)?;
+        }
+        for id in ids {
+            repos.delete_setting(&format!("api.payment.{id}"))?;
+        }
+        Ok(())
+    });
+
+    serving(again, &payer, |socket, client| {
+        let status = http(socket, "GET", "/api/v1/status", None).ok();
+        assert_eq!(status["payments"]["open"]["needs_approval"], 0, "{status}");
+        let waiting = http(socket, "GET", "/api/v1/payments?state=needs_approval", None).ok();
+        assert_eq!(waiting["items"], json!([]), "{waiting}");
+        for (id, command) in ids
+            .iter()
+            .zip([["tx", "finalize"], ["contact", "open-sealed"]])
+        {
+            let path = format!("/api/v1/payments/{id}/handoff");
+            let handoff = http(socket, "GET", &path, None).ok();
+            assert_eq!(is_sealed_format(&handoff), command[0] == "contact");
+            let reply = shop.path(&format!("{id}.response"));
+            std::fs::write(&reply, text(&handoff, "text")).unwrap();
+            shop.run(client, &[command[0], command[1], reply.to_str().unwrap()])
+                .ok();
+        }
+        assert_eq!(client.node.pushed_transactions().len(), 2);
     });
 }

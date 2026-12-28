@@ -70,8 +70,8 @@ not picked. A retry of the whole message picks again.
 
 The same sealed bytes go to each. The outbox stores the result per mailbox. The entry is posted
 when one mailbox took it, and the mailboxes that did not are tried again on the outbox's schedule
-until the message is answered or ends. A route of the form `key@host`, which posts to one mailbox
-only, is not written for native mail.
+until the message is answered or ends. A post that pays leaves no copies for later. A route of the
+form `key@host`, which posts to one mailbox only, is not written for native mail.
 
 | Mail | Goes to |
 |---|---|
@@ -152,7 +152,7 @@ owed, so a crash leaves it queued. Each route a post tries has its own row: a li
 slot on the mailboxes picked for it, at once. A row of the last kind is posted once any mailbox
 takes it. The row stores each mailbox that took a copy; until the message is answered or ends, the
 mailboxes that did not take it are tried again on the waits below, and a mailbox that took a copy
-gets none again.
+gets none again. A post that pays owes no copies.
 
 A payment row stores one copy per mailbox: `taken`, `owed` (refused, not sent or not answered)
 or `cancel` (answered elsewhere while this mailbox still holds a copy). A refusal that says the
@@ -174,12 +174,16 @@ step:
 | Sent and not answered | `uncertain` | The same bytes on the same route after the wait |
 
 The waits are 30 seconds, 2 minutes, 10 minutes and 30 minutes, the last repeating; a mailbox's
-own wait counts when it is longer. A payment's row with a cutoff height is tried until the
-cutoff and is only marked stuck a day after the payment's newest row was stored; the mark changes
-nothing. A payment's row without a cutoff ends `failed` after 7 days, the time a mailbox keeps a
-message. Any other mail still not posted a day after it was stored ends `failed` as stuck. A row
-of a payment ends `failed` once the chain reaches the payment's cutoff height; a post that waits for a later try reads the wallet's confirmed tip first and waits while
-the wallet has none.
+own wait counts when it is longer. They do not apply to a post that pays: the first slate of a
+send and the signed answer to an invoice go out only in the call that made them or in one the
+user asked for. On the last route such a post ends `failed`, or stays `uncertain`, and is marked
+stuck at once. The answer to a
+payment is tried until the cutoff height and is only marked stuck a day after the payment's newest
+row was stored; the mark changes nothing. A payment's row without a cutoff ends `failed` after 7
+days, the time a mailbox keeps a message. Any other mail still not posted a day after it was stored
+ends `failed` as stuck. A row of a payment ends `failed` once the chain reaches the payment's cutoff
+height; a post that waits for a later try reads the wallet's confirmed tip first and waits while the
+wallet has none.
 
 An `uncertain` post may have arrived, so the wallet never moves on from it by itself. The host
 asks for the next route: `lepic epic1 post-next <SLATE_ID>` or
@@ -211,7 +215,7 @@ ends the FFI loop until the next `set_delivery`.
 
 | Trigger | Passed by | Does |
 |---|---|---|
-| `Open` | The first tick of a loop | Reconnects at once and tries the whole outbox |
+| `Open` | The first tick of a loop | Reconnects at once and tries every outbox row that does not pay |
 | `Foreground` | The other timed ticks, and `POST /sync` | Asks the mailboxes what waits, keeps the reconnect and retry waits |
 | `Pull` | `delivery_wake` and `lepic contact collect` | As `Open` |
 | `Push` | A tick after a push or a completed pairing, and in the FFI after a mailbox switch | Reads what the sessions queued and asks the mailboxes nothing |

@@ -64,10 +64,10 @@ pub enum WalletError {
     /// refresh confirms it.
     #[error("transaction {0} is already on chain")]
     OnChain(TxId),
-    /// The send left the wallet, posted, pushed to the node or a paid invoice, so the chain may
-    /// still mine it, and it is not cancelled: spending its inputs back
-    /// ([`crate::Wallet::recover`]) ends it. Names the send to spend back: for either entry of a
-    /// send to the wallet itself, its outgoing entry.
+    /// The send left the wallet, posted, pushed to the node, given out as a finished payment or
+    /// a paid invoice, so the chain may still mine it, and it is not cancelled: spending its inputs
+    /// back ([`crate::Wallet::recover`]) ends it. Names the send to spend back: for either entry of
+    /// a send to the wallet itself, its outgoing entry.
     #[error("transaction {0} left the wallet and needs its inputs spent back")]
     NeedsSpendBack(TxId),
     /// The node's transaction pool holds the transaction's kernel, so it may still be mined

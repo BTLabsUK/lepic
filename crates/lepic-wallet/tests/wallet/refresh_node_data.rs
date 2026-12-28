@@ -825,7 +825,7 @@ fn a_kernel_height_above_the_tip_changes_nothing_through_the_node_client() {
 }
 
 #[test]
-fn expires_a_finalized_transaction_past_its_ttl() {
+fn keeps_a_finalized_transaction_past_its_ttl() {
     let (sender, funding) = funded();
     let sent = send_with_ttl(&sender);
     sender
@@ -841,11 +841,11 @@ fn expires_a_finalized_transaction_past_its_ttl() {
     let outcome = sender.harness.block_on(sender.wallet.refresh()).unwrap();
 
     assert!(
-        matches!(outcome, RefreshOutcome::Refreshed(summary) if summary.expired_transactions == 1),
+        matches!(outcome, RefreshOutcome::Refreshed(summary) if summary.expired_transactions == 0),
         "{outcome:?}"
     );
-    assert_eq!(state(&sender, sent), TxState::Expired);
-    assert_eq!(status(&sender, &funding), OutputStatus::Unspent);
+    assert_eq!(state(&sender, sent), TxState::Finalized);
+    assert_eq!(status(&sender, &funding), OutputStatus::Locked);
 }
 
 #[test]

@@ -60,13 +60,18 @@ use jiff::Timestamp;
 use lepic_epicbox::{MailboxError, RelayEndpoint};
 use lepic_methods::epicbox::Epicbox;
 use lepic_node::NodeApi;
-use lepic_store::{AccountIndex, ContactId, ContactState, PairingId, SealMode, StoreError};
+use lepic_store::{
+    AccountIndex, ContactId, ContactState, PairingId, Repositories, SealMode, StoreError,
+};
 use lepic_wallet::Wallet;
 use lepic_wallet::error::WalletError;
 use lepic_wallet::extension::ContactNotices;
+use lepic_wallet::finalize::FinalizeError;
+use lepic_wallet::invoice::InvoiceError;
 use lepic_wallet::method::Method;
 use lepic_wallet::notice::Notice;
 use lepic_wallet::ports::{SecretVault, StoreOpener};
+use lepic_wallet::send::{CarriedSend, SendError, StoreCarried};
 use thiserror::Error;
 
 pub use collect::{CollectReport, CollectTrigger};
@@ -197,6 +202,7 @@ where
                 .contact_book()
                 .send_contact_notice(contact, notice)
                 .await
+                .map(|_queued| ())
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
@@ -515,7 +521,7 @@ pub enum ContactError {
     #[error("invoice was not handled")]
     Invoice(#[source] lepic_wallet::invoice::InvoiceError),
     #[error("slate was not finalized")]
-    Finalize(#[source] lepic_wallet::finalize::FinalizeError),
+    Finalize(#[source] FinalizeError),
     #[error("payment was not sent")]
     Send(#[source] lepic_wallet::send::SendError),
     /// A payment to a contact was stored and its inputs locked, a later step failed, and
@@ -527,6 +533,9 @@ pub enum ContactError {
         cause: Box<ContactError>,
         cancel: WalletError,
     },
+    /// The slate file of a payment to a contact was not written, and the payment was cancelled.
+    #[error("the slate was not written, so the payment was cancelled")]
+    NotWritten(#[source] lepic_transport::error::TransportError),
     /// The text is larger than this call reads.
     #[error("text is larger than {max} bytes")]
     TooLarge { max: usize },
@@ -623,6 +632,58 @@ pub(crate) fn new_id<R: rand_core::CryptoRng + ?Sized>(rng: &mut R) -> [u8; 16] 
 /// either finds the other.
 pub(crate) fn pairing_id_of(contact: ContactId) -> PairingId {
     PairingId(contact.0)
+}
+
+/// `store` as what a send, an invoice or an invoice payment stores in its own write. Its error
+/// comes back through [`send_error`] or [`invoice_error`].
+pub(crate) fn carry<F>(store: F) -> StoreCarried
+where
+    F: Fn(
+            &mut dyn Repositories,
+            CarriedSend<'_>,
+            &mut (dyn rand_core::CryptoRng + Send),
+        ) -> Result<(), ContactError>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(move |repos, send, rng| {
+        store(repos, send, rng)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    })
+}
+
+/// The error of a send, or the one its [`carry`] ended with.
+pub(crate) fn send_error(error: SendError) -> ContactError {
+    match error {
+        SendError::Carried(error) => match error.downcast::<ContactError>() {
+            Ok(error) => *error,
+            Err(error) => ContactError::Send(SendError::Carried(error)),
+        },
+        error => ContactError::Send(error),
+    }
+}
+
+/// The error of a finalize, or the one its [`lepic_wallet::finalize::FinalizeCarried`] ended with.
+pub(crate) fn finalize_error(error: FinalizeError) -> ContactError {
+    match error {
+        FinalizeError::Carried(error) => match error.downcast::<ContactError>() {
+            Ok(error) => *error,
+            Err(error) => ContactError::Finalize(FinalizeError::Carried(error)),
+        },
+        error => ContactError::Finalize(error),
+    }
+}
+
+/// The error of an invoice or its payment, or the one its [`carry`] ended with.
+pub(crate) fn invoice_error(error: InvoiceError) -> ContactError {
+    match error {
+        InvoiceError::Carried(error) => match error.downcast::<ContactError>() {
+            Ok(error) => *error,
+            Err(error) => ContactError::Invoice(InvoiceError::Carried(error)),
+        },
+        error => ContactError::Invoice(error),
+    }
 }
 
 /// The wallet's shared generator, borrowed for code generic over a sized generator.

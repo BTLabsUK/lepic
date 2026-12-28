@@ -9,12 +9,12 @@ use lepic_wallet_contacts::{
     ReceiptOnChain, ReceiptVerdict, WalletContacts, parse_mailbox,
 };
 
-use super::contact::slate_purpose;
+use super::contact::{slate_id, slate_purpose};
 use super::{DEFAULT_ACCOUNT, ScratchFile, Session};
 use crate::api::error::{WalletError, WalletErrorKind};
 use crate::api::types::{
     ContactRelayMode, Epic1AnswerView, Epic1Attempt, Epic1Link, Epic1LinkRead, Epic1NotRead,
-    Epic1NotReadReason, Epic1Paid, Epic1Restored, EpictxView, PaymentProofCheck,
+    Epic1NotReadReason, Epic1Paid, Epic1Restored, EpictxView, MailboxRefusal, PaymentProofCheck,
     PaymentProofVerdict, SendOptions, SlateWire,
 };
 
@@ -72,6 +72,11 @@ fn paid(paid: lepic_wallet_contacts::Epic1Paid) -> Epic1Paid {
                 host: attempt.host,
                 error: attempt.error,
                 uncertain: attempt.uncertain,
+                refusal: attempt.refusal.map(|refusal| MailboxRefusal {
+                    reason: refusal.reason,
+                    retry_after_secs: refusal.retry_after.map(|wait| wait.as_secs()),
+                    retryable: refusal.retryable,
+                }),
             })
             .collect(),
         // At most three transports.
@@ -192,6 +197,21 @@ impl Session {
             )
             .await?;
         Ok(paid(done))
+    }
+
+    pub(crate) async fn epic1_post_next(
+        &self,
+        slate: &str,
+        mode: ContactRelayMode,
+    ) -> Result<Epic1Paid, WalletError> {
+        let id = slate_id(slate)?;
+        let relays = self.contact_relays(mode)?;
+        let posted = self
+            .engine
+            .contact_book()
+            .epic1_post_next(&relays, id)
+            .await?;
+        Ok(paid(posted))
     }
 
     pub(crate) async fn epic1_proof(&self, tx_id: u32) -> Result<Option<String>, WalletError> {

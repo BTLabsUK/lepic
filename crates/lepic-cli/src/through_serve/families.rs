@@ -10,9 +10,9 @@ use crate::cli::{
     Command, ContactArgs, ContactCommand, ContactExportArgs, ContactImportArgs, ContactInviteArgs,
     ContactPayloadAckArgs, ContactPayloadArgs, ContactPayloadCommand, ContactPayloadPostArgs,
     DomainCommand, DomainFileArgs, Epic1Args, Epic1Command, Epic1PayArgs, EpictxCommand,
-    EpictxOpenArgs, InPersonArgs, InPersonCodeArg, InPersonCommand, InPersonInvoiceArgs,
-    InPersonPayArgs, InPersonReadArgs, InPersonReceiveArgs, InPersonScanArg, InPersonSendArgs,
-    InPersonTakeArgs, OutFileArg, SelectionArg, SpendArgs,
+    EpictxOpenArgs, InPersonAnswerArgs, InPersonArgs, InPersonCodeArg, InPersonCommand,
+    InPersonInvoiceArgs, InPersonPayArgs, InPersonReadArgs, InPersonReceiveArgs, InPersonScanArg,
+    InPersonSendArgs, InPersonTakeArgs, OutFileArg, SelectionArg, SpendArgs,
 };
 use crate::commands::files;
 
@@ -223,6 +223,10 @@ pub(super) fn in_person(command: &Command, args: &InPersonArgs) -> Option<Call> 
             ..
         })
         | InPersonCommand::Post(_)
+        | InPersonCommand::Answer(InPersonAnswerArgs {
+            out: OutFileArg { out: None },
+            ..
+        })
         | InPersonCommand::Answers(_)
         | InPersonCommand::Finalize(_) => Call::command(command),
         InPersonCommand::Send(InPersonSendArgs {
@@ -264,7 +268,7 @@ pub(super) fn in_person(command: &Command, args: &InPersonArgs) -> Option<Call> 
                 })))
             }))
         }
-        InPersonCommand::Invoice(_) | InPersonCommand::Send(_) => None,
+        InPersonCommand::Invoice(_) | InPersonCommand::Send(_) | InPersonCommand::Answer(_) => None,
     }
 }
 

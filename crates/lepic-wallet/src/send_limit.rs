@@ -26,7 +26,8 @@ pub(crate) fn local_cutoff(
     Ok(repos.tx_marks(tx_id)?.local_cutoff)
 }
 
-/// The height a send ends at: the earlier of its slate's TTL cutoff and its local cutoff.
+/// The height from which a send is neither finalized nor posted, and an unanswered one ends: the
+/// earlier of its slate's TTL cutoff and its local cutoff.
 pub(crate) fn effective_cutoff(
     repos: &dyn Repositories,
     tx_id: TxId,

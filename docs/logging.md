@@ -170,7 +170,7 @@ scan's; `node behind the scan, rewards kept` (`info`, fields `height`, the node'
 
 `inputs reorged, waiting` (`warn`, fields `tx_id` and `inputs`, the number of inputs gone) is
 logged when a refresh keeps a posted send whose inputs a reorganisation took: the transactions
-that made them lost their block. The send is pushed again once they are mined again. `inputs
+that made them lost their block. The wallet does not push the send again by itself. `inputs
 reorged, expired` (`warn`, same fields) is logged when such a send is still waiting 60 blocks
 after the wallet first saw it waiting: it ends `expired` and its coins go back to the
 transactions that made them. See ADR 0071.
@@ -184,16 +184,17 @@ state, all at `info` with `tx_id`:
   the node's answer: `accepted`, `already_on_chain`, `spent_inputs` (the node refused it and its
   inputs are gone), `held` (the pool holds it already), `over_capacity` (the pool is full),
   `chain_unread` (the node could not read its chain), `refused` (the pool refused it for cause)
-  or `unreachable` (no answer, or one the wallet does not know). Only `refused` and
-  `spent_inputs` count as a refusal; the others are tried again. The push is recorded as
-  `unreachable` before it goes out and the answer replaces it after, so a stop in between
-  reads as a push with no answer.
+  or `unreachable` (no answer, or one the wallet does not know). Only `refused` and `spent_inputs`
+  count as a refusal. No push is repeated by the wallet itself. The push is recorded as
+  `unreachable` before it goes out and the answer replaces it after, so a stop in between reads as a
+  push with no answer.
 - `transaction not pushed` (`outcome` `not_ready`): the node said it does not take
-  transactions yet, so nothing went out and nothing is recorded; the next refresh pushes.
+  transactions yet, so nothing went out and nothing is recorded.
 - `push not recorded` (`warn`, `error`): the store could not record the node's answer to a
   push; the stored push stays `unreachable`.
-- `transaction pending` (`height`): after a push that leaves the payment open, the height from
-  which a refresh pushes it again while neither pool nor chain holds it.
+- `transaction looked up at the node` (`held`): a refresh asked the node for a payment it was
+  given; `held` is false when neither its pool nor its chain has it and the stem window is over.
+
 - `kernel found in the node pool`: a refresh, a re-post, a cancel or a spend back found the
   payment in the pool.
 - `transaction within the stem window`: its last push, not refused, is under 5 minutes and 10

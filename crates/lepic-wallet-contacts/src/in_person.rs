@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::Timestamp;
 use lepic_crypto::PublicKey;
@@ -51,13 +52,15 @@ use lepic_transport::host_rule::{self, HostReport};
 use lepic_transport::transport::{BoxFuture, Location};
 use lepic_wallet::account::{DEFAULT_ACCOUNT_LABEL, parent_key_id};
 use lepic_wallet::event::{Event, InPersonAnswerEvent, InPersonAnswerRefusedEvent};
-use lepic_wallet::finalize::{FinalizeError, Finalized};
-use lepic_wallet::invoice::{INVOICE_TTL_MARGIN_BLOCKS, InvoiceError, InvoiceRequest, PayRequest};
+use lepic_wallet::finalize::{FinalizeCarried, FinalizeError, Finalized};
+use lepic_wallet::invoice::{
+    INVOICE_TTL_MARGIN_BLOCKS, InvoiceError, InvoiceRequest, PayRequest, payment_past_cutoff,
+};
 use lepic_wallet::namespace::check_code;
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 use lepic_wallet::receive::ReceiveRequest;
 use lepic_wallet::selection::SelectionOptions;
-use lepic_wallet::send::{Delivery, SendRequest};
+use lepic_wallet::send::{Delivery, SendRequest, StoreCarried};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
@@ -72,7 +75,7 @@ use super::direct::InPersonDirect;
 use super::keys::contact_network;
 use super::relay::{check_online, mailbox_host, parse_host};
 use super::{ContactError, ContactRelays, LockedRng, RelayMode};
-use crate::{ContactBook, file_method, hex};
+use crate::{ContactBook, carry, file_method, finalize_error, hex, invoice_error, send_error};
 
 /// The TTL of an in-person code, in blocks past the chain tip, for a caller that passes no
 /// `ttl_blocks` (the CLI, tests). The expiry is the app's choice: an app passes its own, and
@@ -169,6 +172,10 @@ pub enum InPersonRefusal {
     /// repeat issues nothing new and returns the stored code only for the same request.
     #[error("this slate id was issued before with another account, amount or message")]
     RepeatDiffers,
+    /// Another answer to the code has the same check code, so the check code does not tell
+    /// which one the other screen shows. Nothing was finalized.
+    #[error("another answer to this code has the same check code")]
+    SameCode,
 }
 
 /// An in-person invoice to show.
@@ -291,8 +298,9 @@ pub struct InPersonPaid {
     pub slate_id: SlateId,
     /// The sealed answer, to show when it is not posted.
     pub envelope: Vec<u8>,
-    /// The check code the other screen shows for this answer. Show it only once the answer is
-    /// posted, as [`ContactBook::in_person_post`] returns it.
+    /// The check code the other screen shows for this answer. Show it only once the other side
+    /// has the answer: posted, as [`ContactBook::in_person_post`] returns it, or taken from this
+    /// screen.
     pub check_code: String,
     pub mailbox: Option<HostReport>,
 }
@@ -584,6 +592,32 @@ fn record_answer(
     Ok((number, same_code, false))
 }
 
+/// Names `answer` as the finalized one of the code of `slate_id` and closes the code. With
+/// `by_code` it fails with [`InPersonRefusal::SameCode`] when another answer has the same check
+/// code, unless `answer` was finalized before.
+fn note_finalized(
+    repos: &mut dyn Repositories,
+    slate_id: SlateId,
+    answer: u32,
+    by_code: bool,
+) -> Result<(), ContactError> {
+    let mut state = load_code(repos, slate_id)?;
+    if state.finalized == Some(answer) {
+        return Ok(());
+    }
+    let picked = (state.answers.iter())
+        .find(|stored| stored.number == answer)
+        .ok_or(refused(InPersonRefusal::NoAnswer))?;
+    let mut others = state.answers.iter().filter(|other| other.number != answer);
+    if by_code && others.any(|other| other.check_code == picked.check_code) {
+        return Err(refused(InPersonRefusal::SameCode));
+    }
+    state.finalized = Some(answer);
+    state.closed = true;
+    repos.put_setting(&code_key(slate_id), &to_text(&state, "in-person code")?)?;
+    Ok(())
+}
+
 /// Why an answer to a code was refused for good, as [`Event::InPersonAnswerRefused`] and a
 /// direct route's listener say it: `already_finalized`, `cancelled`, `expired`, `inputs_spent`
 /// or `bad_answer`. `None` for a failure that passes, such as the node not answering: the
@@ -856,10 +890,180 @@ type AnswerMailbox = (String, String, HostReport);
 
 /// What a code carries besides its slate and reply key.
 struct CodeMade {
+    network: Network,
+    account: AccountIndex,
     kind: CodeKind,
+    mailbox: Option<ReplyMailbox>,
     direct: Option<DirectRoute>,
     claim: Option<ClaimSigner>,
     shared_slot: bool,
+}
+
+impl CodeMade {
+    /// The code of `slate`, stored with its state in the write of `repos`.
+    fn store(
+        &self,
+        repos: &mut dyn Repositories,
+        keychain: &Keychain,
+        tx_id: TxId,
+        slate: &Slate,
+        now: Timestamp,
+    ) -> Result<InPersonCode, ContactError> {
+        let slate_id = slate.id();
+        let ttl_cutoff = slate
+            .ttl_cutoff_height()
+            .ok_or(refused(InPersonRefusal::NoTtl))?
+            .value();
+        let reply = reply_secret(keychain, self.network, self.account, slate_id)?;
+        let mut tail = Tail::new(
+            Some(TailReplyKey::from_bytes(*reply.public_key().as_bytes())),
+            self.mailbox.clone(),
+            Vec::new(),
+        )
+        .map_err(|error| native_error(error.into()))?;
+        if let Some(direct) = &self.direct {
+            tail = tail.with_direct_route(direct.clone());
+        }
+        let mut bytes = NativeSlate::new(slate.clone(), tail)
+            .map_err(native_error)?
+            .encode(self.network);
+        // The claim is signed last, over the whole code before it.
+        if let Some(claim) = &self.claim {
+            let signer = domain_signer(keychain, self.network, Some(&claim.domain))?
+                .ok_or(ContactError::Domain(lepic_contact::DomainError::Name))?;
+            // Only an I1 is signed, and only invoices carry a claim.
+            bytes = signer
+                .sign_request(
+                    &bytes,
+                    contact_network(self.network),
+                    u64::try_from(now.as_second()).unwrap_or(0),
+                )
+                .map_err(|_| refused(InPersonRefusal::WrongStage))?;
+        }
+        let mailbox = self
+            .mailbox
+            .as_ref()
+            .map(|mailbox| mailbox.address().to_owned());
+        let state = CodeState {
+            tx_id: tx_id.0,
+            account: self.account.0,
+            kind: self.kind,
+            ttl_cutoff,
+            mailbox: mailbox.clone(),
+            closed: false,
+            finalized: None,
+            answers: Vec::new(),
+            shared_slot: self.shared_slot && mailbox.is_some(),
+            bytes: Some(hex::encode(&bytes)),
+        };
+        repos.put_setting(&code_key(slate_id), &to_text(&state, "in-person code")?)?;
+        Ok(InPersonCode {
+            tx_id,
+            slate_id,
+            bytes,
+            ttl_cutoff,
+            mailbox,
+        })
+    }
+}
+
+/// Where the answer to a scanned code goes, and what is kept of it besides the answer.
+struct AnswerMade {
+    network: Network,
+    account: AccountIndex,
+    kind: CodeKind,
+    reply_to: EncPublicKey,
+    mailbox: Option<AnswerMailbox>,
+    direct: Vec<RouteEntry>,
+}
+
+impl AnswerMade {
+    /// `answer` sealed to the code's reply key, stored in the write of `repos`.
+    fn store(
+        &self,
+        repos: &mut dyn Repositories,
+        tx_id: TxId,
+        answer: &Slate,
+        rng: &mut LockedRng<'_>,
+    ) -> Result<InPersonPaid, ContactError> {
+        let slate_id = answer.id();
+        let check = check_code(&answering_excess(answer)?);
+        let body = NativeSlate::new(answer.clone(), Tail::empty())
+            .map_err(native_error)?
+            .encode(self.network);
+        let envelope = seal_tx(
+            contact_network(self.network),
+            &self.reply_to,
+            TxKey::Seal(HintRule::ReplyKey),
+            &TxContent::new(body),
+            None,
+            rng,
+        )
+        .map_err(ContactError::Encode)?;
+        let (mailbox_key, host, report) = match self.mailbox.clone() {
+            Some((key, host, report)) => (Some(key), Some(host), Some(report)),
+            None => (None, None, None),
+        };
+        let state = ReplyState {
+            tx_id: tx_id.0,
+            account: self.account.0,
+            kind: self.kind,
+            envelope: hex::encode(&envelope),
+            mailbox_key,
+            mailbox: host,
+            check_code: check.clone(),
+            posted: false,
+            direct: self
+                .direct
+                .iter()
+                .map(|route| (route.method.as_str().to_owned(), route.value.clone()))
+                .collect(),
+        };
+        repos.put_setting(&reply_key(slate_id), &to_text(&state, "in-person answer")?)?;
+        Ok(InPersonPaid {
+            tx_id,
+            slate_id,
+            envelope,
+            check_code: check,
+            mailbox: report,
+        })
+    }
+}
+
+/// What a [`carry`] made in the operation's write, for its caller to return.
+pub(crate) struct Made<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Clone for Made<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Made<T> {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    pub(crate) fn set(&self, made: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
+    }
+
+    /// What was made. An operation that stored its transaction ran its [`carry`], so nothing
+    /// made is a fault here.
+    pub(crate) fn take(&self, what: &'static str) -> Result<T, ContactError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| corrupt(what).into())
+    }
+}
+
+/// The code an invoice or a send stored.
+fn made_code(code: &Made<InPersonCode>, shared_slot: bool) -> Result<InPersonCode, ContactError> {
+    let code = code.take("in-person code")?;
+    info!(tx_id = %code.tx_id, online = code.mailbox.is_some(), shared_slot, "in-person code made");
+    Ok(code)
 }
 
 /// The tail record of the direct routes `entries`; none for none. Refuses an `epicbox` entry,
@@ -959,8 +1163,18 @@ where
             return Ok(code);
         }
         let account = request.account;
-        let (tx_id, slate, _) = self
-            .wallet
+        let slate_id = request.slate_id.unwrap_or_else(|| self.new_slate_id());
+        let mailbox = self.reply_mailbox(relays, account, slate_id, request.shared_slot)?;
+        let (carried, code) = self.carried_code(CodeMade {
+            network: self.wallet.config().network,
+            account,
+            kind: CodeKind::Invoice,
+            mailbox,
+            direct,
+            claim: request.claim,
+            shared_slot: request.shared_slot,
+        })?;
+        self.wallet
             .issue_unsent_as(
                 &file_method(),
                 InvoiceRequest {
@@ -974,25 +1188,18 @@ where
                 Delivery::Export {
                     to: Location::File(PathBuf::new()),
                 },
-                request.slate_id,
+                Some(slate_id),
+                Some(carried),
             )
             .await
-            .map_err(ContactError::Invoice)?;
-        let made = CodeMade {
-            kind: CodeKind::Invoice,
-            direct,
-            claim: request.claim,
-            shared_slot: request.shared_slot,
-        };
-        match self.store_code(relays, tx_id, account, slate, made).await {
-            Ok(code) => Ok(code),
-            Err(error) => Err(self.give_up_send(tx_id, error).await),
-        }
+            .map_err(invoice_error)?;
+        made_code(&code, request.shared_slot)
     }
 
     /// Makes an in-person send: an S1 to show as raw `lepic.v1`, as
     /// [`ContactBook::in_person_invoice`] makes an invoice. The send is stored and its inputs
-    /// stay locked until an answer is finalized, the TTL passes or it is cancelled.
+    /// stay locked until it is mined, cancelled or recovered, or the TTL passes before an answer
+    /// is finalized. A finalized send keeps its inputs past the TTL.
     ///
     /// Fails with [`ContactError::InPerson`] when `request` asks for a payment proof or a TTL
     /// at or under [`INVOICE_TTL_MARGIN_BLOCKS`], and with
@@ -1009,12 +1216,23 @@ where
         self.check_contact_network(relays)?;
         let ttl_blocks = check_ttl(request.ttl_blocks.unwrap_or(IN_PERSON_TTL_BLOCKS))?;
         let account = request.account;
+        let slate_id = request.slate_id.unwrap_or_else(|| self.new_slate_id());
         let request = SendRequest {
             ttl_blocks: Some(ttl_blocks),
+            slate_id: Some(slate_id),
             ..request
         };
-        let (sent, slate) = self
-            .wallet
+        let mailbox = self.reply_mailbox(relays, account, slate_id, false)?;
+        let (carried, code) = self.carried_code(CodeMade {
+            network: self.wallet.config().network,
+            account,
+            kind: CodeKind::Send,
+            mailbox,
+            direct: None,
+            claim: None,
+            shared_slot: false,
+        })?;
+        self.wallet
             .send_unsent(
                 &file_method(),
                 request,
@@ -1022,22 +1240,11 @@ where
                 Delivery::Export {
                     to: Location::File(PathBuf::new()),
                 },
+                Some(carried),
             )
             .await
-            .map_err(ContactError::Send)?;
-        let made = CodeMade {
-            kind: CodeKind::Send,
-            direct: None,
-            claim: None,
-            shared_slot: false,
-        };
-        match self
-            .store_code(relays, sent.tx_id, account, slate, made)
-            .await
-        {
-            Ok(code) => Ok(code),
-            Err(error) => Err(self.give_up_send(sent.tx_id, error).await),
-        }
+            .map_err(send_error)?;
+        made_code(&code, false)
     }
 
     /// The code stored for the slate id `request` names, when it names one whose code holds
@@ -1097,103 +1304,54 @@ where
         }))
     }
 
-    async fn store_code(
+    /// A slate id drawn from the wallet's generator.
+    fn new_slate_id(&self) -> SlateId {
+        SlateId::from_random_bytes(crate::new_id(&mut **self.wallet.ports().rng.lock()))
+    }
+
+    /// The reply mailbox a code of `slate_id` names. A relay on this device cannot be reached
+    /// from the other one, and an offline wallet watches none: the code then names none, and
+    /// the answer is shown back.
+    fn reply_mailbox(
         &self,
         relays: &ContactRelays,
-        tx_id: TxId,
         account: AccountIndex,
-        slate: Slate,
-        made: CodeMade,
-    ) -> Result<InPersonCode, ContactError> {
-        let CodeMade {
-            kind,
-            direct,
-            claim,
-            shared_slot,
-        } = made;
-        let network = self.wallet.config().network;
-        let net = contact_network(network);
-        let slate_id = slate.id();
-        let ttl_cutoff = slate
-            .ttl_cutoff_height()
-            .ok_or(refused(InPersonRefusal::NoTtl))?
-            .value();
+        slate_id: SlateId,
+        shared_slot: bool,
+    ) -> Result<Option<ReplyMailbox>, ContactError> {
+        let net = contact_network(self.wallet.config().network);
         let own = &relays.home();
-        let mailbox = match relays.mode {
-            // A relay on this device cannot be reached from the other one: the code names
-            // none, and the answer is shown back.
-            RelayMode::Online if host_rule::classify_name(own.domain().as_str()).is_ok() => {
-                let secret = if shared_slot {
-                    self.wallet.shared_reply_mailbox_key(account, net)?
-                } else {
-                    self.wallet
-                        .reply_mailbox_key(account, net, slate_id.as_bytes())?
-                };
-                let public =
-                    PublicKey::from_secret_key(&secret).map_err(|_| ContactError::RelayAddress)?;
-                Some(
-                    ReplyMailbox::new(public, mailbox_host(own))
-                        .map_err(|error| native_error(error.into()))?,
-                )
-            }
-            _ => None,
+        if !matches!(relays.mode, RelayMode::Online)
+            || host_rule::classify_name(own.domain().as_str()).is_err()
+        {
+            return Ok(None);
+        }
+        let secret = if shared_slot {
+            self.wallet.shared_reply_mailbox_key(account, net)?
+        } else {
+            self.wallet
+                .reply_mailbox_key(account, net, slate_id.as_bytes())?
         };
-        let host = mailbox.as_ref().map(|mailbox| mailbox.address().to_owned());
+        let public = PublicKey::from_secret_key(&secret).map_err(|_| ContactError::RelayAddress)?;
+        ReplyMailbox::new(public, mailbox_host(own))
+            .map(Some)
+            .map_err(|error| native_error(error.into()))
+    }
+
+    /// What an invoice or a send stores with its transaction for the code `made`, and where
+    /// the code is found once it is stored.
+    fn carried_code(
+        &self,
+        made: CodeMade,
+    ) -> Result<(StoreCarried, Made<InPersonCode>), ContactError> {
         let session = self.wallet.session()?;
-        let issued_at = self.wallet.ports().clock.now().as_second();
-        let mut state = CodeState {
-            tx_id: tx_id.0,
-            account: account.0,
-            kind,
-            ttl_cutoff,
-            mailbox: host.clone(),
-            closed: false,
-            finalized: None,
-            answers: Vec::new(),
-            shared_slot: shared_slot && host.is_some(),
-            bytes: None,
-        };
-        let bytes = self
-            .contact_work(move |_, _| {
-                let reply = reply_secret(&session.keychain, network, account, slate_id)?;
-                let mut tail = Tail::new(
-                    Some(TailReplyKey::from_bytes(*reply.public_key().as_bytes())),
-                    mailbox,
-                    Vec::new(),
-                )
-                .map_err(|error| native_error(error.into()))?;
-                if let Some(direct) = direct {
-                    tail = tail.with_direct_route(direct);
-                }
-                let mut bytes = NativeSlate::new(slate, tail)
-                    .map_err(native_error)?
-                    .encode(network);
-                // The claim is signed last, over the whole code before it.
-                if let Some(claim) = claim {
-                    let signer = domain_signer(&session.keychain, network, Some(&claim.domain))?
-                        .ok_or(ContactError::Domain(lepic_contact::DomainError::Name))?;
-                    // Only an I1 is signed, and only invoices carry a claim.
-                    bytes = signer
-                        .sign_request(&bytes, net, u64::try_from(issued_at).unwrap_or(0))
-                        .map_err(|_| refused(InPersonRefusal::WrongStage))?;
-                }
-                state.bytes = Some(hex::encode(&bytes));
-                let text = to_text(&state, "in-person code")?;
-                session.store.write(|repos| {
-                    repos.put_setting(&code_key(slate_id), &text)?;
-                    Ok::<_, ContactError>(())
-                })?;
-                Ok(bytes)
-            })
-            .await?;
-        info!(tx_id = %tx_id, online = host.is_some(), shared_slot, "in-person code made");
-        Ok(InPersonCode {
-            tx_id,
-            slate_id,
-            bytes,
-            ttl_cutoff,
-            mailbox: host,
-        })
+        let code = Made::new();
+        let slot = code.clone();
+        let carried = carry(move |repos, send, _| {
+            slot.set(made.store(repos, &session.keychain, send.tx_id, send.slate, send.now)?);
+            Ok(())
+        });
+        Ok((carried, code))
     }
 
     /// Whether the well-known file `file`, fetched from the domain the request claim of the
@@ -1254,8 +1412,9 @@ where
 
     /// Pays a scanned in-person invoice as [`lepic_wallet::Wallet::pay_invoice`] pays one, and
     /// seals the I2 to the code's reply key in an anonymous, padded envelope. The payment and
-    /// the envelope are stored; the inputs stay locked until the TTL passes or the payment is
-    /// cancelled. Post the envelope with [`ContactBook::in_person_post`] or show it.
+    /// the envelope are stored; the inputs stay locked until the payment is mined or
+    /// [`lepic_wallet::Wallet::recover`] spends them back. Post the envelope with
+    /// [`ContactBook::in_person_post`] or show it.
     ///
     /// Fails as [`ContactBook::in_person_read`] does, and with [`ContactError::Invoice`] as
     /// paying fails.
@@ -1271,28 +1430,27 @@ where
         let (mailbox, reply_to) = answer_route(&native, relays)?;
         let direct = direct_entries(&native);
         let (i1, _) = native.into_parts();
-        let account = request.account;
-        let paid = self
-            .wallet
-            .pay_decoded(&file_method(), i1, request, None)
+        let made = AnswerMade {
+            network,
+            account: request.account,
+            kind: CodeKind::Invoice,
+            reply_to,
+            mailbox,
+            direct,
+        };
+        let answer = Made::new();
+        let slot = answer.clone();
+        let carried = carry(move |repos, send, rng| {
+            slot.set(made.store(repos, send.tx_id, send.slate, &mut LockedRng(rng))?);
+            Ok(())
+        });
+        self.wallet
+            .pay_decoded(&file_method(), i1, request, None, Some(carried))
             .await
-            .map_err(ContactError::Invoice)?;
-        let tx_id = paid.tx_id;
-        match self
-            .store_answer(
-                paid.slate,
-                tx_id,
-                account,
-                &reply_to,
-                mailbox,
-                direct,
-                CodeKind::Invoice,
-            )
-            .await
-        {
-            Ok(paid) => Ok(paid),
-            Err(error) => Err(self.give_up_send(tx_id, error).await),
-        }
+            .map_err(invoice_error)?;
+        let paid: InPersonPaid = answer.take("in-person answer")?;
+        info!(tx_id = %paid.tx_id, "in-person answer sealed");
+        Ok(paid)
     }
 
     /// Receives a scanned in-person send as [`lepic_wallet::Wallet::receive`] receives an S1,
@@ -1324,94 +1482,83 @@ where
             .await
             .map_err(ContactError::Receive)?;
         let tx_id = received.tx_id;
-        match self
-            .store_answer(
-                received.slate,
-                tx_id,
-                account,
-                &reply_to,
-                mailbox,
-                Vec::new(),
-                CodeKind::Send,
-            )
-            .await
-        {
-            Ok(paid) => Ok(paid),
+        let made = AnswerMade {
+            network,
+            account,
+            kind: CodeKind::Send,
+            reply_to,
+            mailbox,
+            direct: Vec::new(),
+        };
+        let session = self.wallet.session()?;
+        let stored = self
+            .contact_work(move |ports, _| {
+                session.store.write(|repos| {
+                    let mut guard = ports.rng.lock();
+                    made.store(repos, tx_id, &received.slate, &mut LockedRng(&mut **guard))
+                })
+            })
+            .await;
+        match stored {
+            Ok(answer) => {
+                info!(tx_id = %tx_id, "in-person answer sealed");
+                Ok(answer)
+            }
             Err(error) => Err(self.give_up_send(tx_id, error).await),
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // Each is one fact of the answer as stored.
-    async fn store_answer(
+    /// The stored answer to the slate `slate_id`, as [`ContactBook::in_person_pay`] or
+    /// [`ContactBook::in_person_receive`] returned it, to show again. Posts and changes nothing.
+    ///
+    /// Fails with [`ContactError::InPerson`] when no answer is stored, or as
+    /// [`ContactBook::in_person_post`] refuses an answer that may no longer go out.
+    #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
+    pub async fn in_person_answer(
         &self,
-        answer: Slate,
-        tx_id: TxId,
-        account: AccountIndex,
-        reply_to: &EncPublicKey,
-        mailbox: Option<AnswerMailbox>,
-        direct: Vec<RouteEntry>,
-        kind: CodeKind,
+        relays: &ContactRelays,
+        slate_id: SlateId,
     ) -> Result<InPersonPaid, ContactError> {
+        let state = self.live_reply(slate_id).await?;
+        let mailbox = match &state.mailbox {
+            Some(host) => Some(mailbox_endpoint(host, relays)?.1),
+            None => None,
+        };
+        Ok(InPersonPaid {
+            tx_id: TxId(state.tx_id),
+            slate_id,
+            envelope: hex::unhex(&state.envelope).ok_or(corrupt("in-person answer"))?,
+            check_code: state.check_code,
+            mailbox,
+        })
+    }
+
+    /// The stored answer to the slate `slate_id`, refused once it may no longer go out.
+    async fn live_reply(&self, slate_id: SlateId) -> Result<ReplyState, ContactError> {
         let network = self.wallet.config().network;
-        let net = contact_network(network);
-        let slate_id = answer.id();
-        let check = check_code(&answering_excess(&answer)?);
-        let body = NativeSlate::new(answer, Tail::empty())
-            .map_err(native_error)?
-            .encode(network);
-        let envelope = {
-            let mut rng = LockedRng(&mut **self.wallet.ports().rng.lock());
-            seal_tx(
-                net,
-                reply_to,
-                TxKey::Seal(HintRule::ReplyKey),
-                &TxContent::new(body),
-                None,
-                &mut rng,
-            )
-            .map_err(ContactError::Encode)?
-        };
-        let (mailbox_key, host, report) = match mailbox {
-            Some((key, host, report)) => (Some(key), Some(host), Some(report)),
-            None => (None, None, None),
-        };
-        let state = ReplyState {
-            tx_id: tx_id.0,
-            account: account.0,
-            kind,
-            envelope: hex::encode(&envelope),
-            mailbox_key,
-            mailbox: host,
-            check_code: check.clone(),
-            posted: false,
-            direct: direct
-                .into_iter()
-                .map(|route| (route.method.as_str().to_owned(), route.value))
-                .collect(),
-        };
         let session = self.wallet.session()?;
         self.contact_work(move |_, _| {
-            let text = to_text(&state, "in-person answer")?;
-            session.store.write(|repos| {
-                repos.put_setting(&reply_key(slate_id), &text)?;
-                Ok::<_, ContactError>(())
+            session.store.read(|repos| {
+                let state = load_reply(repos, slate_id)?;
+                let tx_state = repos.transaction(TxId(state.tx_id))?.map(|tx| tx.state);
+                let payment_id = Uuid::from_bytes(*slate_id.as_bytes());
+                if !matches!(tx_state, Some(TxState::Sent | TxState::Received))
+                    || outbox::spent_back(repos, payment_id)?
+                    || payment_past_cutoff(repos, network, payment_id)?
+                {
+                    return Err(refused(InPersonRefusal::Ended));
+                }
+                Ok(state)
             })
         })
-        .await?;
-        info!(tx_id = %tx_id, "in-person answer sealed");
-        Ok(InPersonPaid {
-            tx_id,
-            slate_id,
-            envelope,
-            check_code: check,
-            mailbox: report,
-        })
+        .await
     }
 
     /// Posts the stored answer to the slate `slate_id` to the reply mailbox its code named,
     /// from a key used for this slate only, through the outbox, and to each direct route the
-    /// code named, at once. The outbox stores the mailbox post before it is made, and one
-    /// that is sent and not answered is posted again later. The hosts are checked again when
+    /// code named, at once. The outbox stores the mailbox post before it is made. A payment
+    /// not delivered is posted again only by another call; the answer to an incoming send the
+    /// outbox posts again. The hosts are checked again when
     /// connecting: a name or, connecting directly, any address it resolves to that is loopback
     /// or unspecified is refused, and the connection goes to the addresses checked. Through
     /// Tor the exit resolves the name, so only the name is checked. In Tor-only mode an `http`
@@ -1419,14 +1566,15 @@ where
     ///
     /// Only an answer whose transaction is still sent or received is posted: once it is
     /// cancelled, the answer no longer moves money. Nor is a payment the user started spending
-    /// back with [`lepic_wallet::Wallet::recover`], even one whose recovery failed. A direct
-    /// route that refuses the answer cancels nothing: the caller reads its reason.
+    /// back with [`lepic_wallet::Wallet::recover`], even one whose recovery failed, nor one past
+    /// its cutoff. A direct route that refuses the answer cancels nothing: the caller reads its
+    /// reason.
     ///
     /// Fails with [`ContactError::InPerson`] when no answer is stored, the code named no
-    /// mailbox and no direct route, or the transaction was cancelled, ended or spent back
-    /// ([`InPersonRefusal::Ended`]), [`ContactError::Offline`], and, for a code that named a
-    /// mailbox and no direct route, [`ContactError::Relay`] when the post failed; posting
-    /// again is safe.
+    /// mailbox and no direct route, or the transaction was cancelled, ended, spent back or is a
+    /// payment past its cutoff ([`InPersonRefusal::Ended`]), [`ContactError::Offline`], and, for
+    /// a code that named a mailbox and no direct route, [`ContactError::Relay`] when the post
+    /// failed; posting again is safe.
     ///
     /// Returns the answer's check code, to show once a route took it, and what each route did.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
@@ -1438,21 +1586,7 @@ where
         self.check_contact_network(relays)?;
         check_online(relays)?;
         let network = self.wallet.config().network;
-        let session = self.wallet.session()?;
-        let (state, tx_state) = self
-            .contact_work(move |_, _| {
-                session.store.read(|repos| {
-                    let state = load_reply(repos, slate_id)?;
-                    let tx_state = repos.transaction(TxId(state.tx_id))?.map(|tx| tx.state);
-                    let payment_id = Uuid::from_bytes(*slate_id.as_bytes());
-                    let spent_back = outbox::spent_back(repos, payment_id)?;
-                    Ok::<_, ContactError>((state, tx_state.filter(|_| !spent_back)))
-                })
-            })
-            .await?;
-        if !matches!(tx_state, Some(TxState::Sent | TxState::Received)) {
-            return Err(refused(InPersonRefusal::Ended));
-        }
+        let state = self.live_reply(slate_id).await?;
         let direct = state.direct_routes();
         let mailbox = match (&state.mailbox_key, &state.mailbox) {
             (Some(key), Some(host)) => Some((key, host)),
@@ -1776,16 +1910,43 @@ where
 
     /// Finalizes the answer `answer` to the code for the slate `slate_id` and posts it with
     /// `propagation`, as finalizing the invoice does; the user picked it by its check code.
+    /// The code names `answer` as finalized in the same store write, so a post the node did not
+    /// take leaves it named.
     ///
-    /// Fails with [`ContactError::InPerson`] when there is no such code or answer, and
-    /// [`ContactError::Invoice`] as finalizing fails. After a `NotPosted` failure the code
-    /// names `answer` as finalized: the transaction was stored finalized with it.
+    /// Fails with [`ContactError::InPerson`] when there is no such code or answer, with
+    /// [`InPersonRefusal::SameCode`] when another stored answer has its check code, checked in
+    /// that same write, and with [`ContactError::Invoice`] or [`ContactError::Finalize`] as
+    /// finalizing fails. The answer finalized before is returned again and not posted.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
     pub async fn in_person_finalize(
         &self,
         slate_id: SlateId,
         answer: u32,
         propagation: Propagation,
+    ) -> Result<Finalized, ContactError> {
+        self.finalize_answer(slate_id, answer, propagation, true)
+            .await
+    }
+
+    /// As [`ContactBook::in_person_finalize`] for an answer the caller picked by its number, not
+    /// by its check code: another answer with the same check code does not refuse it.
+    #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
+    pub async fn in_person_finalize_numbered(
+        &self,
+        slate_id: SlateId,
+        answer: u32,
+        propagation: Propagation,
+    ) -> Result<Finalized, ContactError> {
+        self.finalize_answer(slate_id, answer, propagation, false)
+            .await
+    }
+
+    async fn finalize_answer(
+        &self,
+        slate_id: SlateId,
+        answer: u32,
+        propagation: Propagation,
+        by_code: bool,
     ) -> Result<Finalized, ContactError> {
         let network = self.wallet.config().network;
         let session = self.wallet.session()?;
@@ -1802,44 +1963,23 @@ where
             .map_err(|_| refused(InPersonRefusal::StoredAnswer))?
             .into_parts()
             .0;
+        let carried: FinalizeCarried = Box::new(move |repos| {
+            note_finalized(repos, slate_id, answer, by_code).map_err(Into::into)
+        });
         let finalized = match state.kind {
             CodeKind::Invoice => self
                 .wallet
-                .finalize_invoice_decoded(slate, propagation)
+                .finalize_invoice_decoded(slate, propagation, carried)
                 .await
-                .map_err(ContactError::Invoice),
+                .map_err(invoice_error),
             CodeKind::Send => self
                 .wallet
-                .finalize_decoded(slate, propagation)
+                .finalize_decoded(slate, propagation, carried)
                 .await
-                .map_err(ContactError::Finalize),
-        };
-        // A push the node did not take still stored the transaction finalized with this
-        // answer: note it, so the code names the answer its retries post.
-        if !matches!(
-            finalized,
-            Ok(_)
-                | Err(ContactError::Invoice(
-                    InvoiceError::NotPosted { .. } | InvoiceError::InputsReorged { .. }
-                ) | ContactError::Finalize(
-                    FinalizeError::NotPosted { .. } | FinalizeError::InputsReorged { .. }
-                ))
-        ) {
-            return finalized;
-        }
-        let session = self.wallet.session()?;
-        self.contact_work(move |_, _| {
-            session.store.write(|repos| {
-                let mut state = load_code(repos, slate_id)?;
-                state.finalized = Some(answer);
-                state.closed = true;
-                repos.put_setting(&code_key(slate_id), &to_text(&state, "in-person code")?)?;
-                Ok::<_, ContactError>(())
-            })
-        })
-        .await?;
+                .map_err(finalize_error),
+        }?;
         info!(slate_id = %slate_id, answer, "in-person answer finalized");
-        finalized
+        Ok(finalized)
     }
 
     /// Forgets the codes and the answers whose transaction ended. Runs before the watch set is

@@ -202,15 +202,13 @@ pub(in super::super) fn delete_held<H: Host>(
     delete_setting(service, &format!("{HELD}{id}"))
 }
 
-/// The invoices held for approval, after dropping each whose `expires_at_height` is below the
-/// wallet's last known tip. The node is not asked; with no known tip every invoice is kept.
+/// The invoices held for approval, after dropping each that is over, as [`all_held`] judges it.
 pub(in super::super) fn live_held<H: Host>(
     service: &Service<'_, H>,
 ) -> Result<Vec<(String, Held)>, CliError> {
-    let tip = known_tip(service)?;
     let mut live = Vec::new();
-    for (id, held) in all_held(service)? {
-        if past(held.expires_at_height, tip) {
+    for (id, held, over) in all_held(service)? {
+        if over {
             delete_held(service, &id)?;
         } else {
             live.push((id, held));
@@ -220,7 +218,7 @@ pub(in super::super) fn live_held<H: Host>(
 }
 
 /// Whether an invoice that expires at `expires_at_height` is past it at the wallet's last
-/// known tip, as [`live_held`] judges it. The node is not asked.
+/// known tip, as [`all_held`] judges it. The node is not asked.
 pub(in super::super) fn held_expired<H: Host>(
     service: &Service<'_, H>,
     expires_at_height: Option<u64>,
@@ -241,16 +239,29 @@ const fn past(expires_at_height: Option<u64>, tip: Option<u64>) -> bool {
     matches!((expires_at_height, tip), (Some(expires), Some(tip)) if expires < tip)
 }
 
-fn all_held<H: Host>(service: &Service<'_, H>) -> Result<Vec<(String, Held)>, CliError> {
-    let rows =
-        store(service)?.read(|repos| Ok::<_, CliError>(repos.settings_with_prefix(HELD)?))?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(key, text)| {
-            let id = key.strip_prefix(HELD)?.to_owned();
-            serde_json::from_str(&text).ok().map(|held| (id, held))
-        })
-        .collect())
+/// Every invoice held for approval, with whether it is over: paid already, by a service that
+/// stopped before it dropped the invoice, or its `expires_at_height` below the wallet's last known
+/// tip. The node is not asked; with no known tip no invoice is expired.
+fn all_held<H: Host>(service: &Service<'_, H>) -> Result<Vec<(String, Held, bool)>, CliError> {
+    let tip = known_tip(service)?;
+    store(service)?.read(|repos| {
+        let mut all = Vec::new();
+        for (key, text) in repos.settings_with_prefix(HELD)? {
+            let held = serde_json::from_str::<Held>(&text).ok();
+            let Some((id, held)) = key.strip_prefix(HELD).zip(held) else {
+                continue;
+            };
+            let paid = match id.parse() {
+                Ok(slate) => repos
+                    .transaction_by_slate(slate, TxDirection::Outgoing)?
+                    .is_some(),
+                Err(_) => false,
+            };
+            let over = paid || past(held.expires_at_height, tip);
+            all.push((id.to_owned(), held, over));
+        }
+        Ok(all)
+    })
 }
 
 /// Keeps `payment`, declined before it was paid, so it can still be read.
@@ -696,15 +707,22 @@ impl Book {
             delivery.attempts = delivery.attempts.max(reposts);
         }
         if wants_post {
-            payment.post = record.map(|record| post_from(&record, &payment.state));
+            payment.post = record.map(|record| post_from(&record));
         }
         let row_state = row.as_ref().and_then(|row| row.state);
+        // The signed answer that pays a contact's invoice goes through its mailbox as a send
+        // does, and like one is sent again only when asked.
+        if contact.is_some() && payment.delivery.is_none() && pays_invoice(details) {
+            payment.delivery = Some(delivery_of(details));
+        }
+        let has_delivery = payment.delivery.is_some();
         outbox_delivery(
             service,
             &mut payment,
             row,
-            delivery_id.is_some(),
+            has_delivery,
             contact.is_some(),
+            !recovering(details) && !answer_ended(details, self.tip),
         )
         .await?;
         if let (Some(error), None, false, Some(delivery)) = (
@@ -934,8 +952,8 @@ impl Book {
 
 /// The `post` object of transaction `tx_id`, from the store's record of its pushes to the
 /// node. Only a finalized transaction is pushed, so a payment that waits for its answer has
-/// none. The next attempt is shown only while the wallet still pushes: `finalized` or `posted`.
-fn post_from(record: &lepic_store::NodePost, state: &str) -> Post {
+/// none.
+fn post_from(record: &lepic_store::NodePost) -> Post {
     Post {
         attempts: record.attempts,
         last_outcome: match record.last_outcome {
@@ -946,8 +964,6 @@ fn post_from(record: &lepic_store::NodePost, state: &str) -> Post {
         .to_owned(),
         last_attempt_at: record.last_at.to_string(),
         last_error: record.last_error.as_deref().map(node_text),
-        next_attempt_height: matches!(state, "finalized" | "posted")
-            .then(|| lepic_wallet::next_attempt_height(record).value()),
         accepted_once: record.accepted_once,
     }
 }
@@ -964,6 +980,7 @@ async fn outbox_delivery<H: Host>(
     row: Option<lepic_store::PaymentDelivery>,
     has_delivery: bool,
     to_contact: bool,
+    open: bool,
 ) -> Result<(), CliError> {
     if !has_delivery {
         return Ok(());
@@ -982,7 +999,7 @@ async fn outbox_delivery<H: Host>(
         delivery.updated_at = row.updated_at.to_string();
         delivery.error = row.state_reason.as_deref().map(node_text);
     }
-    let stuck = matches!(state, Some(OutboxState::Uncertain | OutboxState::Failed));
+    let mut stuck = matches!(state, Some(OutboxState::Uncertain | OutboxState::Failed));
     let post = match lepic_wallet::event::SlateId::parse(&payment.id) {
         Ok(slate_id) if state.is_some() || to_contact => {
             service
@@ -1009,15 +1026,12 @@ async fn outbox_delivery<H: Host>(
         delivery.attempts = post.attempts;
         delivery.undelivered = !post.delivered;
         delivery.stuck = post.stuck;
+        stuck |= post.stuck;
         delivery.stuck_at = post.stuck_at.map(|at| at.to_string());
         delivery.next_attempt_at = post.next_at.map(|at| at.to_string());
     }
     let deliver = "deliver".to_owned();
-    if stuck
-        && payment.state == "awaiting_answer"
-        && payment.actions.iter().any(|action| action == "cancel")
-        && !payment.actions.contains(&deliver)
-    {
+    if stuck && open && payment.state == "awaiting_answer" && !payment.actions.contains(&deliver) {
         payment.actions.insert(0, deliver);
     }
     Ok(())
@@ -1091,28 +1105,45 @@ fn state(details: &TransactionDetails) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// Whether the payment is an invoice's whose slate is past its cutoff at `tip`.
+fn answer_ended(details: &TransactionDetails, tip: Option<u64>) -> bool {
+    details.flow == TxFlow::Invoice
+        && matches!(
+            (details.ttl_cutoff_height, tip),
+            (Some(cutoff), Some(tip)) if tip >= cutoff.value()
+        )
+}
+
+/// Whether the payment is being spent back, or is part of such a recovery.
+fn recovering(details: &TransactionDetails) -> bool {
+    details.recovery_of.is_some()
+        || details
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.state.is_open())
+}
+
 /// The calls that work on the payment now, as `tx cancel`, `tx post`, `tx resend` and
 /// `tx recover` take them. From its post cutoff at the wallet's last known
 /// `tip`, the wallet no longer posts a transaction. While a recovery is open, neither the
 /// payment nor an entry of the recovery's pair is posted or cancelled. A send pushed to the
 /// node, or the incoming entry of such a send to the wallet itself, offers no `cancel`: the
-/// cancel answers `use_recover` or refuses, and `recover` spends its inputs back.
+/// cancel answers `use_recover` or refuses, and `recover` spends its inputs back. A paid invoice
+/// offers no `deliver` from its slate's cutoff on, where the wallet no longer sends the answer.
 fn actions(details: &TransactionDetails, state: &str, tip: Option<u64>) -> Vec<String> {
     let entry = &details.transaction.entry;
     let postable = !matches!(
         (details.post_cutoff_height, tip),
         (Some(cutoff), Some(tip)) if tip >= cutoff.value()
     );
-    let recovering = details.recovery_of.is_some()
-        || details
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.state.is_open());
     let mut actions = Vec::new();
     match state {
-        _ if recovering => {}
+        _ if recovering(details) => {}
         "awaiting_answer" => {
-            if entry.direction == TxDirection::Outgoing && details.undelivered && !is_self(details)
+            if entry.direction == TxDirection::Outgoing
+                && details.undelivered
+                && !answer_ended(details, tip)
+                && !is_self(details)
             {
                 actions.push("deliver");
             }
@@ -1157,6 +1188,19 @@ fn delivery(details: &TransactionDetails) -> Option<Delivery> {
     {
         return None;
     }
+    Some(delivery_of(details))
+}
+
+/// Whether the transaction pays an invoice whose issuer has yet to finalize it.
+fn pays_invoice(details: &TransactionDetails) -> bool {
+    let entry = &details.transaction.entry;
+    details.flow == TxFlow::Invoice
+        && entry.direction == TxDirection::Outgoing
+        && matches!(entry.state, TxState::Sent | TxState::Received)
+}
+
+fn delivery_of(details: &TransactionDetails) -> Delivery {
+    let entry = &details.transaction.entry;
     let (state, attempts) = if entry.transport.as_deref() == Some("file") {
         ("by_hand", 0)
     } else if details.undelivered || details.unanswered_at.is_some() {
@@ -1167,7 +1211,7 @@ fn delivery(details: &TransactionDetails) -> Option<Delivery> {
     // A stock Epicbox receiver cannot say that it refused the payment, so a send it left
     // unanswered for a day is marked with the likely reasons.
     let unanswered = details.unanswered_at;
-    Some(Delivery {
+    Delivery {
         state: state.to_owned(),
         to: details
             .counterparty
@@ -1181,7 +1225,7 @@ fn delivery(details: &TransactionDetails) -> Option<Delivery> {
         stuck: unanswered.is_some(),
         stuck_at: unanswered.map(|at| at.to_string()),
         next_attempt_at: None,
-    })
+    }
 }
 
 /// An invoice that waits for approval, as a payment.
@@ -1346,10 +1390,9 @@ const SELF_TRANSPORT: &str = "self";
 pub(in super::super) fn status<H: Host>(
     service: &Service<'_, H>,
 ) -> Result<PaymentsStatus, CliError> {
-    let tip = known_tip(service)?;
     let held = all_held(service)?
         .into_iter()
-        .filter(|(_, held)| !past(held.expires_at_height, tip))
+        .filter(|(_, _, over)| !over)
         .count();
     store(service)?.read(|repos| {
         let parked = repos.parked_invoice_count()?;
@@ -1614,6 +1657,23 @@ mod tests {
         assert_eq!(state(&send), ("cancelled", Some("by_us")));
         send.cancelled_reason = Some(CancelledReason::SpentElsewhere);
         assert_eq!(state(&send), ("cancelled", Some("spent_elsewhere")));
+    }
+
+    #[test]
+    fn a_paid_invoice_offers_no_deliver_at_its_cutoff() {
+        let mut paid = epicbox_send(None);
+        paid.flow = TxFlow::Invoice;
+        paid.undelivered = true;
+        paid.ttl_cutoff_height = Some(lepic_primitives::amount::Height::new(100));
+        let offered = |details: &TransactionDetails, tip| {
+            actions(details, "awaiting_answer", tip).contains(&"deliver".to_owned())
+        };
+        assert!(offered(&paid, Some(99)));
+        assert!(offered(&paid, None));
+        assert!(!offered(&paid, Some(100)));
+        // An unanswered send is ended by its own expiry.
+        paid.flow = TxFlow::Payment;
+        assert!(offered(&paid, Some(100)));
     }
 
     #[test]

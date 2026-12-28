@@ -1314,15 +1314,14 @@ fn r11_a_failed_kernel_lookup_leaves_its_payment_for_the_next_refresh() {
     assert_eq!(observed.pushes, pushes, "{observed:#?}");
 }
 
-/// Blocks after an accepted push before a posted send the pool no longer holds is pushed
-/// again (`POSTED_RECHECK_BLOCKS`).
-const POSTED_RECHECK: u64 = 10;
+/// Blocks after an accepted push past which the node no longer holds it in its stempool.
+const STEM_WINDOW: u64 = 10;
 
-/// R12: a node that never answers the pool read still has a due re-post pushed, and the
-/// refreshes complete; the next block mines it. A user cancel, which needs the pool, is refused with the typed answer
-/// and changes nothing.
+/// R12: with a node that never answers the pool read the refreshes complete and push nothing,
+/// and a post is mined by the next block. A user cancel, which needs the pool, is refused with
+/// the typed answer and changes nothing.
 #[test]
-fn r12_an_unread_pool_holds_no_repost_and_refuses_a_cancel() {
+fn r12_an_unread_pool_holds_no_post_and_refuses_a_cancel() {
     let posting = Posting::new();
     with_node_rules(&posting, mature_tip());
     posting.finalize().unwrap();
@@ -1349,14 +1348,17 @@ fn r12_an_unread_pool_holds_no_repost_and_refuses_a_cancel() {
     );
     assert_eq!(seen(&posting, &change), before);
 
-    refresh_over(&posting, POSTED_RECHECK + 2);
+    refresh_over(&posting, STEM_WINDOW + 2);
+    assert_eq!(seen(&posting, &change).pushes, before.pushes);
+    posting.post().unwrap();
+    refresh_over(&posting, 2);
 
     let after = seen(&posting, &change);
     assert_eq!(after.pushes, before.pushes + 1, "{after:#?}");
     assert_eq!(
         after.state,
         TxState::Confirmed,
-        "the re-post was mined: {after:#?}"
+        "the post was mined: {after:#?}"
     );
 }
 
@@ -1372,13 +1374,12 @@ fn expired_at(posting: &Posting, height: Height) -> u64 {
         .sum()
 }
 
-/// The TTL of the sends the R4 tests let expire.
+/// The TTL of the sends the R4 tests keep past their cutoff.
 const R4_TTL: u64 = 60;
 
-/// R4: an open send the node does not hold ends at its TTL cutoff, its inputs spendable again,
-/// whatever state it stopped in. Its kernel stays watched, so a block that mines it after all
-/// confirms it.
-fn expires_at_its_cutoff_and_a_later_block_restores_it(posting: &Posting, open: TxState) {
+/// R4: a signed send the node does not hold stays open past its TTL cutoff with its inputs
+/// locked, whatever state it stopped in, and a later block that mines it confirms it.
+fn stays_open_past_its_cutoff_and_a_later_block_confirms_it(posting: &Posting, open: TxState) {
     assert_eq!(posting.state(), open);
     let s3 = posting.stored_s3();
     let cutoff = s3.ttl_cutoff_height().unwrap();
@@ -1388,11 +1389,10 @@ fn expires_at_its_cutoff_and_a_later_block_restores_it(posting: &Posting, open: 
 
     // A push just before the cutoff may sit in the node's unlisted stempool for a while.
     posting.harness.pass_stem_window();
-    assert_eq!(expired_at(posting, cutoff), 1);
-    assert_eq!(posting.state(), TxState::Expired);
+    assert_eq!(expired_at(posting, cutoff), 0);
+    assert_eq!(posting.state(), open);
     let balance = posting.wallet.balance(ACCOUNT).unwrap();
-    assert_eq!(balance.locked, Amount::ZERO, "{balance:?}");
-    assert_eq!(balance.total, Amount::new(FUNDING), "{balance:?}");
+    assert_eq!(balance.locked, Amount::new(FUNDING), "{balance:?}");
 
     let mined_at = Height::new(cutoff.value() + 1);
     posting.harness.node.update_chain(|chain| {
@@ -1414,7 +1414,7 @@ fn expires_at_its_cutoff_and_a_later_block_restores_it(posting: &Posting, open: 
 }
 
 #[test]
-fn r4_a_posted_send_the_pool_dropped_expires_at_its_cutoff() {
+fn r4_a_posted_send_the_pool_dropped_stays_open_past_its_cutoff() {
     let posting = Posting::with_ttl(Some(R4_TTL));
     posting.finalize().unwrap();
     posting
@@ -1426,11 +1426,11 @@ fn r4_a_posted_send_the_pool_dropped_expires_at_its_cutoff() {
         .node
         .fail_every("push_transaction", MockFailure::Unreachable);
 
-    expires_at_its_cutoff_and_a_later_block_restores_it(&posting, TxState::Posted);
+    stays_open_past_its_cutoff_and_a_later_block_confirms_it(&posting, TxState::Posted);
 }
 
 #[test]
-fn r4_a_finalized_send_the_node_never_took_expires_at_its_cutoff() {
+fn r4_a_finalized_send_the_node_never_took_stays_open_past_its_cutoff() {
     let posting = Posting::with_ttl(Some(R4_TTL));
     posting
         .harness
@@ -1438,7 +1438,7 @@ fn r4_a_finalized_send_the_node_never_took_expires_at_its_cutoff() {
         .fail_every("push_transaction", MockFailure::Unreachable);
     posting.finalize().unwrap_err();
 
-    expires_at_its_cutoff_and_a_later_block_restores_it(&posting, TxState::Finalized);
+    stays_open_past_its_cutoff_and_a_later_block_confirms_it(&posting, TxState::Finalized);
 }
 
 /// A node that relays pushes by stem, as a real one does: it holds them in a stempool it does
@@ -1526,9 +1526,9 @@ fn r6_a_push_taken_before_the_connection_dropped_is_held_until_mined() {
     assert_eq!(posting.state(), TxState::Confirmed);
 }
 
-/// R7 with R6: a full pool is no answer. The send stays finalized and a later refresh posts it.
+/// R7 with R6: a full pool is no answer. The send stays finalized until a post.
 #[test]
-fn r6_a_full_pool_is_no_answer_and_a_later_refresh_posts_the_send() {
+fn r6_a_full_pool_is_no_answer_and_a_later_post_posts_the_send() {
     let posting = Posting::new();
     with_node_rules(&posting, mature_tip());
     posting
@@ -1540,12 +1540,9 @@ fn r6_a_full_pool_is_no_answer_and_a_later_refresh_posts_the_send() {
 
     assert_eq!(posting.last_outcome(), NodeOutcome::Unreachable);
     assert_eq!(posting.state(), TxState::Finalized);
-    for _ in 0..POSTED_RECHECK {
-        refresh_over(&posting, 1);
-        if posting.state() != TxState::Finalized {
-            break;
-        }
-    }
+    refresh_over(&posting, STEM_WINDOW);
+    assert_eq!(posting.state(), TxState::Finalized);
+    posting.post().unwrap();
     assert_eq!(posting.state(), TxState::Posted);
     assert_eq!(posting.last_outcome(), NodeOutcome::Accepted);
 }

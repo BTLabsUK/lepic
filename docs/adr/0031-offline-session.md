@@ -29,6 +29,13 @@ would do it, at the price of global state (ADR 0011) and app policy in the libra
   the app saves it or shows it as an `ur:epic-slate` code. Posting it is the app's: any wallet's
   node accepts the transaction, and the cold wallet's next online refresh confirms it from the
   kernel on chain.
+- Whoever holds the finished payment can post it, and the wallet cannot tell whether anyone does.
+  `finished_payment` therefore stores a mark for a `finalized` send, under `tx.given_out.<tx id>`
+  in the settings table, in the store write that reads the slate; if the write fails, nothing is
+  given out. A marked send counts as having left the wallet: a cancel refuses it with
+  `NeedsSpendBack` and only a recovery, which needs a node, ends it. The mark goes when the
+  payment is confirmed or ends. A release that does not know the mark opens the store as before
+  and ignores it.
 - `lepic-ffi` maps every refusal to `WalletErrorKind::Offline` (78) and reports
   `FinalizedTx::posted` false.
 - The caller likewise decides whether receiving over Tor runs: `start_tor` takes `publish_onion`.

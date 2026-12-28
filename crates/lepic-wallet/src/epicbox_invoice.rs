@@ -30,7 +30,7 @@ use crate::error::WalletError;
 use crate::event::{Event, ExpiredInvoice};
 use crate::in_person_keys::IN_PERSON_REPLY_PREFIX;
 use crate::inbox::InboxError;
-use crate::invoice::payer_release_height;
+use crate::invoice::payment_overdue_height;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::receive::verify_message;
 use crate::refresh::{CancelOutcome, final_kernel, last_confirmed, ttl_cutoff};
@@ -93,7 +93,8 @@ pub struct InvoiceSweep {
     /// Invoices this wallet issued that were cancelled unpaid.
     pub cancelled: Vec<TxId>,
     /// Payments of invoices whose TTL passed with the kernel neither on chain nor in the
-    /// node's pool. Nothing was changed: the host offers the user a cancel.
+    /// node's pool. Nothing was changed and their inputs stay locked, since the issuer can still
+    /// post them: the host offers the user [`Wallet::recover`].
     pub cancellable: Vec<TxId>,
 }
 
@@ -188,8 +189,9 @@ where
     ///   ago and not paid is cancelled, which frees its output and private context, so a late
     ///   payment is refused;
     /// - a payment of an invoice over Epicbox whose TTL a confirmed height has passed, with its
-    ///   kernel neither in the node's pool nor on its chain, is listed as cancellable. It is
-    ///   never cancelled here: the user decides.
+    ///   kernel neither in the node's pool nor on its chain, is listed as cancellable. Its
+    ///   issuer can still post it, so nothing ends here: the user decides whether
+    ///   [`Wallet::recover`] takes its coins back.
     ///
     /// Emits [`Event::InvoiceExpired`] for each deletion and cancel. Asks the node only when a
     /// payment is past its TTL. A cancel or a lookup that fails leaves that invoice or payment
@@ -341,7 +343,7 @@ fn payments_past_ttl(
                 continue;
             };
             let past = ttl_cutoff(repos, codecs, stored.id, slate_uuid)?
-                .is_some_and(|cutoff| confirmed >= payer_release_height(cutoff));
+                .is_some_and(|cutoff| confirmed >= payment_overdue_height(cutoff));
             if !past {
                 continue;
             }

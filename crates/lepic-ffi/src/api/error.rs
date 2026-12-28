@@ -39,7 +39,9 @@ pub enum WalletErrorKind {
     /// The wallet is already open, in this runtime or another one or another process, or open
     /// while it is being deleted.
     WalletBusy,
-    /// The slate's time to live passed. Nothing was signed or posted.
+    /// The payment's time limit passed, and nothing was posted by this call. A call that makes or
+    /// answers a payment stored nothing new; one finalized before is still signed, may still be
+    /// mined and keeps its inputs locked.
     PaymentExpired,
     Io,
     Other,
@@ -49,9 +51,9 @@ pub enum WalletErrorKind {
     ForeignWallet,
     /// The app's [`crate::api::secret_store::AppSecretStore`] failed or returned damaged data.
     SecretStore,
-    /// The transaction was finalized and stored, but the node did not accept it. A refresh
-    /// pushes it again until it is mined or its cutoff passes; `repost_transaction` pushes it
-    /// at once.
+    /// The transaction was finalized and stored, but the node refused it or did not answer, so
+    /// it may hold it. Nothing pushes it again until `repost_transaction` is called. Do not
+    /// make the payment again.
     NotPosted,
     /// The operation, or the transaction it was for, was cancelled.
     Cancelled,
@@ -81,8 +83,8 @@ pub enum WalletErrorKind {
     InvoiceNotFound,
     /// The invoice asks for another amount than the one the user typed. Nothing was paid.
     AmountMismatch,
-    /// The invoice or its payment is stored, but the relay did not take it. Cancel it with
-    /// `cancel_transaction`.
+    /// The invoice or its payment is stored, but was not delivered. Send it again, or end an
+    /// invoice with `cancel_transaction` and a payment with `recover_transaction`.
     NotDelivered,
     /// The wallet database was damaged. LEPIC renamed it, with its log files, to
     /// `wallet.sqlite3.damaged-<unix seconds>` in the data directory and kept it;
@@ -278,7 +280,7 @@ pub enum WalletErrorKind {
     WalletTooNew,
     /// The mailbox refused the slate because the other party cancelled the transaction there.
     /// Nothing changes in this wallet: the transaction (`tx_id`) keeps its inputs locked until
-    /// it is cancelled here or expires.
+    /// it is cancelled here, or expires if it is not signed.
     CancelledOnRelay,
     /// The transaction has a recovery that may still be mined or has not reached its
     /// confirmations: it cannot be recovered again or cancelled until that recovery ends.
@@ -317,13 +319,13 @@ pub enum WalletErrorKind {
     /// The node refused the transaction because inputs of it are no longer unspent, and a
     /// chain reorganisation took them: the blocks that made them were replaced, and the
     /// transactions that made them are off chain for now. The transaction is finalized and
-    /// stored, and stays open with its coins held; a refresh posts it again once they are
-    /// mined again. Nothing was spent elsewhere. `repost_transaction` tries now, and a cancel
-    /// gives up.
+    /// stored, and stays open with its coins held. Nothing was spent elsewhere.
+    /// `repost_transaction` posts it once they are mined again, and a cancel gives up.
     InputsReorged,
-    /// The transaction left the wallet, posted or a paid invoice, and the node's pool does not hold
-    /// it, so the chain may still mine it: a cancel cannot end it. `recover_transaction` spends its
-    /// inputs back to this wallet; the send ends once that is mined.
+    /// The transaction left the wallet, posted, given out as a finished payment or a paid
+    /// invoice, and the node's pool does not hold it, so the chain may still mine it: a cancel
+    /// cannot end it. `recover_transaction` spends its inputs back to this wallet; the send ends
+    /// once that is mined.
     NeedsSpendBack,
     /// The node did not answer the read of its transaction pool, so a transaction it may hold
     /// is not cancelled. Nothing changed; try again once the node answers.
@@ -345,6 +347,17 @@ pub enum WalletErrorKind {
     SignInSiteRefused,
     /// The site could not be reached with the signed answer.
     SignInSiteUnreachable,
+    /// The payment needs a fee above the `max_fee` it was given; `WalletError.needed_fee` is
+    /// that fee. Nothing was stored or locked. Show the new fee and ask again.
+    FeeAboveMaximum,
+    /// The wallet already stores the slate id the payment was given, so nothing was stored a
+    /// second time. `WalletError.tx_id` is the payment already made under it, when the id is
+    /// one of this wallet's payments: show that payment in the state it is in. When it was
+    /// cancelled, a new approval needs a new id.
+    SlateIdTaken,
+    /// Another answer to the in-person code has the same check code, so the code does not tell
+    /// which one the other screen shows. Nothing was finalized: cancel and start again.
+    InPersonSameCode,
 }
 
 impl WalletErrorKind {
@@ -479,6 +492,9 @@ impl WalletErrorKind {
             Self::SignInRelatedUnavailable => 133,
             Self::SignInSiteRefused => 134,
             Self::SignInSiteUnreachable => 135,
+            Self::FeeAboveMaximum => 136,
+            Self::SlateIdTaken => 137,
+            Self::InPersonSameCode => 138,
         }
     }
 }
@@ -495,10 +511,20 @@ pub struct WalletError {
     /// `kind.code()`, for apps that store or transmit the error.
     pub code: u32,
     pub message: String,
-    /// The transaction a failed call stored and left behind with its inputs locked, when a
-    /// later step failed or the call's own clean-up cancel failed: cancel it with
-    /// `cancel_transaction`, or try its step again. `None` when nothing was left behind.
+    /// The transaction a failed call stored, when a later step failed or the call's own
+    /// clean-up cancel failed. Read its state first: after `InputsSpentElsewhere`,
+    /// `InputsSpentByOwnTransaction` and `PeerInputsSpent` it has normally already ended. One
+    /// still open keeps its inputs locked, and making the payment again could pay twice. End it
+    /// with `cancel_transaction`, or with `recover_transaction` when that fails with
+    /// `NeedsSpendBack`, as it does for a signed payment the other side or the node may hold.
+    /// `None` when nothing was left behind.
+    ///
+    /// For `SlateIdTaken` it is the payment an earlier call made under the same id, which may
+    /// have been delivered: show it, and do not cancel it because of this error.
     pub tx_id: Option<u32>,
+    /// The fee the payment needs, in base units, for `FeeAboveMaximum`. `None` for every
+    /// other kind.
+    pub needed_fee: Option<u64>,
     /// The file a damaged database was moved to, for `DamagedDatabase` and `DamagedKept`.
     /// `None` for every other kind.
     pub set_aside: Option<String>,
@@ -528,6 +554,7 @@ impl WalletError {
             code: kind.code(),
             message: display_error_message(&message.into()),
             tx_id: None,
+            needed_fee: None,
             set_aside: None,
             retry_after_secs: None,
             mailbox: None,
@@ -680,16 +707,15 @@ impl From<MailboxListError> for WalletError {
 
 impl From<SendError> for WalletError {
     fn from(error: SendError) -> Self {
-        // A slate stored but not delivered keeps its inputs locked until it is sent again or
-        // cancelled, so the caller needs the transaction.
-        let left_behind = match &error {
-            SendError::Undelivered { tx_id, .. } | SendError::CancelledOnRelay { tx_id, .. } => {
-                Some(tx_id.0)
-            }
-            _ => None,
+        let named = match &error {
+            SendError::SlateIdTaken { sent, .. } => *sent,
+            _ => error.stored_tx(),
         };
         let mut wallet_error = Self::from_send(&error);
-        wallet_error.tx_id = left_behind;
+        wallet_error.tx_id = named.map(|tx_id| tx_id.0);
+        if let SendError::FeeAboveMaximum { fee, .. } = &error {
+            wallet_error.needed_fee = Some(fee.value());
+        }
         wallet_error
     }
 }
@@ -697,7 +723,9 @@ impl From<SendError> for WalletError {
 impl WalletError {
     fn from_send(error: &SendError) -> Self {
         let kind = match error {
-            SendError::Wallet(inner) => return Self::from_inner(inner, error),
+            SendError::Wallet(inner) | SendError::Interrupted { source: inner, .. } => {
+                return Self::from_inner(inner, error);
+            }
             SendError::Node(_) => WalletErrorKind::NodeUnreachable,
             SendError::Selection(SelectionError::NotEnoughFunds { .. }) => {
                 WalletErrorKind::NotEnoughFunds
@@ -715,9 +743,9 @@ impl WalletError {
             | SendError::UnknownTransport { .. }
             | SendError::CannotDeliver { .. }
             | SendError::CannotExport { .. }
-            | SendError::SlateIdTaken { .. }
-            | SendError::FeeAboveMaximum { .. }
             | SendError::ProofAddress(_) => WalletErrorKind::InvalidArgument,
+            SendError::SlateIdTaken { .. } => WalletErrorKind::SlateIdTaken,
+            SendError::FeeAboveMaximum { .. } => WalletErrorKind::FeeAboveMaximum,
             SendError::Undelivered { .. } => WalletErrorKind::TransportFailed,
             SendError::CancelledOnRelay { .. } => WalletErrorKind::CancelledOnRelay,
             SendError::Unrepresentable(_) => WalletErrorKind::InvalidSlate,
@@ -799,7 +827,9 @@ impl From<FinalizeError> for WalletError {
             }
             _ => WalletErrorKind::Other,
         };
-        Self::chained(kind, &error)
+        let mut wallet_error = Self::chained(kind, &error);
+        wallet_error.tx_id = error.stored_tx().map(|tx_id| tx_id.0);
+        wallet_error
     }
 }
 
@@ -886,8 +916,9 @@ impl From<InvoiceError> for WalletError {
             | E::ToAddress
             | E::UnknownTransport { .. }
             | E::CannotExport { .. }
-            | E::SlateIdTaken { .. }
             | E::NotFinalizable { .. } => WalletErrorKind::InvalidArgument,
+            E::SlateIdTaken { .. } => WalletErrorKind::SlateIdTaken,
+            E::FeeAboveMaximum { .. } => WalletErrorKind::FeeAboveMaximum,
             E::Decode(_)
             | E::WrongStage { .. }
             | E::UnknownSlate { .. }
@@ -920,7 +951,14 @@ impl From<InvoiceError> for WalletError {
             }
             _ => WalletErrorKind::Other,
         };
-        Self::chained(kind, &error)
+        let mut wallet_error = Self::chained(kind, &error);
+        wallet_error.tx_id = error.stored_tx().map(|tx_id| tx_id.0);
+        match &error {
+            E::SlateIdTaken { issued, .. } => wallet_error.tx_id = issued.map(|tx_id| tx_id.0),
+            E::FeeAboveMaximum { fee, .. } => wallet_error.needed_fee = Some(fee.value()),
+            _ => {}
+        }
+        wallet_error
     }
 }
 
@@ -965,6 +1003,7 @@ impl From<ContactError> for WalletError {
                 E::NotVerified => K::ContactNotVerified,
                 E::Relay(_) => K::TransportFailed,
                 E::RelayNotRead(_) => K::TransportFailed,
+                E::NotWritten(_) => K::TransportFailed,
                 E::NoSharedMailbox { .. } => K::NoSharedMailbox,
                 E::Mailboxes(error) => mailbox_kind(error),
                 E::SealOff => K::SealingOff,
@@ -1026,6 +1065,7 @@ const fn in_person_kind(refusal: InPersonRefusal) -> WalletErrorKind {
         R::StoredAnswer => K::Other,
         R::TtlTooShort { .. } | R::DirectRoute | R::RepeatDiffers => K::InvalidArgument,
         R::Ended => K::Cancelled,
+        R::SameCode => K::InPersonSameCode,
         _ => K::InvalidSlate,
     }
 }
@@ -1209,6 +1249,9 @@ mod tests {
             (K::SignInRelatedUnavailable, 133),
             (K::SignInSiteRefused, 134),
             (K::SignInSiteUnreachable, 135),
+            (K::FeeAboveMaximum, 136),
+            (K::SlateIdTaken, 137),
+            (K::InPersonSameCode, 138),
         ];
         for (kind, code) in expected {
             assert_eq!(kind.code(), code, "{kind:?}");
@@ -1369,6 +1412,7 @@ mod tests {
             (
                 FinalizeError::InputsReorged {
                     tx_id,
+                    needs_spend_back: false,
                     source: source(),
                 },
                 WalletErrorKind::InputsReorged,
@@ -1396,6 +1440,7 @@ mod tests {
             (
                 InvoiceError::InputsReorged {
                     tx_id,
+                    needs_spend_back: false,
                     source: source(),
                 },
                 WalletErrorKind::InputsReorged,
@@ -1685,6 +1730,7 @@ mod tests {
         "Wallet(Balance(",
         "Wallet(NoValidKey)",
         "Wallet(Task(",
+        "Wallet(SignIn(Signing)",
         "Send(CodecNotRegistered",
         "Send(InputKeyMismatch)",
         "Send(KeyIdentifier(",
@@ -1707,6 +1753,7 @@ mod tests {
         "Finalize(StoredSlate(",
         "Finalize(MissingContext",
         "Finalize(MalformedContext)",
+        "Finalize(Carried(",
         "Invoice(InputKeyMismatch)",
         "Invoice(KeyIdentifier(",
         "Invoice(Output(",
@@ -1717,6 +1764,7 @@ mod tests {
         "Invoice(StoredSlate(",
         "Invoice(MissingContext",
         "Invoice(MalformedContext)",
+        "Invoice(Carried(",
         "Inbox(Identity(",
         "Contact(Keys(",
         "Contact(StoredData(",

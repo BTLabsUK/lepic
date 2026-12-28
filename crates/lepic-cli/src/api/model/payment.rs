@@ -211,7 +211,7 @@ pub(crate) struct PaymentRecovery {
     pub(crate) error: Option<String>,
 }
 
-/// The pushes of a payment's transaction to the node, by this wallet or a refresh.
+/// The pushes of a payment's transaction to the node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Post {
     pub(crate) attempts: u32,
@@ -221,9 +221,6 @@ pub(crate) struct Post {
     /// The text of the last push that failed, kept after a later push was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_error: Option<String>,
-    /// The height from which a refresh pushes it again, while it is open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) next_attempt_height: Option<u64>,
     pub(crate) accepted_once: bool,
 }
 
@@ -244,14 +241,15 @@ pub(crate) struct Delivery {
     /// goes by hand.
     #[serde(default)]
     pub(crate) undelivered: bool,
-    /// Undelivered for longer than the outbox allows before it marks a payment. A mark only:
-    /// the outbox keeps trying, and `cancel` ends the payment.
+    /// Undelivered, and the wallet does not send it again by itself: `deliver` sends it again
+    /// and `cancel` ends it. An answer to the other party's slate is marked after a time and is
+    /// still tried.
     #[serde(default)]
     pub(crate) stuck: bool,
     /// When the payment is, or will be, marked stuck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stuck_at: Option<String>,
-    /// When the outbox posts the slate next.
+    /// When the outbox posts an answer next. A payment of this wallet has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_attempt_at: Option<String>,
 }

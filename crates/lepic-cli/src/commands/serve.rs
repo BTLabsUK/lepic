@@ -22,6 +22,7 @@ use lepic_epicbox::sessions::{Owner, PushedConfig, PushedSessions, SessionEvent}
 use lepic_epicbox::{MuxOptions, MuxState};
 use lepic_node::NodeApi;
 use lepic_primitives::amount::Height;
+use lepic_store::TxId;
 use lepic_wallet::ApiTlsKey;
 use lepic_wallet::boost::Poller;
 use lepic_wallet::event::Event;
@@ -213,7 +214,9 @@ impl<H: Host> Service<'_, H> {
 /// tick, at start, and each tick of the timer also ask each push session how much waits, which
 /// ends the pairings whose mailboxes were read after their deadline, counts the wait of contacts
 /// not heard from and reports relays that do not answer. Every tick ends what expired and posts the
-/// outbox rows and replies that are due; the first tries every row and relay at once. A boost of
+/// replies and other outbox rows that are due, never an outgoing payment; the first tries every
+/// row and relay at once. After each refresh it posts the incoming payments the node does not
+/// hold ([`post_incoming`]). A boost of
 /// the wallet (ADR 0058) shortens either interval while it lasts. A failure is logged and the next
 /// run tries again.
 async fn maintain<N: NodeApi + 'static>(
@@ -235,6 +238,7 @@ async fn maintain<N: NodeApi + 'static>(
     let (mut collected, mut refreshed) = (start, start);
     let (mut next_collect, mut next_refresh) = (start, start);
     let mut trigger = CollectTrigger::Open;
+    let mut unposted = Vec::new();
     loop {
         tokio::select! {
             () = tokio::time::sleep_until(next_collect) => {
@@ -249,7 +253,6 @@ async fn maintain<N: NodeApi + 'static>(
                 let paired = cycle.as_ref().is_ok_and(|paired| *paired > 0);
                 let now = opened.wallet.ports().clock.now();
                 status.borrow_mut().collect.record(cycle.map(drop), now);
-                redeliver_classic(opened, now).await;
                 collected = tokio::time::Instant::now();
                 next_collect = after(collected, Poller::Relays, collect_every);
                 if paired {
@@ -263,6 +266,7 @@ async fn maintain<N: NodeApi + 'static>(
                 let result = opened.wallet.refresh().await;
                 if matches!(result, Ok(RefreshOutcome::Refreshed(_))) {
                     update_scan(opened).await;
+                    unposted = post_incoming(opened, &unposted).await;
                 }
                 let tip = result.as_ref().ok().map(|outcome| match outcome {
                     RefreshOutcome::Refreshed(summary) => summary.height,
@@ -310,89 +314,34 @@ async fn maintain<N: NodeApi + 'static>(
     }
 }
 
-/// The wait before serve posts a send that did not reach its receiver the first time, and the
-/// longest it grows to. Each failed attempt doubles it.
-const REDELIVER_BASE: Duration = Duration::from_secs(60);
-const REDELIVER_CAP: Duration = Duration::from_secs(3600);
-
-/// How long after its last attempt serve tries an outbox row again: [`REDELIVER_BASE`] for the
-/// first, twice that for the next, up to [`REDELIVER_CAP`].
-fn redeliver_wait(attempts: u32) -> Duration {
-    let doublings = attempts.saturating_sub(1).min(16);
-    REDELIVER_BASE
-        .saturating_mul(2u32.saturating_pow(doublings))
-        .min(REDELIVER_CAP)
-}
-
-/// Posts again the classic sends over Epicbox whose slate no attempt got to the receiver, as
-/// `POST /payments/{id}/deliver` does by hand, for each outbox row that waited out its back-off.
-/// A row whose send is no longer waiting for its answer is left alone. A failure is logged; the
-/// attempt is counted on the row, so the next try waits longer.
-async fn redeliver_classic<N: NodeApi + 'static>(opened: &Opened<N>, now: Timestamp) {
-    let Ok(store) = opened.store() else {
-        return;
-    };
-    let pending = match lepic_store::WalletStore::read(&store, |repos| {
-        repos.outbox(lepic_store::OutboxStatus::Pending)
-    }) {
-        Ok(pending) => pending,
+/// Posts the finalized incoming payments the node does not hold, such as a paid checkout
+/// request whose first post failed: only the payee can post them, nobody watches a shop's
+/// serve, and none spends this wallet's money. An outgoing payment is posted again only by
+/// `POST /payments/{id}/post`. One is posted when the refresh before found it unposted too
+/// (`seen`), so the first post of a finalize still running is not made twice. A failure is logged
+/// and the next refresh tries again. Returns what this refresh found.
+async fn post_incoming<N: NodeApi + 'static>(opened: &Opened<N>, seen: &[TxId]) -> Vec<TxId> {
+    let due = match opened.wallet.incoming_not_posted().await {
+        Ok(due) => due,
         Err(error) => {
             tracing::warn!(
                 error = %lepic_telemetry::ErrorChain(&error),
-                "outbox read for a repost failed"
+                "incoming payments to post not read"
             );
-            return;
+            return seen.to_vec();
         }
     };
-    for row in pending {
-        let entry = row.entry;
-        if entry.stage != lepic_store::SlateStage::Standard1
-            || entry.transport != lepic_epicbox::TRANSPORT_ID.as_str()
-        {
-            continue;
-        }
-        let due = entry
-            .updated_at
-            .checked_add(redeliver_wait(entry.attempts))
-            .unwrap_or(entry.updated_at);
-        if now < due {
-            continue;
-        }
-        if let Err(error) = redeliver_one(opened, &entry).await {
+    for tx_id in due.iter().filter(|tx_id| seen.contains(tx_id)) {
+        let propagation = opened.wallet.push_propagation();
+        if let Err(error) = opened.wallet.post(*tx_id, propagation).await {
             tracing::warn!(
                 error = %lepic_telemetry::ErrorChain(&error),
-                slate_id = %entry.slate_id,
-                attempts = entry.attempts,
-                "repost of an undelivered send failed"
+                tx_id = %tx_id,
+                "incoming payment not posted"
             );
         }
     }
-}
-
-/// Resends the send of one outbox row when it still waits for its answer undelivered.
-async fn redeliver_one<N: NodeApi + 'static>(
-    opened: &Opened<N>,
-    entry: &lepic_store::OutboxEntry,
-) -> Result<(), CliError> {
-    let slate = lepic_wallet::event::SlateId::parse(&entry.slate_id.to_string())
-        .map_err(|_| CliError::SlateId)?;
-    let Some(details) = opened.wallet.sent_with_slate(slate).await? else {
-        return Ok(());
-    };
-    if !details.undelivered {
-        return Ok(());
-    }
-    let method = opened.send_method(lepic_epicbox::TRANSPORT_ID)?;
-    let to = lepic_transport::transport::Destination::new(entry.destination.clone());
-    opened
-        .wallet
-        .resend(
-            method,
-            details.transaction.id,
-            lepic_wallet::send::Delivery::Deliver { to },
-        )
-        .await?;
-    Ok(())
+    due
 }
 
 /// The least time between the end of one tick and a tick a push starts. Pushes come in bursts,

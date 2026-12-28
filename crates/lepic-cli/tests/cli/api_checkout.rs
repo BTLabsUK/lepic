@@ -103,6 +103,87 @@ fn events_of(socket: &Path, kind: &str, id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// An answer file that cannot be written stops the payment, or the receive, before any of it is
+/// stored.
+#[test]
+fn an_in_person_payment_with_an_unwritable_answer_file_stores_nothing() {
+    let (host, payer) = funded();
+    let shop = new_wallet(&host, "shop password");
+    let made = shop.run(&host, &["in-person", "invoice", "2"]).ok().json();
+    let before = payer.run(&host, &["tx", "list"]).ok().json();
+    let file = payer.path("missing/answer.epictx");
+    let refused = payer.run(
+        &host,
+        &[
+            "in-person",
+            "pay",
+            "2",
+            "--hex",
+            text(&made, "code"),
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(refused.code, 0, "{refused:?}");
+    let after = payer.run(&host, &["tx", "list"]).ok().json();
+    assert_eq!(after["transactions"], before["transactions"]);
+
+    let sent = payer.run(&host, &["in-person", "send", "1"]).ok().json();
+    let before = shop.run(&host, &["tx", "list"]).ok().json();
+    let file = shop.path("missing/answer.epictx");
+    let refused = shop.run(
+        &host,
+        &[
+            "in-person",
+            "receive",
+            "--hex",
+            text(&sent, "code"),
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(refused.code, 0, "{refused:?}");
+    let after = shop.run(&host, &["tx", "list"]).ok().json();
+    assert_eq!(after["transactions"], before["transactions"]);
+}
+
+/// With no mailbox the answer goes over by hand: the payment does not say its check code, and
+/// `answer` gives the answer again with it.
+#[test]
+fn an_in_person_answer_is_given_again_with_its_check_code() {
+    let (host, payer) = funded();
+    let shop = new_wallet(&host, "shop password");
+    let made = shop
+        .run(&host, &["in-person", "--offline", "invoice", "2"])
+        .ok()
+        .json();
+    let paid = sealed(&payer, &host, "2", text(&made, "code"));
+    assert!(paid["mailbox"].is_null(), "{paid}");
+    let slate = text(&paid, "slate_id");
+    let file = payer.path("answer.epictx");
+    let to = file.to_str().unwrap();
+    let written = payer
+        .run(&host, &["in-person", "answer", slate, "--out", to])
+        .ok()
+        .json();
+    for before in [&paid, &written] {
+        assert!(before["check_code"].is_null(), "{before}");
+    }
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        unhex(text(&paid, "envelope"))
+    );
+    let taken = shop
+        .run(&host, &["in-person", "take", "--file", to])
+        .ok()
+        .json();
+    let again = payer.run(&host, &["in-person", "answer", slate]).ok();
+    let again = again.json();
+    assert_eq!(again["envelope"], paid["envelope"], "{again}");
+    assert_eq!(text(&again, "check_code").len(), 4, "{again}");
+    assert_eq!(taken["check_code"], again["check_code"], "{taken}");
+}
+
 /// A manual request waits for the shop: the answer shows with its check code and a `post`
 /// action, and the post finalizes it once.
 #[test]
@@ -214,10 +295,11 @@ fn a_first_request_is_finalized_once_across_restarts() {
     let slate = text(&made, "id").to_owned();
     pay(&payer, &paying, "2", text(&made["handoff"], "text"));
     serving(again, &shop, |socket, _| {
-        wait_until("serve finalizes the answer", || {
-            payment(socket, &slate)["request"]["state"] == "paid"
+        wait_until("serve posts the transaction", || {
+            payment(socket, &slate)["state"] == "posted"
         });
         let paid = payment(socket, &slate);
+        assert_eq!(paid["request"]["state"], "paid", "{paid}");
         assert!(paid["request"]["reference"].is_string(), "{paid}");
         assert_eq!(paid["request"]["reference"], paid["check_code"], "{paid}");
     });
@@ -232,7 +314,7 @@ fn a_first_request_is_finalized_once_across_restarts() {
 }
 
 /// A `finalize: first` request whose push the node did not take stops serve with its
-/// transaction finalized but not posted. Once serve is back the wallet's retry pushes that same
+/// transaction finalized but not posted. Once serve is back it posts that same
 /// transaction, once, and serve does not finalize the request again.
 #[test]
 fn a_first_request_stopped_between_finalize_and_post_is_pushed_once() {
@@ -270,16 +352,8 @@ fn a_first_request_stopped_between_finalize_and_post_is_pushed_once() {
         (slate, text(&finalized, "kernel_excess").to_owned())
     });
     node.stop_failing("push_transaction");
-    serving(again, &shop, |socket, client| {
-        let stopped = payment(socket, &slate);
-        assert_eq!(stopped["state"], "finalized", "{stopped}");
-        assert_eq!(stopped["kernel_excess"], kernel.as_str(), "{stopped}");
-        let next = stopped["post"]["next_attempt_height"].as_u64().unwrap();
-        client
-            .node
-            .update_chain(|chain| chain.tip.height = Height::new(next));
-        post(socket, "/api/v1/sync", &json!({})).ok();
-        wait_until("the wallet pushes the transaction again", || {
+    serving(again, &shop, |socket, _| {
+        wait_until("serve posts the transaction", || {
             payment(socket, &slate)["state"] == "posted"
         });
         let posted = payment(socket, &slate);
@@ -681,8 +755,9 @@ fn a_first_request_stopped_before_the_wallet_finalized_is_finalized_once() {
     });
     assert!(node.pushed_transactions().is_empty());
     serving(again, &shop, |socket, _| {
-        wait_until("serve finalizes the noted answer", || {
-            payment(socket, &slate)["request"]["state"] == "paid"
+        // Paid at the finalize; the push follows.
+        wait_until("serve posts the noted answer", || {
+            payment(socket, &slate)["state"] == "posted"
         });
         let paid = payment(socket, &slate);
         assert_eq!(paid["request"]["reference"], check_code.as_str(), "{paid}");

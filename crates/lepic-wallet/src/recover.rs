@@ -29,15 +29,18 @@ use crate::chain;
 use crate::codecs;
 use crate::error::WalletError;
 use crate::event::{Event, RecoveryNews};
-use crate::finalize::{FinalizedSlate, Posted, PushFailure, finalize_own, push_outcome};
+use crate::finalize::{FinalizedSlate, Posted, PushFailure, finalize_own, postable, push_outcome};
 use crate::lifecycle::Session;
+use crate::origin::made_outputs;
+use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::stored_error;
+use crate::post_record::{refused_every_time, stored_error};
 use crate::receive::receive_own;
 use crate::refresh::{
-    RecoverOutcome, RefreshError, Resolved, Skips, confirm, final_kernel, minimum_confirmations,
-    stored_slate, wallet_error,
+    CONFIRMATION_RECHECK_BLOCKS, RecoverOutcome, RefreshError, Resolved, Skips, confirm,
+    final_kernel, minimum_confirmations, reopen, stored_slate, wallet_error,
 };
+use crate::release::{record_watch, watch_dropped};
 use crate::selection::{Selection, SelectionRequest, SelectionStrategy, spend_all_into_one};
 use crate::self_send::{SELF, SelfSendError};
 use crate::send::{
@@ -71,12 +74,15 @@ where
     /// chain up to the node's tip.
     ///
     /// Returns [`RecoverOutcome::Recovering`] with the recovery as the push left it:
-    /// [`RecoveryState::Posted`] when the node took it, [`RecoveryState::Uncertain`] when the
-    /// node could not be reached, which a refresh pushes again, and [`RecoveryState::Failed`]
-    /// when the node refused it; the error is then on the recovery, and the pair is cancelled.
+    /// [`RecoveryState::Posted`] when the node took it, [`RecoveryState::Uncertain`] when it
+    /// did not confirm that it did, and [`RecoveryState::Failed`] when the node refused it; the
+    /// error is then on the recovery, and the pair is cancelled. Nothing pushes a recovery again
+    /// by itself: a refresh that finds it neither in the node's pool nor on chain makes it
+    /// uncertain. Called for a payment whose recovery is uncertain or posted, this pushes that
+    /// same recovery once more.
     ///
     /// Fails, storing nothing, with [`WalletError::UnknownTransaction`],
-    /// [`WalletError::RecoveryOpen`] while an earlier recovery of the payment is open,
+    /// [`WalletError::RecoveryOpen`] while an earlier recovery of the payment is confirming,
     /// [`WalletError::NotRecoverable`], [`WalletError::InPool`] or [`WalletError::OnChain`]
     /// when the node holds the payment's kernel, and [`WalletError::Node`] or
     /// [`WalletError::Implausible`] when the node cannot be asked, an offline session among
@@ -104,6 +110,24 @@ where
         let tx_id = self.recovery_target_of(&session, tx_id).await?;
         let network = self.config().network;
         let base_fee = network.params().default_base_fee();
+        let waiting = {
+            let session = Arc::clone(&session);
+            self.blocking(move |_, _| {
+                Ok(session
+                    .store
+                    .read(|repos| waiting_recovery(repos, base_fee, tx_id)))
+            })
+            .await??
+        };
+        if let Some((recovery, finalized)) = waiting {
+            let tip = self.ports().node.get_tip().await;
+            let tip = tip.map_err(WalletError::Node)?.height;
+            self.check_plausible_tip(&session, tip).await?;
+            return Ok(RecoverOutcome::Recovering(
+                self.push_recovery(posting, &session, recovery, &finalized, tip, propagation)
+                    .await?,
+            ));
+        }
         let lookup = {
             let session = Arc::clone(&session);
             let codecs = codecs::legacy(base_fee);
@@ -188,8 +212,8 @@ where
         if let Some(change) = finalized.change {
             self.emit(change.into());
         }
-        // The turn held from before the store write through the push, so a refresh cannot push
-        // the recovery first.
+        // The turn is held from before the store write through the push, so a second call cannot
+        // push the recovery first.
         Ok(RecoverOutcome::Recovering(
             self.push_recovery(
                 posting,
@@ -224,7 +248,7 @@ where
         Ok(tx_id)
     }
 
-    /// Pushes the new `recovery`, built at `tip` as `finalized`, by `propagation` in the
+    /// Pushes `recovery`, stored as `finalized`, at `tip` by `propagation` in the
     /// posting turn `posting`, and records what the push ended with. One event tells of the
     /// recovery as the push left it; an error recording the push leaves it stored as uncertain.
     async fn push_recovery(
@@ -237,7 +261,7 @@ where
         propagation: Propagation,
     ) -> Result<Recovery, WalletError> {
         let pushed = self
-            .push_final_in_turn(posting, finalized, recovery.sent_tx, propagation, None)
+            .push_final_in_turn(posting, finalized, recovery.sent_tx, propagation, tip)
             .await;
         match self
             .recovery_pushed(session, recovery.tx_id, finalized, tip, pushed)
@@ -327,6 +351,11 @@ where
             Ok(Posted::Accepted) => PushEnd::Posted(None),
             Ok(Posted::AlreadyOnChain { height }) => PushEnd::Posted(Some(height)),
             Err(PushFailure::NotPosted(source)) => match push_outcome(&source) {
+                lepic_store::NodeOutcome::Refused
+                    if !self.recovery_lost(session, tx_id, finalized, tip).await? =>
+                {
+                    PushEnd::Unchanged
+                }
                 lepic_store::NodeOutcome::Refused => {
                     let watch = finalized.slate.kernel().map(|kernel| {
                         (
@@ -371,6 +400,37 @@ where
                 Ok((recovery, false))
             }
         }
+    }
+
+    /// Whether the recovery of `tx_id`, whose latest push at `tip` the node refused, is lost.
+    /// While an earlier push went unanswered the node may have taken that one, so the refusal
+    /// decides nothing for [`CONFIRMATION_RECHECK_BLOCKS`] from the height it was built at.
+    /// The payment or the recovery being mined, or their inputs being spent elsewhere, still
+    /// ends it before that.
+    async fn recovery_lost(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        tx_id: TxId,
+        finalized: &FinalizedSlate,
+        tip: Height,
+    ) -> Result<bool, WalletError> {
+        let decided = finalized
+            .slate
+            .height()
+            .value()
+            .saturating_add(CONFIRMATION_RECHECK_BLOCKS);
+        if tip.value() >= decided {
+            return Ok(true);
+        }
+        let session = Arc::clone(session);
+        self.blocking(move |_, _| {
+            session.store.read(|repos| {
+                let recovery = stored_recovery(repos, tx_id)?;
+                let post = repos.node_post(recovery.sent_tx)?;
+                Ok(post.is_none_or(|post| refused_every_time(&post)))
+            })
+        })
+        .await
     }
 
     /// Moves the recovery of `tx_id` from uncertain to posted, or to confirming when the
@@ -438,11 +498,11 @@ where
         Ok((failed.recovery, failed.ended))
     }
 
-    /// Settles every open recovery against the chain at `tip`, as a refresh does after its
-    /// pushes: one whose kernel the chain holds waits as confirming until the account's spend
-    /// confirmations, then ends done in one write with the payment cancelled; one whose kernel
-    /// left the chain before that waits as posted again. A recovery the node does not answer
-    /// for is left to the next refresh.
+    /// Settles every open recovery against the chain at `tip`, as a refresh does: one whose
+    /// kernel the chain holds waits as confirming until the account's spend confirmations, then
+    /// ends done in one write with the payment cancelled; one whose kernel left the chain before
+    /// that waits as posted again; one whose inputs another transaction spent ends failed. A
+    /// recovery the node does not answer for is left to the next refresh.
     pub(crate) async fn settle_recoveries(
         &self,
         session: &Arc<Session<S::Store>>,
@@ -491,12 +551,38 @@ where
             let height = kernel
                 .map(|kernel| kernel.height)
                 .filter(|height| *height <= tip);
+            if height.is_none() {
+                let spent = self
+                    .locked_inputs_spent(session, tx_id, &watch.inputs, tip)
+                    .await;
+                if skips.answer([tx_id], "recovery", spent)? == Some(true) {
+                    // What spent them may be the recovery itself, in a block after `tip` or
+                    // after the first look: the next refresh confirms that one.
+                    let answer = node.get_kernel(&watch.excess, Some(floor), None).await;
+                    let answer = skips.answer([tx_id], "recovery", answer.map_err(Into::into))?;
+                    if !matches!(answer, Some(None)) {
+                        continue;
+                    }
+                    let pair = Some((watch.excess, floor, tip));
+                    let (recovery, ended) = self
+                        .end_recovery(session, tx_id, SPENT_FIRST.to_owned(), pair)
+                        .await?;
+                    if ended {
+                        self.emit_recovery(&recovery);
+                        // The payment spends the same inputs: confirmed when it is what spent
+                        // them, ended as any send when another wallet did.
+                        self.end_spent(tx_id).await;
+                    }
+                    continue;
+                }
+            }
             let session = Arc::clone(session);
             let settled = self
-                .blocking(move |_, _| {
-                    Ok(session
-                        .store
-                        .write(|repos| settle_recovery(repos, tx_id, height, tip, minimum, now)))
+                .blocking(move |_, config| {
+                    let codecs = codecs::legacy(config.network.params().default_base_fee());
+                    Ok(session.store.write(|repos| {
+                        settle_recovery(repos, &codecs, tx_id, height, tip, minimum, now)
+                    }))
                 })
                 .await??;
             if let Some((recovery, settled)) = settled {
@@ -525,7 +611,7 @@ enum PushEnd {
         error: String,
         watch: Option<(Commitment, Height, Height)>,
     },
-    /// The node could not be reached, or the push was not made.
+    /// The node could not be reached, the push was not made, or an earlier one may still hold.
     Unchanged,
 }
 
@@ -580,12 +666,17 @@ struct RecoveryWatch {
     tx_id: TxId,
     excess: Commitment,
     min_height: Height,
+    /// The payment's inputs, which the recovery spends, with the height each is stored at.
+    inputs: Vec<(Commitment, Height)>,
     /// A refresh confirmed the payment itself: its recovery can no longer be mined.
     payment_mined: bool,
 }
 
 /// The error a recovery ends with when its payment was mined before it.
 const MINED_FIRST: &str = "the payment was mined first";
+
+/// The error a recovery ends with when another transaction spent its inputs.
+const SPENT_FIRST: &str = "its coins were spent by another transaction";
 
 /// The open recoveries whose kernel is known, and the account's spend confirmations, which
 /// a recovery needs before it ends its payment.
@@ -611,8 +702,15 @@ fn watched_recoveries(
             let payment_mined = repos
                 .transaction(recovery.tx_id)?
                 .is_some_and(|payment| payment.state == TxState::Confirmed);
+            let inputs = repos
+                .outputs_of_transaction(recovery.tx_id)?
+                .into_iter()
+                .filter(|output| output.status == OutputStatus::Locked)
+                .map(|output| (output.id.commitment, output.height))
+                .collect();
             watched.push(RecoveryWatch {
                 tx_id: recovery.tx_id,
+                inputs,
                 excess,
                 min_height,
                 payment_mined,
@@ -626,10 +724,13 @@ fn watched_recoveries(
 /// nowhere. Below `minimum` confirmations at `tip` the recovery waits as confirming and
 /// nothing ends. At the count the payment's inputs become spent by the recovery, an open
 /// payment drops its change and is cancelled, the recovery's pair is confirmed and the
-/// recovery is done. An ended payment keeps its state. A kernel gone from the chain before
-/// the count puts the recovery back to posted. Returns the recovery when it changed.
+/// recovery is done. The cancelled payment stays watched by its kernel: a reorg deeper than the
+/// count can still replace the recovery with it. An ended payment keeps its state and its
+/// watch. A kernel gone from the chain before the count puts the recovery back to posted.
+/// Returns the recovery when it changed.
 fn settle_recovery(
     repos: &mut dyn Repositories,
+    codecs: &CodecRegistry,
     tx_id: TxId,
     height: Option<Height>,
     tip: Height,
@@ -679,14 +780,23 @@ fn settle_recovery(
             })?;
         }
     }
+    let kernel = match payment.slate_id {
+        Some(slate_id) => final_kernel(repos, codecs, tx_id, slate_id)?,
+        None => None,
+    };
+    let watch =
+        kernel.map(|(excess, min_height)| (excess, chain::kernel_floor(min_height, tip), tip));
     let mut changes = Vec::new();
     if !is_final(payment.state) {
+        if let Some((excess, min_height, ended_at)) = watch {
+            record_watch(repos, tx_id, excess, min_height, ended_at)?;
+        }
         drop_holdings(repos, tx_id, &payment)?;
         changes.extend(apply_transition(repos, tx_id, TxState::Cancelled, now)?);
     }
-    // A self-send's incoming entry waited on the same kernel, which can no longer be mined.
+    // A self-send's incoming entry waited on the same kernel.
     if let Some(partner) = self_send_partner(repos, &payment)? {
-        changes.extend(cancel_partner(repos, &partner, None, now)?);
+        changes.extend(cancel_partner(repos, &partner, watch, now)?);
     }
     // The recovery's output is on chain in the block of its kernel; a refresh adds where.
     for output in repos.outputs_of_transaction(recovery.received_tx)? {
@@ -709,7 +819,18 @@ fn settle_recovery(
     Ok(Some((recovery, changes)))
 }
 
-/// Ends the open recovery of `tx_id` failed when a refresh confirmed its payment: its pair is
+/// Whether the mined payment of `recovery` ends it: it is open, or it finished and a reorg
+/// took its blocks since, which leaves its entry no longer confirmed.
+fn unsettled(repos: &dyn Repositories, recovery: &Recovery) -> Result<bool, StoreError> {
+    if recovery.state != RecoveryState::Done {
+        return Ok(recovery.state.is_open());
+    }
+    Ok(repos
+        .transaction(recovery.sent_tx)?
+        .is_some_and(|entry| entry.state != TxState::Confirmed))
+}
+
+/// Ends the unsettled recovery of `tx_id` failed when a refresh confirmed its payment: its pair is
 /// cancelled and kept watched under `pair`, and the payment's inputs become spent by the
 /// payment, which the refresh left to this step.
 fn mined_first(
@@ -722,7 +843,7 @@ fn mined_first(
     let mined = repos
         .transaction(tx_id)?
         .is_some_and(|payment| payment.state == TxState::Confirmed);
-    if !mined || !recovery.state.is_open() {
+    if !mined || !unsettled(repos, &recovery)? {
         return Ok(Failed {
             recovery,
             changes: Vec::new(),
@@ -741,11 +862,13 @@ fn mined_first(
     Ok(failed)
 }
 
-/// Ends the open recovery of `tx_id` as [`mined_first`] does when the payment, cancelled or
-/// expired and watched, was just confirmed as mined at `height`, in the store transaction that
-/// confirmed it: the refresh step that settles recoveries ran before it and does not run
-/// again. The pair is kept watched from `height`. Returns the recovery and the changes to its
-/// pair when it ended here.
+/// Ends the open or finished recovery of `tx_id` as [`mined_first`] does when the payment,
+/// cancelled or expired and watched, was just confirmed as mined at `height`, in the store
+/// transaction that confirmed it: the refresh step that settles recoveries ran before it and
+/// does not run again. The two spend the same inputs, so the mined payment proves a finished
+/// recovery is no longer on this chain, and a pair still confirmed is reopened to be cancelled.
+/// The pair is kept watched from `height`. Returns the recovery and the changes to its pair
+/// when it ended here.
 pub(crate) fn end_for_mined_payment(
     repos: &mut dyn Repositories,
     codecs: &CodecRegistry,
@@ -753,12 +876,20 @@ pub(crate) fn end_for_mined_payment(
     height: Height,
     now: Timestamp,
 ) -> Result<Option<(Recovery, Vec<StateChange>)>, WalletError> {
-    let Some(recovery) = repos
-        .recovery(tx_id)?
-        .filter(|recovery| recovery.state.is_open())
-    else {
+    let Some(recovery) = repos.recovery(tx_id)? else {
         return Ok(None);
     };
+    let mut changes = Vec::new();
+    if recovery.state == RecoveryState::Done {
+        // Its pair may still count as confirmed: the recheck that finds its blocks replaced had
+        // no answer, or a scan found the payment before any refresh.
+        for id in [recovery.sent_tx, recovery.received_tx] {
+            changes.extend(reopen(repos, codecs, id, now).map_err(wallet_error)?);
+        }
+    }
+    if !unsettled(repos, &recovery)? {
+        return Ok(None);
+    }
     let slate_id = repos
         .transaction(recovery.sent_tx)?
         .and_then(|entry| entry.slate_id);
@@ -769,7 +900,41 @@ pub(crate) fn end_for_mined_payment(
     let pair = kernel
         .map(|(excess, min_height)| (excess, chain::kernel_floor(min_height, height), height));
     let failed = mined_first(repos, tx_id, pair, now)?;
-    Ok(failed.ended.then_some((failed.recovery, failed.changes)))
+    changes.extend(failed.changes);
+    if failed.ended && recovery.state == RecoveryState::Done {
+        for id in [recovery.sent_tx, recovery.received_tx] {
+            drop_made(repos, codecs, id)?;
+        }
+    }
+    Ok(failed.ended.then_some((failed.recovery, changes)))
+}
+
+/// Deletes the coins `maker`, a cancelled transaction of a recovery that was done, made and that
+/// are still stored, and adds them to its watch: a later payment took them, which links a coin to
+/// that payment, so the cancel did not find them. They left the chain with their maker, whatever
+/// that payment came to, and come back with it if the chain returns to its block. Kept, a refresh
+/// would find one missing and record it as spent by another wallet; an entry that already says so
+/// is undone. A payment still open that spends the coin ends at the next refresh, which finds its
+/// input gone.
+fn drop_made(
+    repos: &mut dyn Repositories,
+    codecs: &CodecRegistry,
+    maker: TxId,
+) -> Result<(), WalletError> {
+    let Some(entry) = repos.transaction(maker)? else {
+        return Ok(());
+    };
+    for commitment in made_outputs(repos, codecs, maker, &entry)? {
+        let Some(output) = repos.output(commitment.as_bytes())? else {
+            continue;
+        };
+        if output.status == OutputStatus::Spent {
+            other_wallet::revived(repos, &output)?;
+        }
+        watch_dropped(repos, maker, &output)?;
+        repos.delete_output(output.commitment())?;
+    }
+    Ok(())
 }
 
 /// The payments with an open recovery, each with whether the node took the recovery: posted
@@ -914,19 +1079,65 @@ fn stored_recovery(repos: &dyn Repositories, tx_id: TxId) -> Result<Recovery, Wa
         .ok_or(WalletError::NotRecoverable(tx_id))
 }
 
+/// The recovery of `tx_id` whose transaction may still have to reach the node, with that
+/// transaction.
+fn waiting_recovery(
+    repos: &dyn Repositories,
+    base_fee: Fee,
+    tx_id: TxId,
+) -> Result<Option<(Recovery, FinalizedSlate)>, SelfSendError> {
+    let waiting = repos.recovery(tx_id)?.filter(|recovery| {
+        matches!(
+            recovery.state,
+            RecoveryState::Uncertain | RecoveryState::Posted
+        )
+    });
+    let Some(recovery) = waiting else {
+        return Ok(None);
+    };
+    let (finalized, _) = postable(repos, base_fee, recovery.sent_tx)?;
+    Ok(Some((recovery, finalized)))
+}
+
+/// Records on the open recovery `sent_tx` belongs to whether the node holds its transaction
+/// (`held`): posted, or uncertain again. Returns the recovery when that changed it.
+pub(crate) fn set_recovery_held(
+    repos: &mut dyn Repositories,
+    sent_tx: TxId,
+    held: bool,
+    now: Timestamp,
+) -> Result<Option<Recovery>, StoreError> {
+    let (from, to) = if held {
+        (RecoveryState::Uncertain, RecoveryState::Posted)
+    } else {
+        (RecoveryState::Posted, RecoveryState::Uncertain)
+    };
+    let Some(mut recovery) = open_recoveries(repos)?
+        .into_iter()
+        .find(|recovery| recovery.sent_tx == sent_tx && recovery.state == from)
+    else {
+        return Ok(None);
+    };
+    recovery.state = to;
+    recovery.updated_at = now;
+    repos.put_recovery(&recovery)?;
+    Ok(Some(recovery))
+}
+
 /// What [`fail_recovery`] did.
 struct Failed {
     /// The recovery as stored after it.
     recovery: Recovery,
     /// The changes to its pair.
     changes: Vec<StateChange>,
-    /// Whether the recovery was open and ended here.
+    /// Whether the recovery ended here.
     ended: bool,
 }
 
 /// Cancels both entries of the recovery of `tx_id`, kept watched under `watch` when given,
 /// gives the payment's inputs back to an ended payment as unspent, and marks the recovery
-/// failed with `error`. A recovery that already ended is returned as it is.
+/// failed with `error`. A recovery that already ended is returned as it is, unless a reorg
+/// took a finished one ([`unsettled`]).
 fn fail_recovery(
     repos: &mut dyn Repositories,
     tx_id: TxId,
@@ -935,7 +1146,7 @@ fn fail_recovery(
     now: Timestamp,
 ) -> Result<Failed, WalletError> {
     let mut recovery = stored_recovery(repos, tx_id)?;
-    if !recovery.state.is_open() {
+    if !unsettled(repos, &recovery)? {
         return Ok(Failed {
             recovery,
             changes: Vec::new(),

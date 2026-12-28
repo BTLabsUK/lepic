@@ -58,7 +58,7 @@ fn collect(instance: &Instance, host: &TestHost) -> Value {
 }
 
 /// Pairs the two by an invite link and returns the inviter's and the joiner's contact ids.
-fn pair(host: &TestHost, inviter: &Instance, joiner: &Instance) -> (String, String) {
+pub(super) fn pair(host: &TestHost, inviter: &Instance, joiner: &Instance) -> (String, String) {
     let invite = inviter
         .run(host, &["contact", "invite", "--name", "Shop"])
         .ok()
@@ -369,7 +369,7 @@ fn a_payload_posted_to_a_contact_is_listed_until_acknowledged() {
     assert!(payloads(&buyer, &host).is_empty());
 }
 
-/// A send to a contact that no mailbox takes is stored and queued, not lost: the send says
+/// A send to a contact that no mailbox takes is stored, not lost: the send says
 /// `delivered: false` under its own exit code (15), names the mailbox's reason and `tx show`
 /// carries the same delivery line.
 #[test]
@@ -381,6 +381,8 @@ fn a_contact_send_no_mailbox_takes_ends_with_the_undelivered_exit_code() {
     let buyer = Instance::new("buyer password");
     buyer.restore(&host, SENDER_MNEMONIC);
     let (_, shop_at_buyer) = pair(&host, &shop, &buyer);
+    // The mail pairing leaves owed goes out first: every post counted below is the payment's.
+    collect(&buyer, &host);
 
     host.relay.set_post_refusal(Some((
         "InvalidRequest",
@@ -395,12 +397,47 @@ fn a_contact_send_no_mailbox_takes_ends_with_the_undelivered_exit_code() {
         text(&sent, "reason").contains("Rate limit exceeded"),
         "{sent}"
     );
-    assert!(sent["next_attempt_at"].is_string(), "{sent}");
+    assert!(sent.get("next_attempt_at").is_none(), "{sent}");
 
     let shown = buyer
         .run(&host, &["tx", "show", &sent["tx_id"].to_string()])
         .ok()
         .json();
     assert_eq!(shown["delivery"]["undelivered"], true, "{shown}");
-    assert_eq!(shown["delivery"]["stuck"], false, "{shown}");
+    assert_eq!(shown["delivery"]["stuck"], true, "{shown}");
+    assert!(shown["delivery"]["next_attempt_at"].is_null(), "{shown}");
+
+    // Asked again while the mailbox still refuses, the command says so.
+    let tx_id = sent["tx_id"].to_string();
+    let again = buyer.run(&host, &["contact", "send-slate", &shop_at_buyer, &tx_id]);
+    assert_eq!(again.code, 15, "{again:?}");
+    let again = again.json();
+    assert_eq!(again["action"], "not_delivered", "{again}");
+    assert!(
+        text(&again, "reason").contains("Rate limit exceeded"),
+        "{again}"
+    );
+
+    // The relay takes posts again: only `contact send-slate` sends the payment.
+    host.relay.set_post_refusal(None);
+    let posts = host.relay.received("PostSlate");
+    host.clock
+        .advance(std::time::Duration::from_secs(3 * 60 * 60));
+    collect(&buyer, &host);
+    assert_eq!(host.relay.received("PostSlate"), posts);
+    buyer
+        .run(&host, &["contact", "send-slate", &shop_at_buyer, &tx_id])
+        .ok();
+    let asked = host.relay.received("PostSlate");
+    assert!(asked > posts, "{asked} {posts}");
+    host.clock
+        .advance(std::time::Duration::from_secs(3 * 60 * 60));
+    collect(&buyer, &host);
+    assert_eq!(host.relay.received("PostSlate"), asked);
+
+    // One post per mailbox of the list: the shop takes them as the one payment.
+    collect(&shop, &host);
+    let list = shop.run(&host, &["tx", "list"]).ok().json();
+    let taken = list["transactions"].as_array().unwrap();
+    assert_eq!(taken.len(), 1, "{list}");
 }

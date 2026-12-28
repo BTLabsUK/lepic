@@ -573,8 +573,11 @@ impl EpicWallet {
     }
 
     /// Sends the slate of `tx_id` sealed through the contact's mailbox: queued in the outbox
-    /// and posted once when the mode allows. The delivery loop reads the answer: for an S1,
-    /// the contact's S2 is finalized and posted with a `ContactPaymentFinalized` event. A
+    /// and posted once when the mode allows. Returns whether a mailbox confirmed it. A payment
+    /// none confirmed may still have arrived; it is posted again only by this or by
+    /// [`EpicWallet::contact_outbox_resend`], and this also sends one the outbox holds no entry
+    /// of. The delivery loop reads the answer: for an S1, the contact's S2 is finalized and
+    /// posted with a `ContactPaymentFinalized` event. A
     /// mailbox carries only sealed slates, so the contact's "Seal payments" switch does not
     /// apply here; it governs files and pastes. For a new payment prefer
     /// [`EpicWallet::contact_send`], which checks the contact before it locks anything.
@@ -589,7 +592,7 @@ impl EpicWallet {
         tx_id: u32,
         purpose: Option<SlatePurpose>,
         relay_mode: ContactRelayMode,
-    ) -> Result<(), WalletError> {
+    ) -> Result<bool, WalletError> {
         self.run("contact_post_slate", |session| async move {
             session
                 .contact_post_slate(&contact_id, tx_id, purpose, relay_mode)
@@ -602,7 +605,8 @@ impl EpicWallet {
     /// payments address. The contact is checked first; then the send is built and its inputs
     /// locked as [`EpicWallet::create_send_slate`] does, and its S1 is sealed and queued for the
     /// contact's mailbox as [`EpicWallet::contact_post_slate`] queues it, posted once when the
-    /// mode allows (offline it waits for the delivery loop). The delivery loop reads the
+    /// mode allows. One no mailbox confirmed stays `Stuck` in [`EpicWallet::contact_outbox`] and is
+    /// sent again only by [`EpicWallet::contact_post_slate`]. The delivery loop reads the
     /// contact's answer, finalizes and posts the payment and raises `ContactPaymentFinalized`.
     /// `purpose` defaults to a payment. A contact that never answers leaves the payment `Sent`:
     /// `cancel_transaction` gives it up and unlocks the inputs; if the contact's answer arrives

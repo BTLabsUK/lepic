@@ -7,8 +7,8 @@
 //! message and the reply mailbox, and answers with [`EpicWallet::in_person_pay`] or
 //! [`EpicWallet::in_person_receive`]. The answer is sealed to the code's reply key; it is posted
 //! with [`EpicWallet::in_person_post`] to the reply mailbox the code names, or shown back as a
-//! QR code or as its `BEGINEPICTX.` text. The answering side shows its check code only after
-//! posting: `in_person_post` returns it.
+//! QR code or as its `BEGINEPICTX.` text. The answering side shows its check code only once
+//! the other side has the answer: after posting, or once the other side took it from the screen.
 //!
 //! The showing side takes answers from its reply mailbox by the delivery loop, which raises
 //! `InPersonAnswer` for each, or from a scan with [`EpicWallet::in_person_take`] and
@@ -207,9 +207,10 @@ impl EpicWallet {
 
     /// Pays a scanned in-person invoice of `amount`, the amount [`EpicWallet::in_person_read`]
     /// showed, as `pay_invoice` pays one, and seals the answer to the code. The payment and
-    /// the answer are stored; the inputs stay locked until the code expires or the payment is
-    /// cancelled. Post the answer with [`EpicWallet::in_person_post`], which returns the check
-    /// code to show, or show the answer back.
+    /// the answer are stored; the inputs stay locked until the payment is mined or
+    /// `recover_transaction` takes them back, also past the code's expiry. Post the
+    /// answer with [`EpicWallet::in_person_post`], which returns the check code to show, or show
+    /// the answer back.
     ///
     /// Fails as [`EpicWallet::in_person_read`] does, with `InvalidArgument` for a zero amount,
     /// and as `pay_invoice` fails.
@@ -252,6 +253,20 @@ impl EpicWallet {
     ) -> Result<InPersonReply, WalletError> {
         self.run("in_person_receive", |session| async move {
             session.in_person_receive(code, message, relay_mode).await
+        })
+        .await
+    }
+
+    /// The stored answer for the slate `slate_id`, as [`EpicWallet::in_person_pay`] or
+    /// [`EpicWallet::in_person_receive`] returned it, to show again after a restart. Posts and
+    /// changes nothing.
+    ///
+    /// Fails with `InPersonNotFound` when no answer is stored for the slate, and as
+    /// [`EpicWallet::in_person_post`] does once the transaction was cancelled, ended, spent back
+    /// or is a payment past its cutoff.
+    pub async fn in_person_answer(&self, slate_id: String) -> Result<InPersonReply, WalletError> {
+        self.run("in_person_answer", |session| async move {
+            session.in_person_answer(&slate_id).await
         })
         .await
     }
@@ -324,8 +339,8 @@ impl EpicWallet {
     /// user picked by its check code, and posts it to the node, as finalizing an invoice does.
     /// The code then takes no more answers.
     ///
-    /// Fails with `InPersonNotFound` when there is no such code or answer, and as finalizing
-    /// fails.
+    /// Fails with `InPersonNotFound` when there is no such code or answer, with
+    /// `InPersonSameCode` when another answer has the same check code, and as finalizing fails.
     pub async fn in_person_finalize(
         &self,
         slate_id: String,

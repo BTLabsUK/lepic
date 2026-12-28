@@ -9,8 +9,7 @@
 //! finalize apart from it ([`RequestNote::attempt`]), so a restart before the wallet finalized
 //! finalizes that same answer again, and a different answer is refused once one is finalized.
 //! Serve finalizes one answer at a time and keeps the attempt once the payment is paid: the
-//! wallet names the answer it finalized only after the push, and until then the attempt is
-//! that answer.
+//! wallet forgets a code once its payment is confirmed, and the attempt still names the answer.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -365,11 +364,16 @@ fn check_code(answers: &[Answer], number: u32) -> Option<String> {
 /// The answer `post` finalizes: `chosen`, an answer id or a check code; with none, the only
 /// answer. 400 at `/answer` when it names none of them or none is chosen among several, 409
 /// `ambiguous_answer` for a check code two answers share.
-pub(super) fn chosen_answer(answers: &[Answer], chosen: Option<&str>) -> Result<u32, Problem> {
-    let number = |answer: &Answer| answer.id.parse::<u32>().ok();
+pub(super) fn chosen_answer(answers: &[Answer], chosen: Option<&str>) -> Result<Chosen, Problem> {
+    let number = |answer: &Answer, by_code| {
+        let number = answer.id.parse::<u32>().ok();
+        number.map(|number| Chosen { number, by_code })
+    };
     let Some(chosen) = chosen.map(str::trim) else {
         return match answers {
-            [only] => number(only).ok_or_else(|| Problem::invalid("/answer", "answer is unknown")),
+            [only] => {
+                number(only, true).ok_or_else(|| Problem::invalid("/answer", "answer is unknown"))
+            }
             [] => Err(Problem::conflict(
                 "action_not_available",
                 "the request has no answer to finalize yet",
@@ -381,7 +385,8 @@ pub(super) fn chosen_answer(answers: &[Answer], chosen: Option<&str>) -> Result<
         };
     };
     if let Some(found) = answers.iter().find(|answer| answer.id == chosen) {
-        return number(found).ok_or_else(|| Problem::invalid("/answer", "answer is unknown"));
+        return number(found, false)
+            .ok_or_else(|| Problem::invalid("/answer", "answer is unknown"));
     }
     let wanted = chosen.to_ascii_uppercase();
     let mut matching = answers
@@ -389,13 +394,9 @@ pub(super) fn chosen_answer(answers: &[Answer], chosen: Option<&str>) -> Result<
         .filter(|answer| answer.check_code.to_ascii_uppercase() == wanted);
     match (matching.next(), matching.next()) {
         (Some(found), None) => {
-            number(found).ok_or_else(|| Problem::invalid("/answer", "answer is unknown"))
+            number(found, true).ok_or_else(|| Problem::invalid("/answer", "answer is unknown"))
         }
-        (Some(_), Some(_)) => Err(Problem::conflict(
-            "ambiguous_answer",
-            "two answers have this check code: name the answer by its id",
-        )
-        .with_param("/answer")),
+        (Some(_), Some(_)) => Err(ambiguous()),
         (None, _) => Err(Problem::invalid(
             "/answer",
             format!("answer: {chosen} is not an answer of this request"),
@@ -403,11 +404,28 @@ pub(super) fn chosen_answer(answers: &[Answer], chosen: Option<&str>) -> Result<
     }
 }
 
+/// The answer a `post` finalizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Chosen {
+    pub(super) number: u32,
+    /// Picked by its check code or as the only answer, not by its id: an answer with the same
+    /// check code that came meanwhile refuses it.
+    pub(super) by_code: bool,
+}
+
+/// 409 `ambiguous_answer`: two answers share the check code.
+fn ambiguous() -> Problem {
+    Problem::conflict(
+        "ambiguous_answer",
+        "two answers have this check code: name the answer by its id",
+    )
+    .with_param("/answer")
+}
+
 /// The answer request `note` was paid with: the wallet's, from `live` or as the note last kept
 /// it (the wallet forgets a code once its payment is confirmed), else, while the payment is
-/// `paid`, serve's attempt. The wallet names its answer only after the push, and serve
-/// finalizes one answer at a time ([`Locks::finalizing`]), so a paid payment's attempt is the answer
-/// that paid it.
+/// `paid`, serve's attempt. Serve finalizes one answer at a time ([`Locks::finalizing`]), so a
+/// paid payment's attempt is the answer that paid it.
 fn paid_answer(live: Option<&InPersonCodeView>, note: &RequestNote, paid: bool) -> Option<u32> {
     live.and_then(|view| view.finalized)
         .or(note.answer)
@@ -416,15 +434,20 @@ fn paid_answer(live: Option<&InPersonCodeView>, note: &RequestNote, paid: bool) 
 
 /// Finalizes answer `answer` of the request `slate` and posts it with `propagation`, after
 /// noting the attempt, so a restart before the wallet finalized finalizes the same answer. A
-/// post the node did not take yet is left to the wallet's retries; the answer finalized before
-/// is taken as it is. 409 `invoice_already_paid` when the wallet finalized another answer:
-/// the note stays as it was.
+/// post the node did not take yet is made again after a refresh of serve; the answer finalized
+/// before is taken as it is. 409 `invoice_already_paid` when the wallet finalized another answer:
+/// the note stays as it was. 409 `ambiguous_answer` when it was picked by a check code another
+/// answer has by now.
 pub(super) async fn finalize<H: Host>(
     service: &Service<'_, H>,
     slate: &str,
-    answer: u32,
+    chosen: Chosen,
     propagation: Propagation,
 ) -> Result<(), Problem> {
+    let Chosen {
+        number: answer,
+        by_code,
+    } = chosen;
     let slate_id = SlateId::parse(slate).map_err(|_| CliError::SlateId)?;
     let _one = service.checkout.finalizing.lock().await;
     let book = service.held.wallet.contact_book();
@@ -455,7 +478,13 @@ pub(super) async fn finalize<H: Host>(
         })
         .await?;
     }
-    match book.in_person_finalize(slate_id, answer, propagation).await {
+    let finalized = if by_code {
+        book.in_person_finalize(slate_id, answer, propagation).await
+    } else {
+        book.in_person_finalize_numbered(slate_id, answer, propagation)
+            .await
+    };
+    match finalized {
         Ok(_)
         | Err(ContactError::Invoice(
             InvoiceError::NotPosted { .. } | InvoiceError::InputsReorged { .. },
@@ -463,6 +492,10 @@ pub(super) async fn finalize<H: Host>(
         Err(ContactError::Invoice(InvoiceError::AlreadyFinalized { .. })) => {
             settle(service, slate, slate_id).await?;
             return Err(paid_by_another(slate));
+        }
+        Err(ContactError::InPerson(InPersonRefusal::SameCode)) => {
+            settle(service, slate, slate_id).await?;
+            return Err(ambiguous().with_payment(slate));
         }
         Err(error) => return Err(Problem::from(CliError::from(error)).with_payment(slate)),
     }
@@ -732,9 +765,13 @@ async fn step<H: Host>(service: &Service<'_, H>, slate: &str) -> Result<(), Prob
                 .filter_map(|answer| answer.id.parse::<u32>().ok())
                 .min()
         });
-        if let Some(answer) = first {
+        if let Some(number) = first {
+            let first = Chosen {
+                number,
+                by_code: false,
+            };
             let propagation = service.held.wallet.push_propagation();
-            finalize(service, slate, answer, propagation).await?;
+            finalize(service, slate, first, propagation).await?;
             events::payment(service, slate, Change::State(None)).await;
             return Ok(());
         }
@@ -912,10 +949,11 @@ mod tests {
     #[test]
     fn post_takes_the_only_answer_or_the_one_named() {
         let one = [answer(1, "ABCD")];
-        assert_eq!(chosen_answer(&one, None).unwrap(), 1);
+        let picked = |number, by_code| Chosen { number, by_code };
+        assert_eq!(chosen_answer(&one, None).unwrap(), picked(1, true));
         let two = [answer(1, "ABCD"), answer(2, "EFGH")];
-        assert_eq!(chosen_answer(&two, Some("2")).unwrap(), 2);
-        assert_eq!(chosen_answer(&two, Some("efgh")).unwrap(), 2);
+        assert_eq!(chosen_answer(&two, Some("2")).unwrap(), picked(2, false));
+        assert_eq!(chosen_answer(&two, Some("efgh")).unwrap(), picked(2, true));
         assert_eq!(
             chosen_answer(&two, None).unwrap_err().code(),
             "invalid_field"

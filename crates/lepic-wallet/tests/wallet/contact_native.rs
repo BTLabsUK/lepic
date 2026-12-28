@@ -14,6 +14,8 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::time::Duration;
+
 use crate::epicbox_world as world;
 use crate::pairing_helpers as helpers;
 
@@ -25,7 +27,9 @@ use lepic_contact::{
 use lepic_epicbox::{EpicboxAddress, Identity, MailboxClient, Network as RelayNetwork};
 use lepic_node::Propagation;
 use lepic_primitives::amount::Amount;
-use lepic_store::{ContactId, SlateStage, TxId, TxState, WalletStore};
+use lepic_store::{
+    ContactId, ContactOutboxState, ContactRecord, SlateStage, TxId, TxState, WalletStore,
+};
 use lepic_transport::features::NATIVE_SLATES;
 use lepic_wallet::invoice::{InvoiceRequest, IssuedInvoice};
 use lepic_wallet::receive::ReceiveRequest;
@@ -33,7 +37,8 @@ use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
 use lepic_wallet::{SlateFormat, WalletPolicy};
 use lepic_wallet_contacts::{
-    InvoiceDetails, QuarantineReason, SasDecision, SealedAnswer, WalletContacts,
+    CollectTrigger, ContactError, ContactRelays, InvoiceDetails, QuarantineReason, RelayMode,
+    SasDecision, SealedAnswer, WalletContacts,
 };
 use rand::SeedableRng;
 use world::{ACCOUNT, AMOUNT, FUNDING, Party, World, pay_request};
@@ -185,9 +190,9 @@ fn tx_state(party: &Party, tx_id: TxId) -> TxState {
     party.read(|repos| repos.transaction(tx_id)).unwrap().state
 }
 
-/// The payer posts an S1 for `AMOUNT` to its contact `contact`; returns the transaction.
-fn send_s1(world: &World, contact: ContactId) -> TxId {
-    let sent = world
+/// The payer stores an S1 for `AMOUNT` with no message for a contact; returns the transaction.
+fn export_s1(world: &World) -> TxId {
+    world
         .block_on(world.payer.wallet.send(
             &crate::support::file(),
             SendRequest {
@@ -201,16 +206,22 @@ fn send_s1(world: &World, contact: ContactId) -> TxId {
                 ),
             },
         ))
-        .unwrap();
+        .unwrap()
+        .tx_id
+}
+
+/// The payer posts an S1 for `AMOUNT` to its contact `contact`; returns the transaction.
+fn send_s1(world: &World, contact: ContactId) -> TxId {
+    let tx_id = export_s1(world);
     world
         .block_on(world.payer.wallet.contact_book().contact_post_slate(
             &relays(&world.payer),
             contact,
-            sent.tx_id,
+            tx_id,
             Some(Purpose::Withdrawal),
         ))
         .unwrap();
-    sent.tx_id
+    tx_id
 }
 
 fn issue(world: &World, shop_side: ContactId) -> IssuedInvoice {
@@ -398,25 +409,298 @@ fn a_contact_send_reports_the_format_it_sealed() {
     assert_eq!(sent.format, SlateFormat::Legacy);
 }
 
-/// The payer exports an S1 for `AMOUNT` and seals it for its contact `contact`; returns the
-/// transaction and the armored V3 envelope.
-fn seal_s1(world: &World, contact: ContactId) -> (TxId, String) {
-    let tx_id = world
-        .block_on(world.payer.wallet.send(
-            &crate::support::file(),
+/// A send whose slate file cannot be written is given up, and the error says so.
+#[test]
+fn a_contact_send_whose_file_is_not_written_is_cancelled() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let refused = world.block_on(world.payer.wallet.contact_book().contact_send(
+        &relays(&world.payer),
+        ben_side,
+        SendRequest {
+            minimum_confirmations: 1,
+            strategy: SelectionStrategy::Smallest,
+            ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
+        },
+        tempfile::tempdir().unwrap().path().join("missing/s1.tx"),
+        Some(Purpose::Payment),
+    ));
+    assert!(
+        matches!(refused, Err(ContactError::NotWritten(_))),
+        "{refused:?}"
+    );
+    let sends: Vec<TxState> = world
+        .payer
+        .read(|repos| repos.transactions(ACCOUNT))
+        .into_iter()
+        .filter(|tx| tx.entry.slate_id.is_some())
+        .map(|tx| tx.entry.state)
+        .collect();
+    assert_eq!(sends, [TxState::Cancelled]);
+}
+
+/// What the payer's outbox says of its payments to `contact`.
+fn outbox_states(world: &World, payer: &Party, contact: ContactId) -> Vec<ContactOutboxState> {
+    world
+        .block_on(payer.wallet.contact_book().contact_outbox(contact))
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.state)
+        .collect()
+}
+
+/// The payer's wallet is opened again and left running for a day.
+fn reopened_for_a_day(world: &World) -> Party {
+    let payer = world
+        .payer
+        .reopened(&world.node, &world.relay, &world.runtime);
+    for later in [Duration::ZERO, Duration::from_secs(31), 24 * HOUR] {
+        payer.clock.advance(later);
+        world.issuer.clock.advance(later);
+        world.collect(&payer);
+        world
+            .block_on(
+                payer
+                    .wallet
+                    .contact_book()
+                    .contacts_outbox_deliver(&relays(&payer)),
+            )
+            .unwrap();
+    }
+    payer
+}
+
+/// The app was closed between the write that stored the payment and its first post.
+#[test]
+fn a_contact_payment_stored_and_not_posted_goes_out_once_when_asked() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let sent = world
+        .block_on(world.payer.wallet.contact_book().contact_send(
+            &ContactRelays {
+                mode: RelayMode::Offline,
+                ..relays(&world.payer)
+            },
+            ben_side,
             SendRequest {
                 minimum_confirmations: 1,
                 strategy: SelectionStrategy::Smallest,
                 ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
             },
-            Delivery::Export {
-                to: lepic_transport::transport::Location::File(
-                    tempfile::tempdir().unwrap().keep().join("s1.tx"),
-                ),
-            },
+            tempfile::tempdir().unwrap().keep().join("s1.tx"),
+            Some(Purpose::Payment),
+        ))
+        .unwrap();
+    let posts = world.relay.received("PostSlate");
+
+    let payer = reopened_for_a_day(&world);
+    assert_eq!(world.relay.received("PostSlate"), posts);
+    assert_eq!(
+        outbox_states(&world, &payer, ben_side),
+        [ContactOutboxState::Stuck]
+    );
+    assert_eq!(tx_state(&payer, sent.tx_id), TxState::Sent);
+
+    let entry = world
+        .block_on(payer.wallet.contact_book().contact_outbox(ben_side))
+        .unwrap()
+        .remove(0);
+    world
+        .block_on(
+            payer
+                .wallet
+                .contact_book()
+                .contact_outbox_resend(&relays(&payer), entry.id),
+        )
+        .unwrap();
+    assert_eq!(
+        outbox_states(&world, &payer, ben_side),
+        [ContactOutboxState::Delivered]
+    );
+    world.collect(&world.issuer);
+    world.collect(&payer);
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// An older build stored the payment first and its message after it: closed between the two,
+/// it left a payment with no message.
+#[test]
+fn a_contact_payment_with_no_message_goes_out_once_when_asked() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let tx_id = export_s1(&world);
+    let posts = world.relay.received("PostSlate");
+
+    let payer = reopened_for_a_day(&world);
+    assert_eq!(world.relay.received("PostSlate"), posts);
+    assert_eq!(outbox_states(&world, &payer, ben_side), []);
+    assert_eq!(tx_state(&payer, tx_id), TxState::Sent);
+
+    world
+        .block_on(payer.wallet.contact_book().contact_post_slate(
+            &relays(&payer),
+            ben_side,
+            tx_id,
+            Some(Purpose::Payment),
+        ))
+        .unwrap();
+    assert_eq!(
+        outbox_states(&world, &payer, ben_side),
+        [ContactOutboxState::Delivered]
+    );
+    world.collect(&world.issuer);
+    world.collect(&payer);
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// A payment no mailbox takes shows as stuck at once, however often it is asked for: it keeps one
+/// message, and the press that gets through sends one payment.
+#[test]
+fn asking_again_for_an_undelivered_contact_payment_keeps_one_message() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let tx_id = export_s1(&world);
+    let send = || post_slate(&world, ben_side, tx_id);
+
+    world.relay.set_refusing(true);
+    for _ in 0..3 {
+        assert!(!send());
+        assert_eq!(
+            outbox_states(&world, &world.payer, ben_side),
+            [ContactOutboxState::Stuck]
+        );
+    }
+
+    world.relay.set_refusing(false);
+    assert!(send());
+    assert_eq!(
+        outbox_states(&world, &world.payer, ben_side),
+        [ContactOutboxState::Delivered]
+    );
+    world.collect(&world.issuer);
+    world.collect(&world.payer);
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// The payer sends the slate of `tx_id` to its contact `contact`; returns whether it went.
+fn post_slate(world: &World, contact: ContactId, tx_id: TxId) -> bool {
+    post_slate_over(world, &relays(&world.payer), contact, tx_id)
+}
+
+fn post_slate_over(world: &World, relays: &ContactRelays, contact: ContactId, tx_id: TxId) -> bool {
+    world
+        .block_on(world.payer.wallet.contact_book().contact_post_slate(
+            relays,
+            contact,
+            tx_id,
+            Some(Purpose::Payment),
         ))
         .unwrap()
-        .tx_id;
+        .unwrap()
+        .delivered
+}
+
+/// A payment without a cutoff that waited longer than a relay keeps a message goes out when it
+/// is asked for.
+#[test]
+fn an_undelivered_contact_payment_is_sent_when_asked_for_after_a_week() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let tx_id = export_s1(&world);
+    world.relay.set_refusing(true);
+    assert!(!post_slate(&world, ben_side, tx_id));
+
+    world.relay.set_refusing(false);
+    world.payer.clock.advance(8 * 24 * HOUR);
+    world.issuer.clock.advance(8 * 24 * HOUR);
+    assert!(post_slate(&world, ben_side, tx_id));
+    world.collect(&world.issuer);
+    world.collect(&world.payer);
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// A payment that ended is not handed to its contact, who could only answer a payment that can
+/// no longer be made.
+#[test]
+fn a_contact_payment_that_ended_is_not_sent_again() {
+    for ended in [TxState::Expired, TxState::Cancelled] {
+        let (world, _, ben_side) = paired(WalletPolicy::default());
+        world.payer.fund(1, FUNDING);
+        let tx_id = export_s1(&world);
+        world.relay.set_refusing(true);
+        assert!(!post_slate(&world, ben_side, tx_id));
+        world.relay.set_refusing(false);
+        world
+            .payer
+            .store()
+            .write(|repos| {
+                let mut entry = repos.transaction(tx_id)?.unwrap();
+                entry.state = ended;
+                repos.update_transaction(tx_id, &entry)
+            })
+            .unwrap();
+
+        let error = world
+            .block_on(world.payer.wallet.contact_book().contact_post_slate(
+                &relays(&world.payer),
+                ben_side,
+                tx_id,
+                None,
+            ))
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                lepic_wallet_contacts::ContactError::UnknownTransaction
+            ),
+            "{error:?}"
+        );
+        world.collect(&world.issuer);
+        world.collect(&world.payer);
+        assert!(world.node.pushed_transactions().is_empty());
+    }
+}
+
+/// A payment whose first post got no answer may have arrived. A later post that does not go
+/// leaves it so: it never reads as failed, after which the user would pay again.
+#[test]
+fn a_contact_payment_that_may_have_arrived_stays_so_when_a_later_post_fails() {
+    let (world, _, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let tx_id = export_s1(&world);
+    let states = || -> Vec<_> {
+        helpers::contact_rows(&world.payer, ben_side)
+            .into_iter()
+            .filter(|row| row.entry.stage == Some(SlateStage::Standard1))
+            .map(|row| row.entry.state)
+            .collect()
+    };
+    // The relay keeps the message, but its answer cannot be read.
+    world
+        .relay
+        .set_post_garbled(&peer_mailbox(&world.payer, ben_side));
+    let quick = crate::epic1_outbox::quick(&world, &world.payer);
+    assert!(!post_slate_over(&world, &quick, ben_side, tx_id));
+    assert_eq!(states(), [lepic_store::OutboxState::Uncertain]);
+
+    world.relay.set_refusing(true);
+    assert!(!post_slate_over(&world, &quick, ben_side, tx_id));
+    assert_eq!(states(), [lepic_store::OutboxState::Uncertain]);
+
+    world.relay.set_refusing(false);
+    world.collect(&world.issuer);
+    let payer = world.payer.wallet.contact_book();
+    world
+        .block_on(payer.contacts_collect(&quick, CollectTrigger::Open))
+        .unwrap();
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// The payer exports an S1 for `AMOUNT` and seals it for its contact `contact`; returns the
+/// transaction and the armored V3 envelope.
+fn seal_s1(world: &World, contact: ContactId) -> (TxId, String) {
+    let tx_id = export_s1(world);
     let s1 = world
         .block_on(world.payer.wallet.contact_book().contact_seal_slate(
             contact,
@@ -678,6 +962,145 @@ fn claim_native(party: &Party, contact: ContactId) {
         .store()
         .write(|repos| repos.put_contact(&record))
         .unwrap();
+}
+
+/// Makes `party` unable to seal to its contact `contact`: the card it sends of its own cannot be
+/// read. Returns the record to put back.
+fn break_sealing(party: &Party, contact: ContactId) -> ContactRecord {
+    let kept = party.read(|repos| repos.contact(contact)).unwrap();
+    let broken = ContactRecord {
+        own_card: vec![0; 3],
+        ..kept.clone()
+    };
+    party.write(|repos| repos.put_contact(&broken));
+    kept
+}
+
+/// The issuer's invoice for `AMOUNT` in a text for its contact `shop_side`.
+fn seal_i1(world: &World, shop_side: ContactId) -> String {
+    let issued = world
+        .block_on(world.issuer.wallet.issue_invoice(
+            &crate::support::file(),
+            InvoiceRequest {
+                account: ACCOUNT,
+                amount: Amount::new(AMOUNT),
+                message: None,
+                ttl_blocks: None,
+            },
+            Delivery::Export {
+                to: lepic_transport::transport::Location::File(
+                    tempfile::tempdir().unwrap().keep().join("i1.tx"),
+                ),
+            },
+        ))
+        .unwrap();
+    world
+        .block_on(world.issuer.wallet.contact_book().contact_seal_slate(
+            shop_side,
+            issued.tx_id,
+            None,
+        ))
+        .unwrap()
+}
+
+/// The payment and its sealed answer are one write: when the answer cannot be sealed nothing is
+/// paid, no coin is locked, and the same text can be paid once sealing works.
+#[test]
+fn an_invoice_whose_answer_cannot_be_sealed_is_not_paid() {
+    for native in [false, true] {
+        let (world, shop_side, ben_side) = paired(WalletPolicy::default());
+        world.payer.fund(1, FUNDING);
+        let mut i1 = seal_i1(&world, shop_side);
+        if native {
+            let content = as_native(&i1, &world.payer, ben_side);
+            i1 = armor_tx(&native_envelope(&world.issuer, shop_side, &content));
+        }
+        let kept = break_sealing(&world.payer, ben_side);
+        let book = world.payer.wallet.contact_book();
+
+        world
+            .block_on(book.sealed_pay(&i1, pay_request()))
+            .unwrap_err();
+
+        assert!(
+            world
+                .payer
+                .read(|repos| repos.transactions(ACCOUNT))
+                .is_empty(),
+            "native {native}"
+        );
+        let balance = world.payer.wallet.balance(ACCOUNT).unwrap();
+        assert_eq!(balance.locked, Amount::ZERO, "native {native}");
+
+        world.payer.write(|repos| repos.put_contact(&kept));
+        let payment = world.block_on(book.sealed_pay(&i1, pay_request())).unwrap();
+        let SealedAnswer::Sealed(answer) = payment.answer else {
+            panic!("{:?}", payment.answer);
+        };
+        let armor = if native { TX_ARMOR } else { SEALED_ARMOR };
+        assert!(answer.starts_with(armor), "{answer}");
+        assert_eq!(
+            world
+                .payer
+                .read(|repos| repos.tx_contact(payment.paid.tx_id)),
+            Some(ben_side)
+        );
+    }
+}
+
+/// Paying an invoice from sealed text logs what paying one from a file does.
+#[test]
+fn a_sealed_invoice_payment_logs_its_transport_and_stage() {
+    let (world, shop_side, _) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let i1 = seal_i1(&world, shop_side);
+    let book = world.payer.wallet.contact_book();
+
+    let (payment, captured) =
+        lepic_telemetry::capture(|| world.block_on(book.sealed_pay(&i1, pay_request())));
+
+    let paid = payment.unwrap().paid;
+    let slate_id = paid.slate.id().to_string();
+    for message in ["slate checked", "invoice paid"] {
+        let lines: Vec<_> = captured
+            .records
+            .iter()
+            .filter(|record| record.message == message)
+            .collect();
+        assert_eq!(lines.len(), 1, "{message}");
+        assert_eq!(lines[0].field("transport"), Some("file"), "{message}");
+        assert_eq!(lines[0].field("stage"), Some("I1"), "{message}");
+        assert_eq!(lines[0].field("slate_id"), Some(&*slate_id), "{message}");
+    }
+}
+
+/// A received payment locks no coin, so its answer is sealed in a write of its own: after a
+/// failure the same text again gives the answer to the payment already stored.
+#[test]
+fn a_payment_whose_answer_could_not_be_sealed_is_answered_when_opened_again() {
+    let (world, shop_side, ben_side) = paired(WalletPolicy::default());
+    world.payer.fund(1, FUNDING);
+    let (_, s1) = seal_s1(&world, ben_side);
+    let kept = break_sealing(&world.issuer, shop_side);
+    let book = world.issuer.wallet.contact_book();
+
+    world
+        .block_on(book.sealed_receive(&s1, ReceiveRequest::default()))
+        .unwrap_err();
+    world.issuer.write(|repos| repos.put_contact(&kept));
+    let receipt = world
+        .block_on(book.sealed_receive(&s1, ReceiveRequest::default()))
+        .unwrap();
+
+    assert!(receipt.received.repeated);
+    let SealedAnswer::Sealed(answer) = receipt.answer else {
+        panic!("{:?}", receipt.answer);
+    };
+    assert!(answer.starts_with(SEALED_ARMOR), "{answer}");
+    assert_eq!(
+        world.issuer.read(|repos| repos.transactions(ACCOUNT)).len(),
+        1
+    );
 }
 
 /// An answer takes the format of its request: a native S1 and a native I1 from a contact are

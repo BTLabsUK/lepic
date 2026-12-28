@@ -61,17 +61,23 @@ pub use build::{
 };
 
 use crate::account::{AccountError, next_output_key};
-use crate::chain::DEFAULT_TTL_BLOCKS;
+use crate::cancel::signed_invoice_payment;
+use crate::chain::{self, DEFAULT_TTL_BLOCKS};
 use crate::checked_outputs::CheckedOutputs;
+use crate::codecs;
 use crate::error::WalletError;
-use crate::finalize::{Finalized, FinalizedSlate, PushFailure, SpentInputs};
-use crate::ports::{SecretVault, StoreOpener};
-use crate::refresh::with_spend_confirmations;
+use crate::finalize::{
+    FinalizeCarried, Finalized, FinalizedSlate, Posted, PushFailure, SpentInputs,
+};
+use crate::ports::{SecretVault, SharedRng, StoreOpener};
+use crate::post_record::node_has;
+use crate::refresh::{ttl_cutoff, with_spend_confirmations};
 use crate::selection::{self, SelectionError, SelectionRequest, SelectionStrategy};
 use crate::send::{
-    ChangeOutput, Delivery, SendRequest, block_header_version, record_counterparty, spendable_here,
+    CarriedSend, ChangeOutput, Delivery, SendRequest, StoreCarried, block_header_version,
+    record_counterparty, spendable_here,
 };
-use crate::send_limit::record_local_cutoff;
+use crate::send_limit::{effective_cutoff, record_local_cutoff};
 use crate::state::{StateChange, apply_transition, state_name};
 use crate::wallet::Wallet;
 pub(crate) use build::complete_answer;
@@ -103,13 +109,11 @@ pub const MAX_INVOICE_TTL_LEAD_CEILING_BLOCKS: u64 = 525_600;
 pub const MAX_INVOICE_TTL_LAG_BLOCKS: u64 = 525_600;
 
 /// Blocks before an invoice's TTL cutoff from which a payer no longer pays it and its issuer no
-/// longer finalizes a payment of it, and blocks after the cutoff before the payer releases the
-/// payment's inputs. Issuer and payer
-/// read their tips from different nodes, which may stand a few blocks apart: without the
-/// margin, a payment finalized and posted just below the cutoff by the issuer's node could be
-/// released by a payer whose node reached the cutoff before the transaction reached its pool,
-/// and the payer could spend the inputs again under the issuer's posted payment. As many
-/// blocks as a peer's slate height may lead this wallet's tip.
+/// longer finalizes a payment of it, and blocks after the cutoff before the payer's wallet lists
+/// the payment as overdue ([`Wallet::sweep_invoices`]). Issuer and payer read their tips from
+/// different nodes, which may stand a few blocks apart: without the margin, a payer whose node
+/// reached the cutoff first would be told that a payment the issuer posted just below it was
+/// not posted in time. As many blocks as a peer's slate height may lead this wallet's tip.
 pub const INVOICE_TTL_MARGIN_BLOCKS: u64 = crate::chain::SLATE_LEAD_BLOCKS;
 
 /// A slate field the payer may not change between I1 and I2.
@@ -233,6 +237,14 @@ pub enum InvoiceError {
         slate_id: SlateId,
         issued: Option<TxId>,
     },
+    /// Paying the invoice needs a fee above [`PayRequest::max_fee`]; nothing was stored.
+    #[error("the invoice payment needs a fee above the approved maximum")]
+    FeeAboveMaximum { fee: Fee, max_fee: Fee },
+    /// What the caller stores with an invoice or a payment it carries itself
+    /// ([`StoreCarried`]), or with a finalize ([`FinalizeCarried`]), could not be stored, for the
+    /// caller's own reason. Nothing was stored.
+    #[error("the records stored with the invoice failed")]
+    Carried(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The invoice was finalized with another I2 under the same slate id.
     #[error("invoice {slate_id} was already finalized as transaction {tx_id}")]
     AlreadyFinalized { slate_id: SlateId, tx_id: TxId },
@@ -250,8 +262,8 @@ pub enum InvoiceError {
         #[source]
         source: TransportError,
     },
-    /// The invoice is finalized and stored; finalizing the same I2 again posts it again.
-    #[error("transaction {tx_id} is finalized but the node did not accept it")]
+    /// The invoice is finalized and stored; only [`Wallet::post`] posts it again.
+    #[error("transaction {tx_id} is stored, but the node did not confirm that it took it")]
     NotPosted {
         tx_id: TxId,
         /// As [`crate::finalize::FinalizeError::NotPosted`].
@@ -282,11 +294,13 @@ pub enum InvoiceError {
         #[source]
         source: NodeError,
     },
-    /// As [`crate::finalize::FinalizeError::InputsReorged`]: the invoice stays finalized and a
-    /// refresh pushes it again.
+    /// As [`crate::finalize::FinalizeError::InputsReorged`]: the invoice stays finalized and
+    /// [`crate::Wallet::post`] pushes it again.
     #[error("inputs of transaction {tx_id} left the chain in a reorganisation")]
     InputsReorged {
         tx_id: TxId,
+        /// As in [`InvoiceError::NotPosted`].
+        needs_spend_back: bool,
         #[source]
         source: NodeError,
     },
@@ -298,7 +312,7 @@ pub enum InvoiceError {
     #[error("invoice {slate_id} is not waiting to be paid")]
     NotParked { slate_id: SlateId },
     /// The payment is stored and its inputs locked; [`crate::Wallet::resend`] delivers the
-    /// stored I2 again, and [`crate::Wallet::cancel`] gives up.
+    /// stored I2 again, and [`crate::Wallet::recover`] takes the coins back.
     #[error("payment {tx_id} of invoice {slate_id} is stored but was not delivered")]
     PaymentUndelivered {
         tx_id: TxId,
@@ -306,6 +320,23 @@ pub enum InvoiceError {
         #[source]
         source: TransportError,
     },
+}
+
+impl InvoiceError {
+    /// The invoice or payment this error leaves in the store.
+    #[must_use]
+    pub const fn stored_tx(&self) -> Option<TxId> {
+        match self {
+            Self::NotPosted { tx_id, .. }
+            | Self::InputsReorged { tx_id, .. }
+            | Self::InputsSpentElsewhere { tx_id, .. }
+            | Self::InputsSpentByOwnTransaction { tx_id, .. }
+            | Self::PeerInputsSpent { tx_id, .. }
+            | Self::Undelivered { tx_id, .. }
+            | Self::PaymentUndelivered { tx_id, .. } => Some(*tx_id),
+            _ => None,
+        }
+    }
 }
 
 impl From<StoreError> for InvoiceError {
@@ -361,6 +392,10 @@ pub struct PayRequest {
     pub message: Option<String>,
     /// Outputs selection must not take, whatever their state.
     pub exclude_outputs: Vec<Commitment>,
+    /// The highest fee the payment may cost. A selection that needs more fails with
+    /// [`InvoiceError::FeeAboveMaximum`] before anything is stored, so a payment shown to the
+    /// user with one fee is never made with a higher one.
+    pub max_fee: Option<Fee>,
 }
 
 impl PayRequest {
@@ -377,6 +412,7 @@ impl PayRequest {
             max_ttl_lead_blocks: MAX_INVOICE_TTL_LEAD_BLOCKS,
             message: None,
             exclude_outputs: Vec::new(),
+            max_fee: None,
         }
     }
 }
@@ -413,14 +449,6 @@ pub(crate) fn check_messages(slate: &Slate) -> Result<(), InvoiceError> {
     Ok(())
 }
 
-/// Refuses once the node's current tip reaches `cutoff`.
-fn check_cutoff(cutoff: Option<Height>, tip: Height) -> Result<(), InvoiceError> {
-    match cutoff {
-        Some(cutoff) if tip >= cutoff => Err(InvoiceError::Expired { cutoff, tip }),
-        _ => Ok(()),
-    }
-}
-
 /// Refuses an invoice whose TTL cutoff lies more than [`MAX_INVOICE_TTL_LAG_BLOCKS`] below the
 /// node's tip, before [`check_margin_ttl`] would call it expired. An invoice without a TTL
 /// passes.
@@ -446,14 +474,36 @@ fn margin_cutoff(cutoff: Height) -> Height {
         .unwrap_or(Height::ZERO)
 }
 
-/// The height from which the payer releases an invoice payment whose TTL cutoff is `cutoff`:
+/// The height from which an invoice payment whose TTL cutoff is `cutoff` is overdue:
 /// [`INVOICE_TTL_MARGIN_BLOCKS`] after it, so an issuer whose node is behind the payer's has
 /// posted by then whatever it finalized in time.
-pub(crate) fn payer_release_height(cutoff: Height) -> Height {
+pub(crate) fn payment_overdue_height(cutoff: Height) -> Height {
     // A cutoff so high that the margin overflows is never reached either.
     cutoff
         .checked_add_blocks(INVOICE_TTL_MARGIN_BLOCKS)
         .unwrap_or(cutoff)
+}
+
+/// Whether the slate `slate_id` is this wallet's open payment of an invoice
+/// ([`signed_invoice_payment`]) and the wallet's confirmed tip reached its cutoff, the slate's or
+/// the one this wallet keeps. The payment stays open with its inputs locked, but its answer is
+/// handed to nobody any more.
+pub fn payment_past_cutoff(
+    repos: &dyn Repositories,
+    network: Network,
+    slate_id: Uuid,
+) -> Result<bool, StoreError> {
+    let Some(payment) = repos.transaction_by_slate(slate_id, TxDirection::Outgoing)? else {
+        return Ok(false);
+    };
+    if !signed_invoice_payment(repos, &payment.entry)? {
+        return Ok(false);
+    }
+    let codecs = codecs::legacy(network.params().default_base_fee());
+    let ttl = ttl_cutoff(repos, &codecs, payment.id, slate_id)?;
+    let cutoff = effective_cutoff(repos, payment.id, ttl)?;
+    let tip = chain::position(repos)?.confirmed_height();
+    Ok(matches!((cutoff, tip), (Some(cutoff), Some(tip)) if tip >= cutoff))
 }
 
 /// The earlier of two TTL cutoffs, either of which may be missing.
@@ -552,6 +602,19 @@ impl InvoiceEnvironment<'_> {
         V3JsonCodec::new(self.base_fee())
             .decode(&WireSlate::binary(MediaType::JSON, stored.bytes))
             .map_err(InvoiceError::StoredSlate)
+    }
+}
+
+/// Runs what the caller stores with `send`, in the store transaction that stored it.
+fn store_carried(
+    repos: &mut dyn Repositories,
+    carried: Option<&StoreCarried>,
+    rng: &SharedRng,
+    send: CarriedSend<'_>,
+) -> Result<(), InvoiceError> {
+    match carried {
+        Some(store) => store(repos, send, &mut **rng.lock()).map_err(InvoiceError::Carried),
+        None => Ok(()),
     }
 }
 
@@ -672,6 +735,17 @@ fn issue_stored(
     Ok((tx_id, slate, wire))
 }
 
+/// Refuses an invoice this wallet paid already.
+fn refuse_paid(repos: &dyn Repositories, slate_id: SlateId) -> Result<(), InvoiceError> {
+    match repos.transaction_by_slate(uuid(slate_id), TxDirection::Outgoing)? {
+        Some(paid) => Err(InvoiceError::AlreadyPaid {
+            slate_id,
+            tx_id: paid.id,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Selects the payer's inputs, builds I2, encodes it by the method's reply rule and stores the
 /// locked inputs, the change, the transaction and the I2 in the caller's store transaction.
 #[allow(clippy::too_many_arguments)] // One store transaction's inputs; a struct would only rename them.
@@ -684,12 +758,7 @@ fn pay_stored(
     randomness: &I2Randomness,
 ) -> Result<PaidInvoice, InvoiceError> {
     let slate_id = i1.id();
-    if let Some(paid) = repos.transaction_by_slate(uuid(slate_id), TxDirection::Outgoing)? {
-        return Err(InvoiceError::AlreadyPaid {
-            slate_id,
-            tx_id: paid.id,
-        });
-    }
+    refuse_paid(repos, slate_id)?;
     if repos.account(request.account)?.is_none() {
         return Err(WalletError::from(AccountError::UnknownAccount(request.account)).into());
     }
@@ -714,6 +783,14 @@ fn pay_stored(
             },
         )?,
     )?;
+    if let Some(max_fee) = request.max_fee
+        && selection.fee > max_fee
+    {
+        return Err(InvoiceError::FeeAboveMaximum {
+            fee: selection.fee,
+            max_fee,
+        });
+    }
     let change = selection
         .change
         .iter()
@@ -867,6 +944,7 @@ struct StoredI3 {
     finalized: FinalizedSlate,
     change: Option<StateChange>,
     state: TxState,
+    posted: bool,
 }
 
 /// Whether `i3` was finalized from `i2`: the two agree on everything but what finalizing adds.
@@ -884,7 +962,7 @@ fn finalized_from(i3: &Slate, i2: &Slate) -> bool {
 /// stores I3, drops the context and moves the transaction to `finalized`. A transaction
 /// already finalized from the same I2 is returned as stored, unless it is still to be posted
 /// and the tip has reached its TTL cutoff. That refusal comes at the cutoff, not
-/// [`INVOICE_TTL_MARGIN_BLOCKS`] after it where the payer releases, so the margin still covers
+/// [`INVOICE_TTL_MARGIN_BLOCKS`] after it where the payment is overdue, so the margin still covers
 /// an issuer's node behind the payer's.
 fn finalize_stored(
     repos: &mut dyn Repositories,
@@ -919,24 +997,16 @@ fn finalize_stored(
                 .transpose()?;
             return match stored {
                 // Returned as the first finalize returned it: with the wire origin of the I2.
-                Some(i3) if finalized_from(&i3, i2) => {
-                    if state == TxState::Finalized {
-                        let issued = env.decode_stored(issued)?;
-                        check_cutoff(
-                            earliest_cutoff(i3.ttl_cutoff_height(), issued.ttl_cutoff_height()),
-                            env.tip,
-                        )?;
-                    }
-                    Ok(StoredI3 {
-                        tx_id,
-                        finalized: FinalizedSlate {
-                            transaction: final_transaction(&i3)?,
-                            slate: i3.with_origin(i2.origin().copied()),
-                        },
-                        change: None,
-                        state,
-                    })
-                }
+                Some(i3) if finalized_from(&i3, i2) => Ok(StoredI3 {
+                    tx_id,
+                    finalized: FinalizedSlate {
+                        transaction: final_transaction(&i3)?,
+                        slate: i3.with_origin(i2.origin().copied()),
+                    },
+                    change: None,
+                    state,
+                    posted: node_has(repos, tx_id, state)?,
+                }),
                 _ => Err(InvoiceError::AlreadyFinalized { slate_id, tx_id }),
             };
         }
@@ -961,6 +1031,7 @@ fn finalize_stored(
         finalized,
         change,
         state: TxState::Finalized,
+        posted: false,
     })
 }
 
@@ -1062,7 +1133,7 @@ where
     }
 
     /// Issues an invoice as [`Wallet::issue_invoice`] does, under the caller's `slate_id` when
-    /// it names one: a random version-4 UUID the caller stores before issuing, so a retry finds
+    /// it names one: a UUID, best a random one, the caller stores before issuing, so a retry finds
     /// the invoice the first call made. Fails as [`Wallet::issue_invoice`] does, and with
     /// [`InvoiceError::SlateIdTaken`], with nothing stored, when this wallet stores a slate
     /// under that id already.
@@ -1090,7 +1161,7 @@ where
             });
         };
         let (tx_id, slate, wire) = self
-            .issue_unsent_as(method, request, delivery.clone(), slate_id)
+            .issue_unsent_as(method, request, delivery.clone(), slate_id, None)
             .await?;
         let span = Span::current();
         span.record("tx_id", tx_id.0);
@@ -1120,17 +1191,21 @@ where
         request: InvoiceRequest,
         delivery: Delivery,
     ) -> Result<(TxId, Slate, WireSlate), InvoiceError> {
-        self.issue_unsent_as(method, request, delivery, None).await
+        self.issue_unsent_as(method, request, delivery, None, None)
+            .await
     }
 
     /// Issues and stores an invoice as [`Wallet::issue_unsent`] does, under the caller's
-    /// `slate_id` when it names one; see [`Wallet::issue_invoice_as`].
+    /// `slate_id` when it names one; see [`Wallet::issue_invoice_as`]. With `carried`, what the
+    /// caller keeps for the invoice is stored in the same store transaction, so there are both
+    /// or neither.
     pub async fn issue_unsent_as(
         &self,
         method: &Arc<dyn Method>,
         request: InvoiceRequest,
         delivery: Delivery,
         slate_id: Option<SlateId>,
+        carried: Option<StoreCarried>,
     ) -> Result<(TxId, Slate, WireSlate), InvoiceError> {
         let session = self.session()?;
         let (tip, _) = self.stage_tip(&session, InvoiceError::Node).await?;
@@ -1149,9 +1224,18 @@ where
                 .map_err(InvoiceError::Signing)
                 .and_then(|randomness| {
                     session.store.write(|repos| {
-                        issue_stored(
+                        let (tx_id, slate, wire) = issue_stored(
                             repos, &env, &*method, &delivery, &request, slate_id, randomness,
-                        )
+                        )?;
+                        let send = CarriedSend {
+                            tx_id,
+                            slate_id: slate.id(),
+                            slate: &slate,
+                            v3: wire.as_bytes(),
+                            now: env.now,
+                        };
+                        store_carried(repos, carried.as_ref(), &ports.rng, send)?;
+                        Ok((tx_id, slate, wire))
                     })
                 });
             Ok(issued)
@@ -1243,7 +1327,7 @@ where
         let span = Span::current();
         span.record("slate_id", tracing::field::display(i1.id()));
         span.record("stage", i1.stage().as_str());
-        let paid = self.pay_decoded(method, i1, request, None).await?;
+        let paid = self.pay_decoded(method, i1, request, None, None).await?;
         span.record("tx_id", paid.tx_id.0);
         info!("invoice paid");
         Ok(paid)
@@ -1251,12 +1335,15 @@ where
 
     /// Checks and pays a decoded I1, as [`Wallet::pay_invoice`] describes. With `parked`, the
     /// same store transaction marks that parked invoice paid and records where the I2 goes.
+    /// With `carried`, it also stores what the caller keeps for the payment, such as the answer
+    /// it still owes the issuer, so there are both or neither.
     pub async fn pay_decoded(
         &self,
         method: &Arc<dyn Method>,
         i1: Slate,
         request: PayRequest,
         parked: Option<Destination>,
+        carried: Option<StoreCarried>,
     ) -> Result<PaidInvoice, InvoiceError> {
         let session = self.session()?;
         let network = self.config().network;
@@ -1270,10 +1357,14 @@ where
             });
         }
         check_messages(&i1)?;
+        // Before the time limits: a paid invoice is named as paid past them too.
+        let (reader, slate_id) = (Arc::clone(&session), i1.id());
+        self.blocking(move |_, _| Ok(reader.store.read(|repos| refuse_paid(repos, slate_id))))
+            .await??;
         let (tip, limit) = self.stage_tip(&session, InvoiceError::Node).await?;
         check_ttl_lag(&i1, tip)?;
         // The issuer would refuse to finalize a payment signed from here on, which would only
-        // keep this wallet's inputs locked until the payment expires.
+        // keep this wallet's inputs locked until the payment is recovered.
         check_margin_ttl(i1.ttl_cutoff_height(), tip)?;
         check_ttl_lead(&i1, tip, request.max_ttl_lead_blocks)?;
         check_lock(&i1, tip)?;
@@ -1305,6 +1396,14 @@ where
                                 )?;
                                 repos.set_counterparty(paid.tx_id, to.as_str())?;
                             }
+                            let send = CarriedSend {
+                                tx_id: paid.tx_id,
+                                slate_id: paid.slate.id(),
+                                slate: &paid.slate,
+                                v3: paid.reply.as_bytes(),
+                                now: env.now,
+                            };
+                            store_carried(repos, carried.as_ref(), &ports.rng, send)?;
                             Ok(paid)
                         })
                     });
@@ -1323,11 +1422,9 @@ where
     /// Asks the node for its tip, and refuses with [`InvoiceError::Expired`] once it comes
     /// within [`INVOICE_TTL_MARGIN_BLOCKS`] of the earlier of the TTL cutoff the I2 carries and
     /// the one this wallet issued the I1 with; the error reports that height as its cutoff.
-    /// Finalizing an I2 a second time returns the stored result and posts only if the first
-    /// post did not succeed, which pushes a failed post at once (a refresh also pushes it
-    /// again until its cutoff), and is refused with
-    /// [`InvoiceError::Expired`] once the tip reaches that cutoff itself; another I2 under the
-    /// same slate id fails with [`InvoiceError::AlreadyFinalized`]. Fails with
+    /// Finalizing an I2 a second time returns the stored result and posts nothing, also when
+    /// the first post failed; another I2 under the same slate id fails with
+    /// [`InvoiceError::AlreadyFinalized`]. Fails with
     /// [`InvoiceError::NotPosted`] when the invoice was finalized and stored but the node
     /// refused or could not be reached and does not hold its kernel, and with
     /// [`InvoiceError::PeerInputsSpent`] when the node's pool refused it because the payer's
@@ -1352,12 +1449,13 @@ where
         let i2 = method
             .decode(self.config().network, wire)
             .map_err(InvoiceError::Decode)?;
-        self.finalize_invoice_slate(i2, propagation, false).await
+        self.finalize_invoice_slate(i2, propagation, None).await
     }
 
     /// As [`Wallet::finalize_invoice`], for an I2 the caller decoded from a compact format
     /// such as `lepic.v1`, which leaves out this wallet's own output and message: they are
-    /// taken from the stored I1.
+    /// taken from the stored I1. `carried` runs as in [`Wallet::finalize_decoded`]; its failure
+    /// is [`InvoiceError::Carried`].
     #[instrument(skip_all, fields(
         wallet = %self.config().name,
         slate_id = Empty,
@@ -1368,8 +1466,10 @@ where
         &self,
         i2: Slate,
         propagation: Propagation,
+        carried: FinalizeCarried,
     ) -> Result<Finalized, InvoiceError> {
-        self.finalize_invoice_slate(i2, propagation, true).await
+        self.finalize_invoice_slate(i2, propagation, Some(carried))
+            .await
     }
 
     /// Checks that the I2 `i2` answers an invoice this wallet issued and would finalize, as
@@ -1436,7 +1536,7 @@ where
         &self,
         i2: Slate,
         propagation: Propagation,
-        compact: bool,
+        carried: Option<FinalizeCarried>,
     ) -> Result<Finalized, InvoiceError> {
         let session = self.session()?;
         let network = self.config().network;
@@ -1447,7 +1547,6 @@ where
             return Err(InvoiceError::WrongStage { stage: i2.stage() });
         }
         let (tip, _) = self.stage_tip(&session, InvoiceError::Node).await?;
-        let _finalizing = self.finalizing(i2.id());
         let stored = self
             .blocking(move |ports, _| {
                 let env = InvoiceEnvironment {
@@ -1457,12 +1556,19 @@ where
                     tip,
                     now: ports.clock.now(),
                 };
-                Ok(session
-                    .store
-                    .write(|repos| finalize_stored(repos, &env, &i2, compact)))
+                let compact = carried.is_some();
+                Ok(session.store.write(|repos| {
+                    let stored = finalize_stored(repos, &env, &i2, compact)?;
+                    if let Some(carried) = carried {
+                        carried(repos).map_err(InvoiceError::Carried)?;
+                    }
+                    Ok::<_, InvoiceError>(stored)
+                }))
             })
             .await??;
         span.record("tx_id", stored.tx_id.0);
+        // As for a send: only the finalize that stores the transaction posts it, once.
+        let pushed = stored.change.is_some() && !self.config().offline;
         match stored.change {
             Some(change) => {
                 info!("slate finalized");
@@ -1470,36 +1576,36 @@ where
             }
             None => debug!("slate already finalized"),
         }
-        // An offline session keeps the transaction `finalized`, for the app to post.
-        let pushed = stored.state != TxState::Posted && !self.config().offline;
+        let mut state = stored.state;
         if pushed {
-            self.push_invoice(stored.tx_id, &stored.finalized, propagation, tip)
-                .await?;
+            state = self
+                .push_invoice(stored.tx_id, &stored.finalized, propagation, tip)
+                .await?
+                .state();
         }
         Ok(Finalized {
             tx_id: stored.tx_id,
             slate: stored.finalized.slate,
             transaction: stored.finalized.transaction,
             pushed,
+            state,
+            posted: stored.posted || pushed && state != TxState::Finalized,
         })
     }
 
     /// [`Wallet::push_final_at`] at the tip `tip` the finalize read, with its failures as
     /// [`InvoiceError`]. The push is recorded at that tip: recorded at the last refresh, which
-    /// can be many blocks behind, the next refresh would take it for an old push and push the
-    /// transaction again.
+    /// can be many blocks behind, the next refresh would take it for an old push and read a
+    /// transaction not in the pool yet as dropped.
     async fn push_invoice(
         &self,
         tx_id: TxId,
         finalized: &FinalizedSlate,
         propagation: Propagation,
         tip: Height,
-    ) -> Result<(), InvoiceError> {
-        match self
-            .push_final_at(finalized, tx_id, propagation, Some(tip))
-            .await
-        {
-            Ok(_) => Ok(()),
+    ) -> Result<Posted, InvoiceError> {
+        match self.push_final_at(finalized, tx_id, propagation, tip).await {
+            Ok(posted) => Ok(posted),
             Err(PushFailure::NotPosted(source)) => Err(InvoiceError::NotPosted {
                 tx_id,
                 needs_spend_back: self.needs_spend_back_after(tx_id, &source).await,
@@ -1517,7 +1623,11 @@ where
                     SpentInputs::Peer => InvoiceError::PeerInputsSpent { tx_id, source },
                 })
             }
-            Err(PushFailure::Reorged(source)) => Err(InvoiceError::InputsReorged { tx_id, source }),
+            Err(PushFailure::Reorged(source)) => Err(InvoiceError::InputsReorged {
+                tx_id,
+                needs_spend_back: self.needs_spend_back_after(tx_id, &source).await,
+                source,
+            }),
             Err(PushFailure::Wallet(error)) => Err(InvoiceError::Wallet(error)),
         }
     }

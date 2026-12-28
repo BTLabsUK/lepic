@@ -332,6 +332,62 @@ async fn a_delivery_change_is_an_event_and_in_the_details() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undelivered_payment_goes_out_once_when_the_user_sends_it_again() {
+    let mut world = World::new();
+    let anna = world.wallet().await;
+    let ben = world.funded().await;
+    let link = anna.epic1_link_make(Some(EPIC), None).await.unwrap();
+
+    world
+        .relay
+        .set_post_refusal(Some(("InvalidRequest", "Rate limit exceeded")));
+    let paid = ben
+        .epic1_pay(link.link, None, 1, None, None, Vec::new(), Online, false)
+        .await
+        .unwrap();
+    assert_eq!((paid.posted, paid.uncertain), (None, None));
+    let delivery = ben.transaction(paid.tx_id).await.unwrap().delivery;
+    assert_eq!(delivery.unwrap().state, DeliveryState::Failed);
+
+    // The relay is back: no delivery run posts it.
+    world.relay.set_post_refusal(None);
+    let posts = world.relay.received("PostSlate");
+    wake(&ben).await;
+    ben.delivery_wake(true).await.unwrap();
+    assert_eq!(world.relay.received("PostSlate"), posts);
+
+    let again = ben
+        .epic1_post_next(paid.slate_id.clone(), Online)
+        .await
+        .unwrap();
+    assert_eq!((again.tx_id, again.posted), (paid.tx_id, Some(0)));
+    let delivery = ben.transaction(paid.tx_id).await.unwrap().delivery;
+    assert_eq!(delivery.unwrap().state, DeliveryState::Sent);
+    // A route took it: pressed once more, nothing goes out.
+    let posts = world.relay.received("PostSlate");
+    assert_eq!(
+        kind(ben.epic1_post_next(paid.slate_id.clone(), Online).await),
+        WalletErrorKind::Epic1NoMoreRelays
+    );
+    assert_eq!(world.relay.received("PostSlate"), posts);
+
+    wake(&anna).await;
+    wake(&ben).await;
+    assert_eq!(anna.transactions().await.unwrap().len(), 1);
+    assert_eq!(
+        kind(ben.epic1_post_next(paid.slate_id, Online).await),
+        WalletErrorKind::Epic1Finalized
+    );
+    assert_eq!(
+        kind(
+            ben.epic1_post_next("00000000-0000-4000-8000-000000000000".to_owned(), Online)
+                .await
+        ),
+        WalletErrorKind::Epic1NotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_link_requests_are_refused() {
     let mut world = World::new();
     let anna = world.wallet().await;

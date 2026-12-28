@@ -18,7 +18,7 @@ use crate::support;
 use harness::{ACCOUNT, FUNDING, ISSUER_MNEMONIC, PAYER_MNEMONIC, Party};
 use lepic_node::mock::{ChainOutput, ChainState, MockFailure, MockNode};
 use lepic_node::{LocatedKernel, NodeVersion, Tip};
-use lepic_primitives::amount::{Amount, Height};
+use lepic_primitives::amount::{Amount, Fee, Height};
 use lepic_primitives::hash::Hash;
 use lepic_primitives::tx::Transaction;
 use lepic_slate::codec::{MediaType, WireSlate};
@@ -27,9 +27,10 @@ use lepic_store::{
     TxId, TxState, WalletStore,
 };
 use lepic_wallet::chain::SLATE_LEAD_BLOCKS;
-use lepic_wallet::details::{CancelledReason, ExpiredReason};
+use lepic_wallet::details::CancelledReason;
 use lepic_wallet::invoice::{INVOICE_TTL_MARGIN_BLOCKS, InvoiceError, PayRequest};
 use lepic_wallet::selection::SelectionStrategy;
+use lepic_wallet::send::SendRequest;
 use lepic_wallet::{SharedRng, WalletError};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -268,6 +269,87 @@ fn refuses_an_invoice_whose_kernel_is_locked_above_the_tip_and_stores_nothing() 
             .read(|repos| repos.slates(invoice.slate_id))
             .is_empty()
     );
+}
+
+/// What a payment of the invoice asked for as `request` costs, as an estimate tells it.
+fn estimated_fee(payer: &Party, request: &PayRequest) -> Fee {
+    let send = SendRequest {
+        minimum_confirmations: request.minimum_confirmations,
+        strategy: request.strategy,
+        change_outputs: request.change_outputs,
+        ..SendRequest::new(ACCOUNT, request.amount)
+    };
+    payer
+        .block_on(
+            payer
+                .wallet
+                .estimate_fee(request.amount, send.selection_options()),
+        )
+        .unwrap()
+        .fee
+}
+
+#[test]
+fn a_payment_above_its_maximum_fee_stores_and_locks_nothing() {
+    let invoice = Invoice::issued();
+    let outputs = invoice.outputs();
+    let needed = estimated_fee(&invoice.payer, &request());
+    let below = Fee::new(needed.value() - 1);
+
+    let error = invoice
+        .payer
+        .pay(
+            &invoice.i1,
+            PayRequest {
+                max_fee: Some(below),
+                ..request()
+            },
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            InvoiceError::FeeAboveMaximum { fee, max_fee } if fee == needed && max_fee == below
+        ),
+        "{error:?}"
+    );
+    assert_eq!(invoice.payment(), None);
+    assert_eq!(invoice.outputs(), outputs);
+    assert!(
+        invoice
+            .payer
+            .read(|repos| repos.slates(invoice.slate_id))
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_payment_costs_what_its_estimate_said() {
+    for strategy in [SelectionStrategy::Smallest, SelectionStrategy::All] {
+        for change_outputs in [1, 2, 10] {
+            let invoice = Invoice::issued();
+            let asked = PayRequest {
+                strategy,
+                change_outputs: change_outputs.try_into().unwrap(),
+                ..request()
+            };
+            let estimate = estimated_fee(&invoice.payer, &asked);
+
+            let paid = invoice
+                .payer
+                .pay(
+                    &invoice.i1,
+                    PayRequest {
+                        max_fee: Some(estimate),
+                        ..asked
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(paid.slate.fee(), estimate, "{strategy:?} {change_outputs}");
+        }
+    }
 }
 
 #[test]
@@ -523,7 +605,7 @@ fn a_payment_past_its_ttl_is_not_expired_while_the_node_pool_holds_the_issuers_p
 }
 
 #[test]
-fn a_payment_expired_past_its_ttl_is_watched_and_restored_when_the_issuer_posts_later() {
+fn a_payment_past_its_ttl_stays_open_and_is_confirmed_when_the_issuer_posts_later() {
     let (invoice, tx_id, change_before) = paid_with_ttl();
     invoice
         .node
@@ -533,13 +615,14 @@ fn a_payment_expired_past_its_ttl_is_watched_and_restored_when_the_issuer_posts_
         .payer
         .block_on(invoice.payer.wallet.refresh())
         .unwrap();
-    assert_eq!(invoice.payment(), Some((tx_id, TxState::Expired)));
-    assert!(invoice.change().is_empty(), "the expiry drops the change");
+    assert_eq!(invoice.payment(), Some((tx_id, TxState::Sent)));
+    assert_eq!(invoice.change(), change_before);
     let details = invoice
         .payer
         .block_on(invoice.payer.wallet.transaction_details(tx_id))
         .unwrap();
-    assert_eq!(details.expired_reason, Some(ExpiredReason::NotMined));
+    assert_eq!(details.expired_reason, None);
+    assert!(details.recoverable);
 
     // The issuer's post reaches another node, which mines it.
     invoice.mined_at(RELEASE_AT + 1);
@@ -561,8 +644,7 @@ const OTHER_PAYER_MNEMONIC: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo 
     zoo zoo zoo zoo zoo zoo zoo zoo vote";
 
 #[test]
-fn a_second_payment_of_the_same_request_is_released_the_margin_past_the_cutoff_it_was_issued_with()
-{
+fn a_second_payment_of_the_same_request_stays_locked_past_the_cutoff_it_was_issued_with() {
     let invoice = Invoice::issued_with_ttl(Some(TTL_BLOCKS));
     let first = invoice.payer.pay(&invoice.i1, request()).unwrap().reply;
     let other = Party::new(OTHER_PAYER_MNEMONIC, &invoice.node);
@@ -588,25 +670,17 @@ fn a_second_payment_of_the_same_request_is_released_the_margin_past_the_cutoff_i
             .count()
     };
 
-    // One block before the margin past the cutoff ends, the payment still waits with its
-    // change and its input locked.
-    invoice
-        .node
-        .update_chain(|chain| chain.tip.height = Height::new(RELEASE_AT - 1));
-    other.block_on(other.wallet.refresh()).unwrap();
-    assert_eq!(second_payment().entry.state, TxState::Sent);
-    assert_eq!(change(), 1);
-    assert_eq!(funding(&other).status, OutputStatus::Locked);
-
-    // Then the node holds no kernel of it, so it expires, which drops the change and releases
-    // the input.
-    invoice
-        .node
-        .update_chain(|chain| chain.tip.height = Height::new(RELEASE_AT));
-    other.block_on(other.wallet.refresh()).unwrap();
-    assert_eq!(second_payment().entry.state, TxState::Expired);
-    assert_eq!(change(), 0);
-    assert_eq!(funding(&other).status, OutputStatus::Unspent);
+    // Past the cutoff and its margin the node holds no kernel of it, but the issuer has it
+    // signed, so it keeps its change and its input stays locked.
+    for tip in [RELEASE_AT - 1, RELEASE_AT, RELEASE_AT + 1] {
+        invoice
+            .node
+            .update_chain(|chain| chain.tip.height = Height::new(tip));
+        other.block_on(other.wallet.refresh()).unwrap();
+        assert_eq!(second_payment().entry.state, TxState::Sent, "at {tip}");
+        assert_eq!(change(), 1, "at {tip}");
+        assert_eq!(funding(&other).status, OutputStatus::Locked, "at {tip}");
+    }
 }
 
 #[test]
@@ -669,7 +743,7 @@ fn a_payment_the_issuer_posted_just_in_time_is_kept_past_the_cutoff_while_the_po
 }
 
 #[test]
-fn a_payment_with_the_payers_earlier_ttl_is_released_the_margin_past_that_cutoff() {
+fn a_payment_with_the_payers_earlier_ttl_stays_locked_past_that_cutoff() {
     let invoice = Invoice::issued_with_ttl(Some(10 * TTL_BLOCKS));
     fund_on_chain(&invoice.node, &invoice.payer, 20);
     let i2 = invoice
@@ -691,26 +765,23 @@ fn a_payment_with_the_payers_earlier_ttl_is_released_the_margin_past_that_cutoff
     );
     let (tx_id, _) = invoice.payment().unwrap();
 
-    invoice
-        .node
-        .update_chain(|chain| chain.tip.height = Height::new(RELEASE_AT - 1));
-    invoice
-        .payer
-        .block_on(invoice.payer.wallet.refresh())
-        .unwrap();
-    assert_eq!(invoice.payment(), Some((tx_id, TxState::Sent)));
-    assert_eq!(funding(&invoice.payer).status, OutputStatus::Locked);
-
-    invoice
-        .node
-        .update_chain(|chain| chain.tip.height = Height::new(RELEASE_AT));
-    invoice
-        .payer
-        .block_on(invoice.payer.wallet.refresh())
-        .unwrap();
-    assert_eq!(invoice.payment(), Some((tx_id, TxState::Expired)));
-    assert!(invoice.change().is_empty());
-    assert_eq!(funding(&invoice.payer).status, OutputStatus::Unspent);
+    let change = invoice.change();
+    for tip in [RELEASE_AT - 1, RELEASE_AT, RELEASE_AT + 1] {
+        invoice
+            .node
+            .update_chain(|chain| chain.tip.height = Height::new(tip));
+        invoice
+            .payer
+            .block_on(invoice.payer.wallet.refresh())
+            .unwrap();
+        assert_eq!(invoice.payment(), Some((tx_id, TxState::Sent)), "at {tip}");
+        assert_eq!(invoice.change(), change, "at {tip}");
+        assert_eq!(
+            funding(&invoice.payer).status,
+            OutputStatus::Locked,
+            "at {tip}"
+        );
+    }
 }
 
 #[test]

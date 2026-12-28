@@ -35,10 +35,10 @@ use std::time::Duration;
 use crate::payment_check::Scripted;
 
 use lepic_store::{
-    AccountIndex, InboxEntry, InboxStatus, OutputRecord, SlateStage, TxDirection, TxId, TxState,
-    WalletStore,
+    AccountIndex, InboxEntry, InboxStatus, OutboxState, OutputRecord, SlateStage, TxDirection,
+    TxId, TxState, WalletStore,
 };
-use lepic_wallet::event::{ReceiptCap, RefusedPayment};
+use lepic_wallet::event::{DeliveryNews, ReceiptCap, RefusedPayment, SlateId};
 use lepic_wallet::inbox::{InboxSummary, ListenHandle};
 use lepic_wallet::{Event, ReceiveRequest, Verdict, WalletPolicy};
 use world::World;
@@ -140,19 +140,26 @@ fn a_reply_the_relay_refuses_does_not_stop_the_payment_behind_it_in_a_drain() {
     );
     assert_eq!(world.relay.pending(&world.receiver_address), 0);
     assert_eq!(incoming(&world, TxState::Received), 2);
-    let undelivered: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|event| match event {
-            Event::ReplyUndelivered(undelivered) => Some(undelivered),
-            _ => None,
-        })
-        .collect();
+    let undelivered = delivery_news(&mut events);
     assert_eq!(undelivered.len(), 1);
-    assert_eq!(
-        undelivered[0].slate_id.to_string(),
-        "00000000-0000-4000-8000-000000000001"
-    );
+    assert_eq!(undelivered[0].state, OutboxState::Failed);
+    let slate_id = undelivered[0].slate_id;
+    assert_eq!(slate_id.to_string(), "00000000-0000-4000-8000-000000000001");
+    assert_eq!(stored_delivery(&world, slate_id), Some(OutboxState::Failed));
     // The second payment's S2 reached its sender.
     assert_eq!(world.relay.pending(&world.sender_address), 1);
+
+    // The sender sends the same S1 again, and the relay takes the answer.
+    world.relay.set_post_accepted(&sender_address(1));
+    post_from(&world, 1, &s1_numbered(1));
+    let summary = world
+        .block_on(world.receiver_epicbox.drain(&world.receiver_wallet))
+        .unwrap();
+    assert_eq!(summary.repeated, 1);
+    let answered = delivery_news(&mut events);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].state, OutboxState::Posted);
+    assert_eq!(stored_delivery(&world, slate_id), Some(OutboxState::Posted));
 }
 
 #[test]
@@ -374,10 +381,23 @@ fn quick_receiver() -> World {
     World::with_receiver_settings(settings)
 }
 
-fn undelivered_replies(events: &mut tokio::sync::broadcast::Receiver<Event>) -> usize {
+fn delivery_news(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<DeliveryNews> {
     std::iter::from_fn(|| events.try_recv().ok())
-        .filter(|event| matches!(event, Event::ReplyUndelivered(_)))
-        .count()
+        .filter_map(|event| match event {
+            Event::DeliveryChanged(news) => Some(news),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stored_delivery(world: &World, slate_id: SlateId) -> Option<OutboxState> {
+    let payment_id = slate_id.to_string().parse().unwrap();
+    world
+        .receiver
+        .store()
+        .read(|repos| repos.payment_delivery(payment_id))
+        .unwrap()
+        .and_then(|delivery| delivery.state)
 }
 
 #[test]
@@ -410,7 +430,7 @@ fn a_reply_the_relay_never_answers_is_given_up_after_bounded_tries_in_a_listen()
         }
     );
     assert_eq!(incoming(&world, TxState::Received), 2);
-    assert_eq!(undelivered_replies(&mut events), 1);
+    assert_eq!(delivery_news(&mut events).len(), 1);
     // The sender's S1, the bounded tries of the unanswered reply, and the second reply.
     assert_eq!(world.relay.received("PostSlate"), 1 + MAX_HOLD_ATTEMPTS + 1);
     assert_eq!(world.relay.pending(&world.sender_address), 1);
@@ -466,7 +486,7 @@ fn a_drain_gives_up_an_unanswered_reply_once_its_message_waited_the_hold_bound()
     );
     assert_eq!(world.relay.pending(&world.receiver_address), 0);
     assert_eq!(incoming(&world, TxState::Received), 2);
-    assert_eq!(undelivered_replies(&mut events), 1);
+    assert_eq!(delivery_news(&mut events).len(), 1);
 }
 
 /// The receiver's open receipts, oldest first, with the slate id each answers.

@@ -3,7 +3,7 @@
 //! sealed and signed, opening what arrives by hint, answering on the same channel, and the
 //! plain fallback.
 
-use lepic_wallet::contact_link::{link_tx, tx_contact};
+use lepic_wallet::contact_link::{link_slate, link_tx, tx_contact};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,27 +12,32 @@ use lepic_contact::{
     Capabilities, ContactCard, Content, EncPublicKey, EncSecretKey, Hint, HintKey, HintRule,
     MessageType, Opened, PaymentFile, Purpose, SealedEnvelope, classify, dearmor,
 };
+use lepic_keychain::Keychain;
 use lepic_native_slate::{NativeSlate, SlateView};
 use lepic_node::{NodeApi, Propagation};
+use lepic_primitives::params::Network;
 use lepic_seal::{ArmorMarker, ClassifyError, TxContent, TxKey, dearmor_marked, seal_tx};
 use lepic_slate::codec::{MediaType, WireSlate};
+use lepic_slate::model::SlateId;
 use lepic_slate::stage::Stage;
 use lepic_store::{
     ContactId, ContactRecord, ContactState, Repositories, SealMode, SlateStage, StoreError,
     TxDirection, TxId, TxState, WalletStore,
 };
 use lepic_transport::transport::Location;
-use tracing::{info, instrument, warn};
+use tracing::field::Empty;
+use tracing::{Span, info, instrument, warn};
 use uuid::Uuid;
 
 use super::direct::trial_open_accounts;
 use super::epic1::Epic1Refusal;
-use super::in_person::InPersonRefusal;
+use super::in_person::{InPersonRefusal, Made};
 use super::keys::{contact_keys, contact_network, enc_secret, signing_key};
 use super::{ContactError, LockedRng};
-use crate::{ContactBook, file_method};
+use crate::outbox::{PaymentPost, queue_for_contact};
+use crate::{ContactBook, carry, file_method, invoice_error, send_error};
 use lepic_wallet::finalize::Finalized;
-use lepic_wallet::invoice::{PaidInvoice, PayRequest};
+use lepic_wallet::invoice::{InvoiceError, PaidInvoice, PayRequest, payment_past_cutoff};
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 use lepic_wallet::receive::{ProofKey, ReceiveRequest, Received, legacy_codecs};
 use lepic_wallet::send::{Delivery, SendError, SendRequest, SentSlate};
@@ -224,6 +229,120 @@ fn check_sealable(
     Ok(())
 }
 
+/// What seals a stored slate to a contact, as [`ContactBook::contact_seal_slate`] describes.
+struct Sealing<'a> {
+    keychain: &'a Keychain,
+    network: Network,
+    contact_id: ContactId,
+    purpose: Option<Purpose>,
+    now: Timestamp,
+}
+
+/// A stored slate sealed to a contact.
+struct SealedStored {
+    slate_id: Uuid,
+    stage: SlateStage,
+    armored: String,
+}
+
+impl Sealing<'_> {
+    /// Seals the slate this wallet last wrote for `tx_id` for `channel` and links the
+    /// transaction to the contact, in the write of `repos`.
+    fn seal(
+        &self,
+        repos: &mut dyn Repositories,
+        tx_id: TxId,
+        channel: Channel,
+        rng: &mut LockedRng<'_>,
+    ) -> Result<SealedStored, ContactError> {
+        let net = contact_network(self.network);
+        let record = repos
+            .contact(self.contact_id)?
+            .ok_or(ContactError::UnknownContact)?;
+        let peer = record.peer.as_ref().ok_or(ContactError::UnknownContact)?;
+        let card = ContactCard::decode(&peer.bytes, net).map_err(ContactError::StoredData)?;
+        check_sealable(&record, &card, channel)?;
+        let entry = repos
+            .transaction(tx_id)?
+            .ok_or(ContactError::UnknownTransaction)?;
+        let slate_id = entry.slate_id.ok_or(ContactError::UnknownTransaction)?;
+        let stage = outgoing_stage(repos, slate_id, entry.direction)?
+            .ok_or(ContactError::UnknownTransaction)?;
+        // A payment that ended, or that the contact answered, is handed to nobody again.
+        if entry.direction == TxDirection::Outgoing
+            && (entry.state != TxState::Sent || repos.recovery(tx_id)?.is_some())
+        {
+            return Err(ContactError::UnknownTransaction);
+        }
+        // The signed answer to an invoice is handed to nobody past its payment's cutoff.
+        if stage == SlateStage::Invoice2 && payment_past_cutoff(repos, self.network, slate_id)? {
+            return Err(ContactError::UnknownTransaction);
+        }
+        let stored = repos
+            .slate(slate_id, stage)?
+            .ok_or(ContactError::UnknownTransaction)?;
+        let own = ContactCard::decode(&record.own_card, net).map_err(ContactError::StoredData)?;
+        let keys = contact_keys(
+            self.keychain,
+            self.network,
+            record.account,
+            record.slot,
+            record.box_salt,
+        )?;
+        let purpose = self.purpose.or(match stage {
+            SlateStage::Standard1 => Some(Purpose::Payment),
+            SlateStage::Invoice1 => Some(Purpose::Request),
+            _ => None,
+        });
+        let content = Content {
+            purpose,
+            card: Some(own),
+            sent_at: super::collect::send_time(self.now),
+            ..Content::new(MessageType::Slate, stored.bytes)
+        };
+        // A slate sealed here goes as V3, which every LEPIC build reads: a new one as this
+        // wallet writes them, an answer because its request's format is not stored. One made by
+        // opening the request takes its format.
+        let envelope = super::native::seal_v1(
+            self.network,
+            &card,
+            &content,
+            Some(&signing_key(&keys)),
+            rng,
+        )?;
+        link_tx(repos, tx_id, self.contact_id)?;
+        Ok(SealedStored {
+            slate_id,
+            stage,
+            armored: super::native::armor_slate(&envelope, false),
+        })
+    }
+
+    /// Seals the slate this wallet last wrote for `tx_id` and queues it for the contact's
+    /// mailbox, in the write of `repos`.
+    fn post(
+        &self,
+        repos: &mut dyn Repositories,
+        tx_id: TxId,
+        rng: &mut LockedRng<'_>,
+    ) -> Result<Uuid, ContactError> {
+        let sealed = self.seal(repos, tx_id, Channel::Mailbox, rng)?;
+        // A slate another contact holds is never moved to this one.
+        if !link_slate(repos, sealed.slate_id, self.contact_id)? {
+            return Err(ContactError::UnknownTransaction);
+        }
+        queue_for_contact(
+            repos,
+            self.contact_id,
+            sealed.slate_id,
+            sealed.stage,
+            sealed.armored,
+            self.now,
+        )?;
+        Ok(sealed.slate_id)
+    }
+}
+
 /// Whether a contact has gone quiet for longer than [`SEAL_LAPSE`].
 pub(crate) fn lapsed(record: &ContactRecord, now: Timestamp) -> bool {
     let last = record.last_sealed_in.unwrap_or(record.created_at);
@@ -246,7 +365,8 @@ where
     /// changed, [`ContactError::Waiting`] before the contact was heard in the pairing,
     /// [`ContactError::Ended`] once it ended, [`ContactError::SealOff`] when sealing is off for it
     /// or its card says it cannot open sealed files, and [`ContactError::UnknownTransaction`] when
-    /// the transaction has no slate to send.
+    /// the transaction has no slate to send, is a payment that ended or was answered, or is the
+    /// payment of an invoice past its cutoff, which stays open with its coins locked.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name, tx_id = %tx_id))]
     pub async fn contact_seal_slate(
         &self,
@@ -254,8 +374,7 @@ where
         tx_id: TxId,
         purpose: Option<Purpose>,
     ) -> Result<String, ContactError> {
-        self.seal_stored_slate(contact_id, tx_id, purpose, Channel::Text)
-            .await
+        self.seal_stored_slate(contact_id, tx_id, purpose).await
     }
 
     /// Checks that a slate can go to the contact `contact_id` through its mailbox, as
@@ -296,65 +415,23 @@ where
         contact_id: ContactId,
         tx_id: TxId,
         purpose: Option<Purpose>,
-        channel: Channel,
     ) -> Result<String, ContactError> {
         let network = self.wallet.config().network;
-        let net = contact_network(network);
         let session = self.wallet.session()?;
         let armored = self
             .contact_work(move |ports, _| {
                 session.store.write(|repos| {
-                    let record = repos
-                        .contact(contact_id)?
-                        .ok_or(ContactError::UnknownContact)?;
-                    let peer = record.peer.as_ref().ok_or(ContactError::UnknownContact)?;
-                    let card =
-                        ContactCard::decode(&peer.bytes, net).map_err(ContactError::StoredData)?;
-                    check_sealable(&record, &card, channel)?;
-                    let entry = repos
-                        .transaction(tx_id)?
-                        .ok_or(ContactError::UnknownTransaction)?;
-                    let slate_id = entry.slate_id.ok_or(ContactError::UnknownTransaction)?;
-                    let stage = outgoing_stage(repos, slate_id, entry.direction)?
-                        .ok_or(ContactError::UnknownTransaction)?;
-                    let stored = repos
-                        .slate(slate_id, stage)?
-                        .ok_or(ContactError::UnknownTransaction)?;
-                    let own = ContactCard::decode(&record.own_card, net)
-                        .map_err(ContactError::StoredData)?;
-                    let keys = contact_keys(
-                        &session.keychain,
+                    let sealing = Sealing {
+                        keychain: &session.keychain,
                         network,
-                        record.account,
-                        record.slot,
-                        record.box_salt,
-                    )?;
-                    let purpose = purpose.or(match stage {
-                        SlateStage::Standard1 => Some(Purpose::Payment),
-                        SlateStage::Invoice1 => Some(Purpose::Request),
-                        _ => None,
-                    });
-                    let content = Content {
+                        contact_id,
                         purpose,
-                        card: Some(own),
-                        sent_at: super::collect::send_time(ports.clock.now()),
-                        ..Content::new(MessageType::Slate, stored.bytes)
+                        now: ports.clock.now(),
                     };
-                    // A slate sealed here goes as V3, which every LEPIC build reads: a new one
-                    // as this wallet writes them, an answer because its request's format is
-                    // not stored. One made by opening the request takes its format.
                     let mut guard = ports.rng.lock();
-                    let mut rng = LockedRng(&mut **guard);
-                    let envelope = super::native::seal_v1(
-                        network,
-                        &card,
-                        &content,
-                        Some(&signing_key(&keys)),
-                        &mut rng,
-                    )?;
-                    drop(guard);
-                    link_tx(repos, tx_id, contact_id)?;
-                    Ok(super::native::armor_slate(&envelope, false))
+                    let sealed =
+                        sealing.seal(repos, tx_id, Channel::Text, &mut LockedRng(&mut **guard))?;
+                    Ok(sealed.armored)
                 })
             })
             .await?;
@@ -368,6 +445,9 @@ where
     /// relays may be reached. The answer comes back to our mailbox and is taken by collecting. A
     /// mailbox carries only sealed envelopes, so the contact's seal switch does not apply.
     ///
+    /// Returns how the post stands: a payment that was not delivered stays queued, and calling
+    /// this again posts it once more.
+    ///
     /// Fails as [`ContactBook::contact_seal_slate`] does, except that [`ContactError::SealOff`]
     /// means only that the contact's card says it cannot open sealed slates.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name, tx_id = %tx_id))]
@@ -377,32 +457,30 @@ where
         contact_id: ContactId,
         tx_id: TxId,
         purpose: Option<Purpose>,
-    ) -> Result<(), ContactError> {
-        let armored = self
-            .seal_stored_slate(contact_id, tx_id, purpose, Channel::Mailbox)
-            .await?;
+    ) -> Result<Option<PaymentPost>, ContactError> {
+        let network = self.wallet.config().network;
         let session = self.wallet.session()?;
-        let (slate_id, stage) = self
-            .contact_work(move |_, _| {
+        // A post under way ends first: its result would be written over the row queued here.
+        let turn = self.wallet.contact_turn().await;
+        let slate_id = self
+            .contact_work(move |ports, _| {
                 session.store.write(|repos| {
-                    let entry = repos
-                        .transaction(tx_id)?
-                        .ok_or(ContactError::UnknownTransaction)?;
-                    let slate_id = entry.slate_id.ok_or(ContactError::UnknownTransaction)?;
-                    let stage = outgoing_stage(repos, slate_id, entry.direction)?
-                        .ok_or(ContactError::UnknownTransaction)?;
-                    // A slate another contact holds is never moved to this one.
-                    if !lepic_wallet::contact_link::link_slate(repos, slate_id, contact_id)? {
-                        return Err(ContactError::UnknownTransaction);
-                    }
-                    Ok((slate_id, stage))
+                    let sealing = Sealing {
+                        keychain: &session.keychain,
+                        network,
+                        contact_id,
+                        purpose,
+                        now: ports.clock.now(),
+                    };
+                    let mut guard = ports.rng.lock();
+                    sealing.post(repos, tx_id, &mut LockedRng(&mut **guard))
                 })
             })
             .await?;
-        self.enqueue_armored(contact_id, slate_id, stage, armored)
-            .await?;
-        self.deliver_soon(relays).await;
-        Ok(())
+        drop(turn);
+        self.deliver_payment(relays, slate_id).await;
+        self.payment_post(SlateId::from_bytes(slate_id.into_bytes()))
+            .await
     }
 
     /// Pays the contact `contact_id` through its mailbox. The contact is checked as
@@ -411,7 +489,8 @@ where
     /// as [`ContactBook::contact_post_slate`] posts it. `slate_file` is a path in the wallet's
     /// directory that the caller removes afterwards.
     ///
-    /// A send that was stored but could not be written or queued is cancelled, so it holds no
+    /// The message is sealed and queued in the send's own write, so there are both or neither. A
+    /// send that was stored but whose file could not be written is cancelled, so it holds no
     /// inputs. When that cancel fails too, the error is [`ContactError::NotCancelled`] with the
     /// transaction, never a silent leftover. Fails with [`ContactError::Send`] when the send
     /// fails, and otherwise as [`ContactBook::contact_post_slate`] does.
@@ -428,23 +507,39 @@ where
         let delivery = Delivery::Export {
             to: Location::File(slate_file),
         };
-        let sent = match self.wallet.send(&file_method(), request, delivery).await {
+        let network = self.wallet.config().network;
+        let session = self.wallet.session()?;
+        let carried = carry(move |repos, send, rng| {
+            Sealing {
+                keychain: &session.keychain,
+                network,
+                contact_id,
+                purpose,
+                now: send.now,
+            }
+            .post(repos, send.tx_id, &mut LockedRng(rng))
+            .map(drop)
+        });
+        // Taken before the message is queued, so nothing posts it while a failed export still
+        // has to cancel the send.
+        let turn = self.wallet.contact_turn().await;
+        let sent = match self
+            .wallet
+            .send_carried(&file_method(), request, delivery, None, Some(carried))
+            .await
+        {
             Ok(sent) => sent,
-            // Stored and locked, but the slate file was not written: nothing reaches the
-            // contact, so the send is given up rather than left holding its inputs.
+            // Stored and locked, but the slate file was not written: the send is given up
+            // rather than left holding its inputs, and its message ends with it.
             Err(error @ SendError::Undelivered { tx_id, .. }) => {
                 return Err(self.give_up_send(tx_id, ContactError::Send(error)).await);
             }
-            Err(error) => return Err(ContactError::Send(error)),
+            Err(error) => return Err(send_error(error)),
         };
-        let tx_id = sent.tx_id;
-        match self
-            .contact_post_slate(relays, contact_id, tx_id, purpose)
-            .await
-        {
-            Ok(()) => Ok(sent),
-            Err(error) => Err(self.give_up_send(tx_id, error).await),
-        }
+        drop(turn);
+        self.deliver_payment(relays, Uuid::from_bytes(*sent.slate_id.as_bytes()))
+            .await;
+        Ok(sent)
     }
 
     /// Cancels the stored send `tx_id` after `cause` stopped it. A cancel that fails is logged
@@ -457,7 +552,12 @@ where
         match self.wallet.cancel(tx_id).await {
             Ok(_) => {
                 info!(tx_id = %tx_id, "send to a contact cancelled, it was not delivered");
-                cause
+                match cause {
+                    ContactError::Send(SendError::Undelivered { source, .. }) => {
+                        ContactError::NotWritten(source)
+                    }
+                    other => other,
+                }
             }
             Err(cancel) => {
                 warn!(tx_id = %tx_id, error = %cancel, "send to a contact not delivered nor cancelled");
@@ -762,8 +862,16 @@ where
     /// only after they approved the amount.
     ///
     /// Fails as [`ContactBook::sealed_open`] does, with [`ContactError::Stage`] for another stage,
-    /// and with [`ContactError::Invoice`] as [`Wallet::pay_invoice`] does.
-    #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
+    /// and with [`ContactError::Invoice`] as [`Wallet::pay_invoice`] does. The answer to a contact
+    /// is sealed in the store write of the payment, so a payment whose answer cannot be sealed
+    /// is not made: nothing is stored and no coin is locked.
+    #[instrument(skip_all, fields(
+        wallet = %self.wallet.config().name,
+        transport = Empty,
+        slate_id = Empty,
+        stage = Empty,
+        tx_id = Empty,
+    ))]
     pub async fn sealed_pay(
         &self,
         text: &str,
@@ -777,14 +885,49 @@ where
         if opened.stage != Stage::I1 {
             return Err(ContactError::Stage(opened.stage));
         }
+        let network = self.wallet.config().network;
+        let file = file_method();
+        let i1 = file
+            .decode(network, &opened.wire)
+            .map_err(|error| ContactError::Invoice(InvoiceError::Decode(error)))?;
+        let span = Span::current();
+        span.record("transport", tracing::field::display(file.id()));
+        span.record("slate_id", tracing::field::display(i1.id()));
+        span.record("stage", i1.stage().as_str());
+        let sealed = Made::new();
+        let carried = match opened.contact_id {
+            Some(contact_id) => {
+                let session = self.wallet.session()?;
+                let sealed = sealed.clone();
+                Some(carry(move |repos, paid, rng| {
+                    sealed.set(seal_answer(
+                        repos,
+                        &session.keychain,
+                        network,
+                        (contact_id, paid.tx_id),
+                        paid.v3.to_vec(),
+                        native,
+                        paid.now,
+                        &mut LockedRng(rng),
+                    )?);
+                    Ok(())
+                }))
+            }
+            None => None,
+        };
+        let to_contact = carried.is_some();
         let paid = self
             .wallet
-            .pay_invoice(&file_method(), &opened.wire, request)
+            .pay_decoded(&file, i1, request, None, carried)
             .await
-            .map_err(ContactError::Invoice)?;
-        let answer = self
-            .sealed_answer(opened.contact_id, paid.tx_id, &paid.reply, native)
-            .await?;
+            .map_err(invoice_error)?;
+        span.record("tx_id", paid.tx_id.0);
+        info!("invoice paid");
+        let answer = if to_contact {
+            SealedAnswer::Sealed(sealed.take("sealed answer")?)
+        } else {
+            SealedAnswer::Plain(paid.reply.clone())
+        };
         Ok(SealedPayment { paid, answer })
     }
 
@@ -884,54 +1027,22 @@ where
     ) -> Result<SealedAnswer, ContactError> {
         if let Some(contact_id) = contact {
             let network = self.wallet.config().network;
-            let net = contact_network(network);
             let session = self.wallet.session()?;
             let body = reply.as_bytes().to_vec();
             let armored = self
                 .contact_work(move |ports, _| {
                     session.store.write(|repos| {
-                        let record = repos
-                            .contact(contact_id)?
-                            .ok_or(ContactError::UnknownContact)?;
-                        let peer = record.peer.as_ref().ok_or(ContactError::UnknownContact)?;
-                        let card = ContactCard::decode(&peer.bytes, net)
-                            .map_err(ContactError::StoredData)?;
-                        let own = ContactCard::decode(&record.own_card, net)
-                            .map_err(ContactError::StoredData)?;
-                        let keys = contact_keys(
+                        let mut guard = ports.rng.lock();
+                        seal_answer(
+                            repos,
                             &session.keychain,
                             network,
-                            record.account,
-                            record.slot,
-                            record.box_salt,
-                        )?;
-                        let content = Content {
-                            card: Some(own),
-                            sent_at: super::collect::send_time(ports.clock.now()),
-                            ..Content::new(MessageType::Slate, body)
-                        };
-                        let mut guard = ports.rng.lock();
-                        let mut rng = LockedRng(&mut **guard);
-                        let envelope = if native {
-                            super::native::seal_native(
-                                network,
-                                &card,
-                                content,
-                                &signing_key(&keys),
-                                &mut rng,
-                            )?
-                        } else {
-                            super::native::seal_v1(
-                                network,
-                                &card,
-                                &content,
-                                Some(&signing_key(&keys)),
-                                &mut rng,
-                            )?
-                        };
-                        drop(guard);
-                        link_tx(repos, tx_id, contact_id)?;
-                        Ok(super::native::armor_slate(&envelope, native))
+                            (contact_id, tx_id),
+                            body.clone(),
+                            native,
+                            ports.clock.now(),
+                            &mut LockedRng(&mut **guard),
+                        )
                     })
                 })
                 .await?;
@@ -970,6 +1081,49 @@ where
             &envelope, true,
         )))
     }
+}
+
+/// The slate `body` that answers a request in a text or file from the contact, sealed and
+/// signed to it and armored, `native` as [`ContactBook::sealed_answer`] takes it, with the
+/// transaction linked to the contact.
+#[allow(clippy::too_many_arguments)]
+fn seal_answer(
+    repos: &mut dyn Repositories,
+    keychain: &Keychain,
+    network: Network,
+    (contact_id, tx_id): (ContactId, TxId),
+    body: Vec<u8>,
+    native: bool,
+    now: Timestamp,
+    rng: &mut LockedRng<'_>,
+) -> Result<String, ContactError> {
+    let net = contact_network(network);
+    let record = repos
+        .contact(contact_id)?
+        .ok_or(ContactError::UnknownContact)?;
+    let peer = record.peer.as_ref().ok_or(ContactError::UnknownContact)?;
+    let card = ContactCard::decode(&peer.bytes, net).map_err(ContactError::StoredData)?;
+    let own = ContactCard::decode(&record.own_card, net).map_err(ContactError::StoredData)?;
+    let keys = contact_keys(
+        keychain,
+        network,
+        record.account,
+        record.slot,
+        record.box_salt,
+    )?;
+    let content = Content {
+        card: Some(own),
+        sent_at: super::collect::send_time(now),
+        ..Content::new(MessageType::Slate, body)
+    };
+    let signer = signing_key(&keys);
+    let envelope = if native {
+        super::native::seal_native(network, &card, content, &signer, rng)?
+    } else {
+        super::native::seal_v1(network, &card, &content, Some(&signer), rng)?
+    };
+    link_tx(repos, tx_id, contact_id)?;
+    Ok(super::native::armor_slate(&envelope, native))
 }
 
 /// The key whose hint matches: ours for a contact slot, then the reply key of a slate this

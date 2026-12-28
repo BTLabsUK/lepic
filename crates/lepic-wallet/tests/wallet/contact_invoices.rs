@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use helpers::{HOUR, MINUTE, accept, events, invite_request, relays};
 use lepic_contact::{
-    Capabilities, ContactCard, ContactKind, Content, MessageType, Network as ContactNetwork,
-    Purpose, SigningKey, armor, seal,
+    Capabilities, ContactCard, ContactKind, Content, EncSecretKey, MessageType,
+    Network as ContactNetwork, Purpose, SealedEnvelope, SigningKey, armor, dearmor, seal,
 };
 use lepic_epicbox::{Domain, EpicboxAddress, Identity, MailboxClient, Network as RelayNetwork};
 use lepic_node::Propagation;
@@ -37,11 +37,11 @@ use lepic_wallet::invoice::{InvoiceRequest, IssuedInvoice};
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
 use lepic_wallet_contacts::{
-    ContactError, ContactRelays, InviteRequest, InvoiceDetails, RelayMode, SasDecision,
-    WalletContacts,
+    CollectTrigger, ContactError, ContactRelays, InviteRequest, InvoiceDetails, RelayMode,
+    SasDecision, WalletContacts,
 };
 use rand::SeedableRng;
-use world::{ACCOUNT, AMOUNT, Party, World, pay_request};
+use world::{ACCOUNT, AMOUNT, Party, World, pay_request, stopped_at_each_write};
 
 impl World {
     /// The issuer, as a service of `kind`, and the payer pair; both verify the SAS and the payer
@@ -116,6 +116,15 @@ impl World {
         shop_side: ContactId,
         reference: &str,
     ) -> Result<IssuedInvoice, ContactError> {
+        self.try_invoice_contact_with_ttl(shop_side, reference, None)
+    }
+
+    fn try_invoice_contact_with_ttl(
+        &self,
+        shop_side: ContactId,
+        reference: &str,
+        ttl_blocks: Option<u64>,
+    ) -> Result<IssuedInvoice, ContactError> {
         self.block_on(self.issuer.wallet.contact_book().contact_issue_invoice(
             &relays(&self.issuer),
             shop_side,
@@ -123,7 +132,7 @@ impl World {
                 account: ACCOUNT,
                 amount: Amount::new(AMOUNT),
                 message: None,
-                ttl_blocks: None,
+                ttl_blocks,
             },
             InvoiceDetails {
                 purpose: Purpose::DepositRequest,
@@ -147,6 +156,19 @@ impl World {
     fn tx_state(&self, party: &Party, tx_id: lepic_store::TxId) -> TxState {
         party.read(|repos| repos.transaction(tx_id)).unwrap().state
     }
+}
+
+#[test]
+fn a_paid_contact_invoice_stays_locked_past_its_cutoff() {
+    let world = World::new();
+    let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world
+        .try_invoice_contact_with_ttl(shop_side, "deposit-18", Some(60))
+        .unwrap();
+    world.collect(&world.payer);
+    let paid = world.pay_contact(&issued);
+
+    crate::signed_cutoff::a_paid_invoice_stays_locked_until_recovered(&world, paid.tx_id, true);
 }
 
 #[test]
@@ -198,6 +220,130 @@ fn a_contact_invoice_is_parked_paid_through_the_outbox_and_posted() {
     )));
     // A contact invoice is never paid over the payments address.
     assert!(world.payer.delivered_to().is_empty());
+}
+
+/// The only transaction of `party`, checked to be the contact's, travelling over its mailbox
+/// with its message queued at `stage`; `None` when the party stored no transaction and locked
+/// nothing.
+fn stored_with_message(
+    world: &World,
+    party: &Party,
+    contact: ContactId,
+    stage: SlateStage,
+    stop: usize,
+) -> Option<lepic_store::TxId> {
+    let stored = party.read(|repos| repos.transactions(ACCOUNT));
+    let Some(tx) = stored.first() else {
+        assert_eq!(party.wallet.balance(ACCOUNT).unwrap().locked, Amount::ZERO);
+        return None;
+    };
+    assert_eq!(stored.len(), 1);
+    let queued = world
+        .block_on(party.wallet.contact_book().contact_outbox(contact))
+        .unwrap();
+    assert_eq!(
+        queued.iter().map(|row| row.stage).collect::<Vec<_>>(),
+        [stage],
+        "write {stop}: the transaction has its message"
+    );
+    assert_eq!(
+        party.read(|repos| lepic_wallet::contact_link::tx_contact(repos, tx.id)),
+        Some(contact),
+        "write {stop}: the transaction is the contact's"
+    );
+    assert_eq!(tx.entry.transport.as_deref(), Some("epicbox"));
+    Some(tx.id)
+}
+
+/// Whichever write of paying a contact's invoice the wallet stops at, the payment is stored with
+/// its answer queued for the contact, or not at all.
+#[test]
+fn a_contact_invoice_is_paid_with_its_answer_or_not_at_all() {
+    stopped_at_each_write(
+        || {
+            let world = World::new();
+            let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+            let issued = world.invoice_contact(shop_side, "deposit-17");
+            world.collect(&world.payer);
+            (world, (issued, ben_side))
+        },
+        |world| &world.payer,
+        |world, (issued, _)| {
+            let _ = world.block_on(world.payer.wallet.contact_book().contact_pay_invoice(
+                &relays(&world.payer),
+                issued.slate_id,
+                pay_request(),
+            ));
+        },
+        |world, (issued, ben_side), stop| {
+            let payer = &world.payer;
+            let paid = stored_with_message(world, payer, *ben_side, SlateStage::Invoice2, stop);
+            if paid.is_some() {
+                // What was queued is the answer: the issuer posts the payment it completes.
+                world.payer.clock.advance(HOUR);
+                world
+                    .block_on(
+                        payer
+                            .wallet
+                            .contact_book()
+                            .contacts_outbox_deliver(&relays(payer)),
+                    )
+                    .unwrap();
+                world.collect(&world.issuer);
+                assert_eq!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
+            }
+            paid.is_some()
+        },
+    );
+}
+
+/// The same for the invoice itself, with its message.
+#[test]
+fn a_contact_invoice_is_issued_with_its_message_or_not_at_all() {
+    stopped_at_each_write(
+        || {
+            let world = World::new();
+            let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+            (world, shop_side)
+        },
+        |world| &world.issuer,
+        |world, shop_side| {
+            let _ = world.try_invoice_contact(*shop_side, "deposit-17");
+        },
+        |world, shop_side, stop| {
+            let issuer = &world.issuer;
+            stored_with_message(world, issuer, *shop_side, SlateStage::Invoice1, stop).is_some()
+        },
+    );
+}
+
+/// The same for a send to a contact, whose inputs are locked with it.
+#[test]
+fn a_send_to_a_contact_is_stored_with_its_message_or_not_at_all() {
+    stopped_at_each_write(
+        || {
+            let world = World::new();
+            let (_, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+            (world, ben_side)
+        },
+        |world| &world.payer,
+        |world, ben_side| {
+            let _ = world.block_on(world.payer.wallet.contact_book().contact_send(
+                &relays(&world.payer),
+                *ben_side,
+                SendRequest {
+                    minimum_confirmations: 1,
+                    ..SendRequest::new(ACCOUNT, Amount::new(AMOUNT))
+                },
+                tempfile::tempdir().unwrap().keep().join("s1.tx"),
+                None,
+            ));
+        },
+        |world, ben_side, stop| {
+            let payer = &world.payer;
+            stored_with_message(world, payer, *ben_side, SlateStage::Standard1, stop).is_some()
+        },
+    );
 }
 
 #[test]
@@ -604,8 +750,211 @@ fn a_signed_withdrawn_for_a_paid_invoice_is_told_and_leaves_the_payment() {
     );
 }
 
+/// The payer of an invoice that ended meanwhile, and that no notice told, holds coins locked
+/// for it: its payment is answered with the notice, and nothing is posted.
 #[test]
-fn the_outbox_retries_reaches_the_home_relay_from_another_relay_and_gets_stuck() {
+fn a_payment_of_an_invoice_that_ended_is_answered_with_its_withdrawal() {
+    for ended in [TxState::Cancelled, TxState::Expired] {
+        let world = World::new();
+        let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+        let issued = world.invoice_contact(shop_side, "ended");
+        world.collect(&world.payer);
+        let paid = world.pay_contact(&issued);
+        world.issuer.write(|repos| {
+            let mut invoice = repos.transaction(issued.tx_id)?.unwrap();
+            invoice.state = ended;
+            repos.update_transaction(issued.tx_id, &invoice)
+        });
+        let mut payer_events = world.payer.wallet.subscribe();
+
+        world.collect(&world.issuer);
+        world.collect(&world.issuer);
+        world.collect(&world.payer);
+
+        let withdrawn: Vec<_> = events(&mut payer_events)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::InvoiceWithdrawn(withdrawn) => Some(withdrawn.tx_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, [Some(paid.tx_id)], "{ended:?}");
+        assert_eq!(world.tx_state(&world.issuer, issued.tx_id), ended);
+        assert!(world.node.pushed_transactions().is_empty(), "{ended:?}");
+    }
+}
+
+/// The notices about a slate the issuer has yet to deliver to its contact `shop_side`.
+fn waiting_notices(world: &World, shop_side: ContactId) -> usize {
+    helpers::mail_rows(&world.issuer, shop_side)
+        .iter()
+        .filter(|row| {
+            row.entry.notice
+                && matches!(
+                    row.entry.state,
+                    lepic_store::OutboxState::Queued | lepic_store::OutboxState::Uncertain
+                )
+        })
+        .count()
+}
+
+/// The last slate `from` sent its contact `contact`, opened with the keys of `to` for its
+/// contact `to_contact`.
+fn sent_content(from: &Party, contact: ContactId, to: &Party, to_contact: ContactId) -> Content {
+    let row = helpers::contact_rows(from, contact).pop().unwrap();
+    let bytes = dearmor(&row.entry.envelope).unwrap();
+    let sealed = SealedEnvelope::decode(&bytes, ContactNetwork::Floonet).unwrap();
+    let key = EncSecretKey::from_bytes(*keys_for(to, to_contact).expose_enc_secret());
+    sealed.open(&key).unwrap().content
+}
+
+/// The payer of an invoice that had `ended` has its coins locked until it hears so. A notice the
+/// relay did not take is sent again, and the payment sealed and sent once more meanwhile queues
+/// no second one.
+fn withdrawal_waits_once_and_reaches_the_payer(ended: TxState) {
+    let world = World::new();
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world.invoice_contact(shop_side, "ended");
+    world.collect(&world.payer);
+    let paid = world.pay_contact(&issued);
+    world.issuer.write(|repos| {
+        let mut invoice = repos.transaction(issued.tx_id)?.unwrap();
+        invoice.state = ended;
+        repos.update_transaction(issued.tx_id, &invoice)
+    });
+    let mut payer_events = world.payer.wallet.subscribe();
+    let busy = Some(("InvalidRequest", "Rate limit exceeded; retry in 12 s."));
+    world.relay.set_post_refusal(busy);
+
+    world.collect(&world.issuer);
+    assert_eq!(waiting_notices(&world, shop_side), 1, "{ended:?}");
+    let content = sent_content(&world.payer, ben_side, &world.issuer, shop_side);
+    world.relay.set_post_refusal(None);
+    post_signed(&world, &world.payer, ben_side, &content);
+    world.relay.set_post_refusal(busy);
+    world.collect(&world.issuer);
+    assert_eq!(waiting_notices(&world, shop_side), 1, "{ended:?}");
+
+    world.relay.set_post_refusal(None);
+    world.issuer.clock.advance(HOUR);
+    world.collect(&world.issuer);
+    world.collect(&world.payer);
+
+    let withdrawn: Vec<_> = events(&mut payer_events)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::InvoiceWithdrawn(withdrawn) => Some(withdrawn.tx_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn, [Some(paid.tx_id)], "{ended:?}");
+    assert_eq!(waiting_notices(&world, shop_side), 0, "{ended:?}");
+}
+
+#[test]
+fn a_withdrawal_of_a_cancelled_invoice_the_relay_refused_waits_once_and_reaches_the_payer() {
+    withdrawal_waits_once_and_reaches_the_payer(TxState::Cancelled);
+}
+
+#[test]
+fn a_withdrawal_of_an_expired_invoice_the_relay_refused_waits_once_and_reaches_the_payer() {
+    withdrawal_waits_once_and_reaches_the_payer(TxState::Expired);
+}
+
+/// Two callers can find the same withdrawal owed, a cancel and a payment that arrives late. The
+/// one that waits already is enough.
+#[test]
+fn a_withdrawal_told_twice_waits_once() {
+    let world = World::new();
+    let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world.invoice_contact(shop_side, "cancelled");
+    world.collect(&world.payer);
+    world.relay.set_post_refusal(Some((
+        "InvalidRequest",
+        "Rate limit exceeded; retry in 12 s.",
+    )));
+    world
+        .block_on(world.issuer.wallet.cancel(issued.tx_id))
+        .unwrap();
+    assert_eq!(waiting_notices(&world, shop_side), 1);
+
+    world
+        .block_on(world.issuer.wallet.notify_withdrawn(issued.tx_id))
+        .unwrap();
+
+    assert_eq!(waiting_notices(&world, shop_side), 1);
+}
+
+/// An invoice whose payment the issuer finalized and posted, with the `posted` for its payer
+/// still waiting for the relay.
+fn posted_notice_waiting() -> (World, ContactId, IssuedInvoice) {
+    let world = World::new();
+    let (shop_side, _) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world.invoice_contact(shop_side, "posted");
+    world.collect(&world.payer);
+    world.pay_contact(&issued);
+    world.relay.set_post_refusal(Some((
+        "InvalidRequest",
+        "Rate limit exceeded; retry in 12 s.",
+    )));
+    world.collect(&world.issuer);
+    assert_eq!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
+    assert_eq!(waiting_notices(&world, shop_side), 1);
+    (world, shop_side, issued)
+}
+
+fn end_invoice(world: &World, issued: &IssuedInvoice, ended: TxState) {
+    world.issuer.write(|repos| {
+        let mut invoice = repos.transaction(issued.tx_id)?.unwrap();
+        invoice.state = ended;
+        repos.update_transaction(issued.tx_id, &invoice)
+    });
+}
+
+/// A waiting `posted` never stands in for an owed `withdrawn`: once the payment was finalized,
+/// the invoice owes its payer no withdrawal, however it ends.
+#[test]
+fn an_invoice_with_a_waiting_posted_notice_owes_no_withdrawal() {
+    for ended in [TxState::Cancelled, TxState::Expired] {
+        let (world, shop_side, issued) = posted_notice_waiting();
+        let waiting = helpers::mail_rows(&world.issuer, shop_side);
+        end_invoice(&world, &issued, ended);
+        let mut payer_events = world.payer.wallet.subscribe();
+
+        world
+            .block_on(world.issuer.wallet.notify_withdrawn(issued.tx_id))
+            .unwrap();
+        assert_eq!(helpers::mail_rows(&world.issuer, shop_side), waiting);
+
+        world.relay.set_post_refusal(None);
+        world.issuer.clock.advance(HOUR);
+        world.collect(&world.issuer);
+        world.collect(&world.payer);
+        assert!(
+            !events(&mut payer_events)
+                .iter()
+                .any(|event| matches!(event, Event::InvoiceWithdrawn(_))),
+            "{ended:?}"
+        );
+    }
+}
+
+/// Only an invoice's withdrawal is still owed once the invoice ended. A `posted` that waits by
+/// then would tell the payer of a payment that is no longer under way.
+#[test]
+fn a_posted_notice_of_an_ended_invoice_is_dropped() {
+    for ended in [TxState::Cancelled, TxState::Expired] {
+        let (world, shop_side, issued) = posted_notice_waiting();
+        end_invoice(&world, &issued, ended);
+
+        world.collect(&world.issuer);
+
+        assert_eq!(waiting_notices(&world, shop_side), 0, "{ended:?}");
+    }
+}
+
+#[test]
+fn an_undelivered_payment_is_posted_only_by_a_resend_which_reaches_the_home_relay() {
     let world = World::new();
     let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
     let issued = world.invoice_contact(shop_side, "x");
@@ -618,23 +967,28 @@ fn the_outbox_retries_reaches_the_home_relay_from_another_relay_and_gets_stuck()
             .unwrap()
             .remove(0)
     };
-    assert_eq!(entry(&world).state, ContactOutboxState::Queued);
+    assert_eq!(entry(&world).state, ContactOutboxState::Stuck);
     assert_eq!(entry(&world).attempts, 1);
     world.relay.set_refusing(false);
-    // Not due yet.
-    let report = world
-        .block_on(
-            world
-                .payer
-                .wallet
-                .contact_book()
-                .contacts_outbox_deliver(&relays(&world.payer)),
-        )
-        .unwrap();
-    assert_eq!(report.delivered, 0);
+    let posts = world.relay.received("PostSlate");
+    // No later run posts it.
+    for later in [Duration::ZERO, Duration::from_secs(31), 24 * HOUR + MINUTE] {
+        world.payer.clock.advance(later);
+        let report = world
+            .block_on(
+                world
+                    .payer
+                    .wallet
+                    .contact_book()
+                    .contacts_outbox_deliver(&relays(&world.payer)),
+            )
+            .unwrap();
+        assert_eq!(report.delivered, 0);
+        world.collect(&world.payer);
+    }
+    assert_eq!(world.relay.received("PostSlate"), posts);
 
-    // The user switched to another relay; the outbox still posts to the home relay.
-    world.payer.clock.advance(Duration::from_secs(31));
+    // The user switched to another relay; the resend still posts to the home relay.
     let mut settings = world::settings();
     settings.endpoint = lepic_epicbox::RelayEndpoint::new(
         Domain::parse("elsewhere.test").unwrap(),
@@ -652,41 +1006,21 @@ fn the_outbox_retries_reaches_the_home_relay_from_another_relay_and_gets_stuck()
         ),
         vec![world.payer.epicbox.settings().endpoint.clone()],
     );
-    let report = world
-        .block_on(
-            world
-                .payer
-                .wallet
-                .contact_book()
-                .contacts_outbox_deliver(&elsewhere),
-        )
-        .unwrap();
-    assert_eq!(report.delivered, 1);
+    let entry_id = entry(&world).id;
+    let resent = world.block_on(
+        world
+            .payer
+            .wallet
+            .contact_book()
+            .contact_outbox_resend(&elsewhere, entry_id),
+    );
+    assert!(resent.is_ok(), "{resent:?}");
+    // One copy for each relay of the list.
+    assert_eq!(world.relay.received("PostSlate"), posts + 2);
+    assert_eq!(entry(&world).state, ContactOutboxState::Delivered);
     world.collect(&world.issuer);
     assert_eq!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
-
-    // Another payment that never gets through is stuck after a day.
-    world.payer.fund(10, world::FUNDING);
-    let issued = world.invoice_contact(shop_side, "y");
-    world.collect(&world.payer);
-    world.relay.set_refusing(true);
-    world.pay_contact(&issued);
-    let mut payer_events = world.payer.wallet.subscribe();
-    world.payer.clock.advance(24 * HOUR + MINUTE);
-    world
-        .block_on(
-            world
-                .payer
-                .wallet
-                .contact_book()
-                .contacts_outbox_deliver(&relays(&world.payer)),
-        )
-        .unwrap();
-    assert!(
-        events(&mut payer_events)
-            .iter()
-            .any(|event| matches!(event, Event::OutboxStuck(_)))
-    );
+    assert_eq!(world.node.pushed_transactions().len(), 1);
 }
 
 #[test]
@@ -1026,8 +1360,8 @@ fn a_decline_for_a_send_under_an_open_recovery_changes_nothing() {
     assert!(declined.is_none(), "nothing is recorded");
 }
 
-/// A paid contact invoice the payer spends back is handed to nobody: its queued answer is not
-/// posted once the relay takes mail again, and "Send again" refuses it.
+/// A paid contact invoice the payer spends back is handed to nobody: its answer is not posted
+/// once the relay takes mail again, and "Send again" refuses it.
 #[test]
 fn a_contact_invoice_payment_spent_back_is_not_delivered() {
     let world = World::new();
@@ -1042,7 +1376,7 @@ fn a_contact_invoice_payment_spent_back_is_not_delivered() {
             .unwrap()
             .remove(0)
     };
-    assert_eq!(entry(&world).state, ContactOutboxState::Queued);
+    assert_eq!(entry(&world).state, ContactOutboxState::Stuck);
 
     let recovery = world
         .block_on(world.payer.wallet.recover(paid.tx_id))
@@ -1077,6 +1411,144 @@ fn a_contact_invoice_payment_spent_back_is_not_delivered() {
     assert_ne!(world.tx_state(&world.issuer, issued.tx_id), TxState::Posted);
     // The node saw the spend back alone.
     assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// Pays a contact invoice whose answer the relay refuses, and sends it again once the relay
+/// takes mail again, `before` blocks ahead of the payment's cutoff. Returns whether the answer
+/// was posted. No outbox run posts it.
+fn refused_payment_sent_again_before_cutoff(before: u64) -> bool {
+    let world = World::new();
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world
+        .try_invoice_contact_with_ttl(shop_side, "late", Some(60))
+        .unwrap();
+    world.collect(&world.payer);
+    world.relay.set_refusing(true);
+    let paid = world.pay_contact(&issued);
+    world.relay.set_refusing(false);
+    let book = world.payer.wallet.contact_book();
+    let entry = || {
+        world
+            .block_on(book.contact_outbox(ben_side))
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(entry().state, ContactOutboxState::Stuck);
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, paid.tx_id, before);
+
+    world.payer.clock.advance(Duration::from_secs(31));
+    let report = world
+        .block_on(book.contacts_outbox_deliver(&relays(&world.payer)))
+        .unwrap();
+
+    assert_eq!(report.delivered, 0);
+    assert_eq!(entry().state, ContactOutboxState::Stuck);
+    let _ = world.block_on(book.contact_outbox_resend(&relays(&world.payer), entry().id));
+    entry().state == ContactOutboxState::Delivered
+}
+
+#[test]
+fn a_refused_contact_invoice_payment_is_not_sent_again_at_its_cutoff() {
+    assert!(!refused_payment_sent_again_before_cutoff(0));
+}
+
+#[test]
+fn a_refused_contact_invoice_payment_is_sent_again_before_its_cutoff() {
+    assert!(refused_payment_sent_again_before_cutoff(1));
+}
+
+/// Pays a contact invoice whose answer the shop's relay takes, and refreshes the payer `before`
+/// blocks ahead of the payment's cutoff. Returns the payer's side of the pairing and the payment.
+fn delivered_payment_before_cutoff(world: &World, before: u64) -> (ContactId, lepic_store::TxId) {
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let issued = world
+        .try_invoice_contact_with_ttl(shop_side, "arrived", Some(60))
+        .unwrap();
+    world.collect(&world.payer);
+    let paid = world.pay_contact(&issued);
+    crate::signed_cutoff::payer_refreshes_before_cutoff(world, paid.tx_id, before);
+    let book = world.payer.wallet.contact_book();
+    let rows = world.block_on(book.contact_outbox(ben_side)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, ContactOutboxState::Delivered);
+    (ben_side, paid.tx_id)
+}
+
+/// Sends the delivered answer of a contact invoice again, seals it to a file and posts it to the
+/// contact, each at the payment's cutoff: every call is refused and tells or changes nothing.
+#[test]
+fn a_delivered_contact_invoice_payment_stays_delivered_at_its_cutoff() {
+    let world = World::new();
+    let (ben_side, _) = delivered_payment_before_cutoff(&world, 0);
+    let book = world.payer.wallet.contact_book();
+    let rows = || world.block_on(book.contact_outbox(ben_side)).unwrap();
+    let stored = rows();
+    let slate_id = stored[0].slate_id;
+    let post = || world.block_on(book.payment_post(slate_id)).unwrap();
+    let posted = post();
+    let mut heard = world.payer.wallet.subscribe();
+
+    let again = world.block_on(book.contact_outbox_resend(&relays(&world.payer), stored[0].id));
+
+    assert!(matches!(again, Err(ContactError::UnknownTransaction)));
+    assert_eq!(rows(), stored);
+    assert_eq!(format!("{:?}", post()), format!("{posted:?}"));
+    assert!(events(&mut heard).is_empty());
+}
+
+#[test]
+fn a_contact_invoice_payment_is_not_sealed_at_its_cutoff() {
+    let world = World::new();
+    let (ben_side, tx_id) = delivered_payment_before_cutoff(&world, 0);
+    let book = world.payer.wallet.contact_book();
+
+    let sealed = world.block_on(book.contact_seal_slate(ben_side, tx_id, None));
+
+    assert!(matches!(sealed, Err(ContactError::UnknownTransaction)));
+    // The payment is as it was, its coin still locked.
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, tx_id, 0);
+}
+
+#[test]
+fn a_contact_invoice_payment_is_not_posted_to_the_contact_at_its_cutoff() {
+    let world = World::new();
+    let (ben_side, tx_id) = delivered_payment_before_cutoff(&world, 0);
+    let book = world.payer.wallet.contact_book();
+    let rows = || world.block_on(book.contact_outbox(ben_side)).unwrap();
+    let stored = rows();
+    let mut heard = world.payer.wallet.subscribe();
+
+    let posted =
+        world.block_on(book.contact_post_slate(&relays(&world.payer), ben_side, tx_id, None));
+
+    assert!(matches!(posted, Err(ContactError::UnknownTransaction)));
+    assert_eq!(rows(), stored);
+    assert!(events(&mut heard).is_empty());
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, tx_id, 0);
+}
+
+#[test]
+fn a_contact_invoice_payment_is_sent_again_and_sealed_before_its_cutoff() {
+    let world = World::new();
+    let (ben_side, tx_id) = delivered_payment_before_cutoff(&world, 1);
+    let book = world.payer.wallet.contact_book();
+    let rows = || world.block_on(book.contact_outbox(ben_side)).unwrap();
+
+    world
+        .block_on(book.contact_outbox_resend(&relays(&world.payer), rows()[0].id))
+        .unwrap();
+    world
+        .block_on(book.contact_seal_slate(ben_side, tx_id, None))
+        .unwrap();
+    world
+        .block_on(book.contact_post_slate(&relays(&world.payer), ben_side, tx_id, None))
+        .unwrap();
+
+    assert!(
+        rows()
+            .iter()
+            .all(|row| row.state == ContactOutboxState::Delivered)
+    );
 }
 
 /// `party` holds nothing of the send `tx_id`: no entry, no output that names it, and no coins
@@ -1165,7 +1637,7 @@ fn a_contact_moving_its_home_relay_moves_our_mailbox_once_applied(
                     .payer
                     .wallet
                     .contact_book()
-                    .contacts_collect(&built_in, lepic_wallet_contacts::CollectTrigger::Open),
+                    .contacts_collect(&built_in, CollectTrigger::Open),
             )
             .unwrap()
     };
@@ -1716,6 +2188,39 @@ fn a_parked_invoice_is_paid_only_while_its_contact_is_trusted() {
     );
 }
 
+/// An invoice is declined once it is deleted, also when the contact cannot be told.
+#[test]
+fn an_invoice_is_declined_though_the_contact_cannot_be_told() {
+    let world = World::new();
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let declined = world.invoice_contact(shop_side, "declined");
+    world.collect(&world.payer);
+    let mut record = world.payer.read(|repos| repos.contact(ben_side)).unwrap();
+    record.own_card = vec![0];
+    world
+        .payer
+        .store()
+        .write(|repos| repos.put_contact(&record))
+        .unwrap();
+    world
+        .block_on(
+            world
+                .payer
+                .wallet
+                .contact_book()
+                .contact_decline_invoice(declined.slate_id),
+        )
+        .unwrap();
+    assert!(
+        world
+            .payer
+            .read(|repos| {
+                repos.pending_invoice(uuid::Uuid::from_bytes(*declined.slate_id.as_bytes()))
+            })
+            .is_none()
+    );
+}
+
 /// Declining one invoice from a contact deletes it and tells the contact with a sealed
 /// `declined`; an invoice that does not wait cannot be declined.
 #[test]
@@ -1962,42 +2467,58 @@ fn a_paid_contact_invoice_raises_invoice_finalized_on_the_issuer() {
     assert_eq!(finalized, vec![(issued.tx_id, issued.slate_id)]);
 }
 
-/// An explicit trigger delivers what the outbox holds at once, whatever its next try, and the
-/// cycle reports what it delivered; the foreground tick keeps the retry waits.
+/// An explicit trigger delivers an invoice the outbox holds at once, whatever its next try, and
+/// the cycle reports what it delivered; the foreground tick keeps the retry waits. No trigger
+/// delivers a payment.
 #[test]
-fn an_explicit_collect_delivers_the_outbox_at_once_and_reports_it() {
+fn an_explicit_collect_delivers_an_invoice_at_once_and_never_a_payment() {
     let world = World::new();
-    let (_, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let (shop_side, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
+    let collect = |party: &Party, trigger| {
+        world
+            .block_on(
+                party
+                    .wallet
+                    .contact_book()
+                    .contacts_collect(&relays(party), trigger),
+            )
+            .unwrap()
+            .delivered
+    };
+    // A failed try puts the entry's next try in the future.
+    let wait = |party: &Party, contact| {
+        let mut entry = helpers::contact_rows(party, contact).remove(0);
+        entry.entry.attempts = 2;
+        entry.entry.next_at = entry.entry.next_at.checked_add(10 * MINUTE).unwrap();
+        party
+            .store()
+            .write(|repos| repos.update_native_outbox(entry.id, &entry.entry))
+            .unwrap();
+    };
+    world.relay.set_refusing(true);
+    world.invoice_contact(shop_side, "x");
+    world.relay.set_refusing(false);
+    wait(&world.issuer, shop_side);
+    assert_eq!(collect(&world.issuer, CollectTrigger::Foreground), 0);
+    assert_eq!(collect(&world.issuer, CollectTrigger::Push), 0);
+    assert_eq!(collect(&world.issuer, CollectTrigger::Open), 1);
+
     let offline = ContactRelays {
         mode: RelayMode::Offline,
         ..relays(&world.payer)
     };
     send_through_mailbox(&world, &offline, ben_side);
-    // A failed try puts the entry's next try in the future.
-    let mut entry = helpers::contact_rows(&world.payer, ben_side).remove(0);
-    entry.entry.attempts = 2;
-    entry.entry.next_at = entry.entry.next_at.checked_add(10 * MINUTE).unwrap();
-    world
-        .payer
-        .store()
-        .write(|repos| repos.update_native_outbox(entry.id, &entry.entry))
-        .unwrap();
-
-    let tick = world
-        .block_on(world.payer.wallet.contact_book().contacts_collect(
-            &relays(&world.payer),
-            lepic_wallet_contacts::CollectTrigger::Foreground,
-        ))
-        .unwrap();
-    assert_eq!(tick.delivered, 0);
-    let push = world
-        .block_on(world.payer.wallet.contact_book().contacts_collect(
-            &relays(&world.payer),
-            lepic_wallet_contacts::CollectTrigger::Push,
-        ))
-        .unwrap();
-    assert_eq!(push.delivered, 0);
-    assert_eq!(world.collect(&world.payer).delivered, 1);
+    wait(&world.payer, ben_side);
+    let posts = world.relay.received("PostSlate");
+    for trigger in [
+        CollectTrigger::Foreground,
+        CollectTrigger::Push,
+        CollectTrigger::Open,
+    ] {
+        assert_eq!(collect(&world.payer, trigger), 0);
+    }
+    assert_eq!(world.collect(&world.payer).delivered, 0);
+    assert_eq!(world.relay.received("PostSlate"), posts);
 }
 
 /// M5: slates exchanged through a contact's mailbox are recorded as over Epicbox on both sides;
@@ -2258,10 +2779,13 @@ fn quiet_contacts_on_many_relays_are_read_on_the_foreground_tick() {
     world.payer.clock.advance(Duration::from_secs(25 * 60 * 60));
     let tick = || {
         world
-            .block_on(world.payer.wallet.contact_book().contacts_collect(
-                &relays(&world.payer),
-                lepic_wallet_contacts::CollectTrigger::Foreground,
-            ))
+            .block_on(
+                world
+                    .payer
+                    .wallet
+                    .contact_book()
+                    .contacts_collect(&relays(&world.payer), CollectTrigger::Foreground),
+            )
             .unwrap()
     };
     // Each contact's current mailbox on its card's relay and on the wallet's relay where those
@@ -2312,11 +2836,11 @@ fn an_answer_counts_only_from_the_contact_the_payment_went_to() {
     assert_eq!(finalized, vec![(ben_side, tx_id)]);
 }
 
-/// A contact's answer that finalizes the payment while the node refuses the push is kept and
-/// retried: the host hears of it at once, and the next collect posts it. The receiver is told
-/// `posted` once, when it is posted, and not at finalize (ADR 0067).
+/// A contact's answer that finalizes the payment while the node refuses the push is settled: the
+/// host hears of it at once, no later collect posts it, and the user's post does, once. The
+/// receiver is told `posted` once, when it is posted, and not at finalize (ADR 0067).
 #[test]
-fn an_answer_finalized_but_not_posted_is_reported_and_posted_on_the_next_collect() {
+fn an_answer_finalized_but_not_posted_is_reported_and_posted_only_when_asked() {
     let world = World::new();
     let (_, ben_side) = world.pair_for_invoices(ContactKind::Exchange);
     let mut payer_events = world.payer.wallet.subscribe();
@@ -2351,6 +2875,14 @@ fn an_answer_finalized_but_not_posted_is_reported_and_posted_on_the_next_collect
 
     world.relay.end_holds();
     world.collect(&world.payer);
+    world.collect(&world.payer);
+    assert!(world.node.pushed_transactions().is_empty());
+    assert_eq!(world.tx_state(&world.payer, tx_id), TxState::Finalized);
+    assert_eq!(notices(), 0);
+
+    world
+        .block_on(world.payer.wallet.post(tx_id, Propagation::Stem))
+        .unwrap();
     assert_eq!(world.node.pushed_transactions().len(), 1);
     assert_ne!(world.tx_state(&world.payer, tx_id), TxState::Finalized);
     world.collect(&world.payer);

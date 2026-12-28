@@ -407,7 +407,7 @@ fn finalizing_the_same_i2_again_returns_the_stored_result_without_posting_again(
 }
 
 /// The push of a finalize is recorded at the tip the finalize read, not at the issuer's last
-/// refresh: a refresh right after it does not take the push for an old one and push again.
+/// refresh: a refresh right after it pushes nothing.
 #[test]
 fn a_refresh_after_a_finalize_past_the_last_refresh_does_not_push_again() {
     let flow = flow(None, request());
@@ -444,7 +444,7 @@ fn another_payment_of_a_finalized_invoice_is_refused() {
 }
 
 #[test]
-fn a_post_the_node_refused_is_retried_by_finalizing_again() {
+fn a_failed_post_is_made_again_by_a_post_and_not_by_finalizing_again() {
     let flow = flow(None, request());
     flow.node
         .fail_next("push_transaction", MockFailure::Unreachable);
@@ -458,7 +458,14 @@ fn a_post_the_node_refused_is_retried_by_finalizing_again() {
     assert_eq!(flow.state(), TxState::Finalized);
     assert!(flow.has_i3());
 
-    flow.issuer.finalize(&flow.i2).unwrap();
+    let again = flow.issuer.finalize(&flow.i2).unwrap();
+    assert!(!again.pushed);
+    assert_eq!(flow.state(), TxState::Finalized);
+    assert!(flow.node.pushed_transactions().is_empty());
+
+    flow.issuer
+        .block_on(flow.issuer.wallet.post(flow.tx_id, Propagation::Stem))
+        .unwrap();
 
     assert_eq!(flow.state(), TxState::Posted);
     assert_eq!(flow.node.pushed_transactions().len(), 1);
@@ -621,7 +628,7 @@ fn finalizing_takes_a_payment_one_block_before_the_margin_before_the_issued_cuto
 }
 
 /// A flow whose invoice was issued with [`MARGIN_TTL`] and finalized at `TIP`, where the node
-/// refused the post.
+/// could not be reached for the post.
 fn finalized_not_posted() -> Flow {
     let flow = flow_issued_with_ttl(None, Some(MARGIN_TTL), request());
     flow.node
@@ -633,28 +640,33 @@ fn finalized_not_posted() -> Flow {
 }
 
 #[test]
-fn a_failed_post_is_retried_until_the_cutoff_inside_the_margin() {
+fn a_failed_post_is_made_again_only_when_asked_until_the_cutoff_inside_the_margin() {
     let flow = finalized_not_posted();
     flow.node
         .update_chain(|chain| chain.tip.height = Height::new(TIP + MARGIN_TTL - 1));
 
-    flow.issuer.finalize(&flow.i2).unwrap();
+    // The payer's answer arriving again posts nothing.
+    let again = flow.issuer.finalize(&flow.i2).unwrap();
+    assert!(!again.pushed);
+    assert_eq!(flow.state(), TxState::Finalized);
+    assert!(flow.node.pushed_transactions().is_empty());
+
+    flow.issuer
+        .block_on(flow.issuer.wallet.post(flow.tx_id, Propagation::Stem))
+        .unwrap();
 
     assert_eq!(flow.state(), TxState::Posted);
     assert_eq!(flow.node.pushed_transactions().len(), 1);
 }
 
 #[test]
-fn a_failed_post_is_not_retried_from_the_cutoff() {
+fn a_failed_post_is_not_made_again_from_the_cutoff() {
     let flow = finalized_not_posted();
     let cutoff = Height::new(TIP + MARGIN_TTL);
     flow.node.update_chain(|chain| chain.tip.height = cutoff);
 
-    let error = flow.issuer.finalize(&flow.i2).unwrap_err();
-    assert!(
-        matches!(error, InvoiceError::Expired { cutoff: at, tip } if at == cutoff && tip == cutoff),
-        "{error:?}"
-    );
+    let again = flow.issuer.finalize(&flow.i2).unwrap();
+    assert!(!again.pushed);
     let error = flow
         .issuer
         .block_on(flow.issuer.wallet.post(flow.tx_id, Propagation::Stem))
@@ -786,6 +798,26 @@ fn an_invoice_is_paid_once() {
         flow.payer.read(|repos| repos.transactions(ACCOUNT)).len(),
         1
     );
+}
+
+#[test]
+fn a_paid_invoice_near_its_ttl_is_still_the_paid_one() {
+    let node = node();
+    let issuer = Party::new(ISSUER_MNEMONIC, &node);
+    issuer.issue(AMOUNT, None).unwrap();
+    let cutoff = TIP + INVOICE_TTL_MARGIN_BLOCKS + 1;
+    let i1 = with_cutoff(&issuer.delivered().unwrap(), cutoff);
+    let payer = payer(&node, FUNDING);
+    let paid = payer.pay(&i1, request()).unwrap();
+
+    for tip in [TIP + 1, cutoff] {
+        node.update_chain(|chain| chain.tip.height = Height::new(tip));
+        let error = payer.pay(&i1, request()).unwrap_err();
+        assert!(
+            matches!(error, InvoiceError::AlreadyPaid { tx_id, .. } if tx_id == paid.tx_id),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]
@@ -1493,7 +1525,9 @@ fn a_refused_push_of_an_invoice_whose_kernel_is_on_chain_is_confirmed() {
         MockFailure::Rejected(lepic_node::RejectionKind::Internal),
     );
 
-    flow.issuer.finalize(&flow.i2).unwrap();
+    flow.issuer
+        .block_on(flow.issuer.wallet.post(flow.tx_id, Propagation::Stem))
+        .unwrap();
 
     assert_eq!(flow.state(), TxState::Confirmed);
     assert!(flow.node.pushed_transactions().is_empty());
@@ -1662,9 +1696,9 @@ fn an_invoice_issued_without_a_ttl_ends_at_the_issuers_default_cutoff() {
 }
 
 /// A payment of an invoice whose I1 carries no TTL, paid without one, keeps the payer's default
-/// TTL as its local cutoff, so a refresh ends it after the margin instead of watching it for ever.
+/// TTL as its local cutoff. A refresh past it leaves the payment open: its payee can still post it.
 #[test]
-fn a_payment_of_an_invoice_without_a_ttl_ends_at_the_payers_default_cutoff() {
+fn a_payment_of_an_invoice_without_a_ttl_stays_open_past_the_payers_default_cutoff() {
     let flow = flow(None, request());
     let payment = transaction(&flow.payer, flow.slate_id, TxDirection::Outgoing);
     let cutoff = TIP + DEFAULT_TTL_BLOCKS;
@@ -1690,8 +1724,8 @@ fn a_payment_of_an_invoice_without_a_ttl_ends_at_the_payers_default_cutoff() {
 
     payer.block_on(payer.wallet.refresh()).unwrap();
 
-    let ended = transaction(&payer, flow.slate_id, TxDirection::Outgoing);
-    assert_eq!(ended.entry.state, TxState::Expired);
+    let held = transaction(&payer, flow.slate_id, TxDirection::Outgoing);
+    assert_eq!(held.entry.state, TxState::Sent);
 }
 
 /// The payer's input of `flow`'s payment, put on chain unspent at height 1.
@@ -1857,8 +1891,7 @@ fn a_posted_invoice_whose_payer_spent_the_inputs_ends_at_a_refresh_and_stays_wat
 }
 
 /// An issued invoice whose post the node never took ends at its cutoff, from which it is no
-/// longer posted, unless the node holds its kernel; it stays watched. The node stays
-/// unreachable, so the refreshes before the cutoff do not post it either.
+/// longer posted, unless the node holds its kernel; it stays watched. No refresh posts it.
 #[test]
 fn a_finalized_invoice_the_node_never_took_expires_at_its_cutoff() {
     let flow = finalized_not_posted();
@@ -1887,7 +1920,7 @@ fn a_finalized_invoice_the_node_never_took_expires_at_its_cutoff() {
     );
     flow.node.update_chain(|chain| chain.pool.push(pooled));
     flow.issuer.block_on(flow.issuer.wallet.refresh()).unwrap();
-    assert_eq!(flow.state(), TxState::Finalized, "kernel in the pool");
+    assert_eq!(flow.state(), TxState::Posted, "kernel in the pool");
 
     flow.node.update_chain(|chain| chain.pool.clear());
     flow.issuer.pass_stem_window();

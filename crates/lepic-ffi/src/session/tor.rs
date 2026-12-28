@@ -745,8 +745,12 @@ impl Session {
                 .send_request_with(amount, minimum_confirmations, message, options)?;
         let onion = onion(to)?;
         let report = self.tor_send_report()?;
-        // The checks the send makes before it stores anything, so a send that cannot be
-        // made reports no `Sending`.
+        // Two of the checks the send makes before it stores anything, so a send under a used
+        // slate id and one the wallet cannot pay report no `Sending`. The used id is named
+        // first: the payment made under it may have taken the coins this one asks for.
+        if let Some(slate_id) = request.slate_id {
+            self.engine.check_slate_id_unused(slate_id).await?;
+        }
         self.engine
             .estimate_fee(request.amount, request.selection_options())
             .await?;
@@ -769,7 +773,10 @@ impl Session {
             .await
             .map_err(send_error)?;
         let slate_id = sent.slate_id.to_string();
-        let posted = self.finalize_sent_reply(TRANSPORT_ID, &slate_id).await?;
+        let posted = self
+            .finalize_sent_reply(TRANSPORT_ID, &slate_id)
+            .await
+            .map_err(|error| error.with_tx(sent.tx_id.0))?;
         Ok(http_sent(&sent, slate_id, posted))
     }
 
@@ -809,7 +816,10 @@ impl Session {
             )
             .await
             .map_err(send_error)?;
-        let posted = self.finalize_sent_reply(TRANSPORT_ID, &slate_id).await?;
+        let posted = self
+            .finalize_sent_reply(TRANSPORT_ID, &slate_id)
+            .await
+            .map_err(|error| error.with_tx(tx_id))?;
         Ok(HttpResentTx {
             tx_id,
             slate_id,

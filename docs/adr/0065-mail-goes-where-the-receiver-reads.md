@@ -113,7 +113,9 @@ again on that mailbox. After a post could not reach a mailbox, the mailbox holds
 leaves it out without connecting, so a dead mailbox adds no connect timeout to every post, and
 owes it a copy for after the hold. The same sealed bytes go to each. The outbox stores the result per mailbox. The entry is posted
 when one mailbox took it, and the mailboxes that did not take it are tried again on the outbox's
-schedule until the message is answered or ends. A route of the form `key@host`, which posts to
+schedule until the message is answered or ends. A message that pays (a send, the signed answer to
+an invoice) goes only to the mailboxes that take it when the user sends it; the others get no
+copy later. A route of the form `key@host`, which posts to
 one mailbox only, is no longer written for native mail.
 
 A cancel (ADR 0060) goes to the mailboxes stored as having taken a copy, and is tried again on the
@@ -156,7 +158,7 @@ runs a private setup with the payee.
 - "No push" is asked again: after 1 minute, doubling to 1 hour. The answer of a mailbox at its
   connection limit and the answer of a mailbox without mux/1 look the same on the wire, so both
   get the same treatment.
-- A mailbox that fails stays in the list. Posts to it are retried by section 3, its session
+- A mailbox that fails stays in the list. Posts to it follow section 3, its session
   reconnects with the backoff it has today, and the other mailboxes carry the mail meanwhile.
   Health orders which 3 mailboxes a post goes to (section 3); the core adds and removes no
   mailbox by itself.
@@ -232,8 +234,9 @@ These bind the hosts that ship a list (the app, the CLI); the core checks none o
 
 ## Tests the implementation needs
 
-- A payment posted to three mailboxes where two refuse: posted at once, the two tried again, and
-  the mailboxes that took it stored.
+- A payment posted to three mailboxes where two refuse: posted at once, the two not tried again,
+  and the mailbox that took it stored. The answer to a payment in the same case: the two are tried
+  again.
 - A payee that reads a copy on mailbox A while A refuses posts: the answer reaches the payer
   through another mailbox both use.
 - A cancel goes to exactly the mailboxes that took a copy, and is tried again after a failure.

@@ -523,7 +523,7 @@ fn spent_output_found_unspent_is_revived_and_locked_while_its_payment_is_open() 
 
     // The scan cancels nothing: the posted payment may still be mined, so its input stays
     // locked to it until a refresh, a cancel or its spend back ends it.
-    assert_eq!(summary.revived, 1);
+    assert_eq!(summary.revived, 0, "the coin is not free");
     let revived = output_by_child(&harness, 3);
     assert_eq!(revived.status, OutputStatus::Locked);
     assert_eq!(revived.mmr_index, original.mmr_index);

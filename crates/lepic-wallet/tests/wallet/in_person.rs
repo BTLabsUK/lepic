@@ -17,6 +17,7 @@ use crate::epicbox_world as world;
 use crate::pairing_helpers as helpers;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use helpers::{
     ACK_GROUP, events, hold_acks, lose_acks_and_reopen, queued_after, relays, wait_gone,
@@ -32,7 +33,7 @@ use lepic_slate::codec::{MediaType, WireSlate};
 use lepic_slate::model::ProofAddress;
 use lepic_slate::stage::Stage;
 use lepic_slate::ur_slate::{BINARY_FRAGMENT_LEN, encode_ur_binary};
-use lepic_store::{MailClass, TxState, WatchRow};
+use lepic_store::{MailClass, OutboxState, TxState, WatchRow};
 use lepic_transport::host_rule::HostClass;
 use lepic_transport::method::Method;
 use lepic_wallet::epicbox_invoice::InvoiceExpiry;
@@ -50,7 +51,7 @@ use lepic_wallet_contacts::{
     RouteEntry, WalletContacts,
 };
 use rand::SeedableRng;
-use world::{ACCOUNT, AMOUNT, FUNDING, Party, TIP, World, pay_request};
+use world::{ACCOUNT, AMOUNT, FUNDING, Party, TIP, World, pay_request, stopped_at_each_write};
 
 /// The selection [`pay_request`] makes.
 fn options() -> SelectionOptions {
@@ -153,6 +154,123 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, ContactError>) -> InPersonRefus
 fn sealed_to(network: Network, code: &[u8], body: Vec<u8>, tagged: bool) -> Vec<u8> {
     let mut rng = rand::rngs::StdRng::seed_from_u64(9);
     sealed_to_code(Network::Floonet, network, code, body, tagged, &mut rng).unwrap()
+}
+
+/// Whether `party` stored a transaction. One it stored has its setting `prefix` and slate id;
+/// one it did not store locked nothing.
+fn stored_with(party: &Party, prefix: &str, stop: usize) -> bool {
+    let stored = party.read(|repos| repos.transactions(ACCOUNT));
+    let Some(tx) = stored.first() else {
+        assert_eq!(party.wallet.balance(ACCOUNT).unwrap().locked, Amount::ZERO);
+        return false;
+    };
+    let key = format!("{prefix}{}", tx.entry.slate_id.unwrap());
+    assert!(
+        party.read(|repos| repos.setting(&key)).is_some(),
+        "write {stop}: the transaction has its {key}"
+    );
+    true
+}
+
+/// Whichever write of paying a code the wallet stops at, the payment is stored with its sealed
+/// answer, which can still be posted, or not at all.
+#[test]
+fn a_code_is_paid_with_its_answer_or_not_at_all() {
+    stopped_at_each_write(
+        || {
+            let world = World::new();
+            let code = world.show(&relays(&world.issuer));
+            (world, code)
+        },
+        |world| &world.payer,
+        |world, code| {
+            let _ = world.block_on(world.payer.wallet.contact_book().in_person_pay(
+                &relays(&world.payer),
+                &code.bytes,
+                pay_request(),
+            ));
+        },
+        |world, code, stop| {
+            let paid = stored_with(&world.payer, "inperson.reply.", stop);
+            if paid {
+                world
+                    .block_on(
+                        world
+                            .payer
+                            .wallet
+                            .contact_book()
+                            .in_person_post(&relays(&world.payer), code.slate_id),
+                    )
+                    .unwrap();
+                assert_eq!(world.collect_with(&world.issuer, &relays(&world.issuer)), 1);
+            }
+            paid
+        },
+    );
+}
+
+/// The same for the codes themselves: a send, whose inputs are locked with it, and an invoice.
+#[test]
+fn a_code_is_stored_with_its_transaction_or_not_at_all() {
+    stopped_at_each_write(
+        || (World::new(), ()),
+        |world| &world.payer,
+        |world, ()| {
+            let _ = world.block_on(
+                world
+                    .payer
+                    .wallet
+                    .contact_book()
+                    .in_person_send(&relays(&world.payer), send_request()),
+            );
+        },
+        |world, (), stop| stored_with(&world.payer, "inperson.code.", stop),
+    );
+    stopped_at_each_write(
+        || (World::new(), ()),
+        |world| &world.issuer,
+        |world, ()| {
+            let _ = world.block_on(
+                world
+                    .issuer
+                    .wallet
+                    .contact_book()
+                    .in_person_invoice(&relays(&world.issuer), request()),
+            );
+        },
+        |world, (), stop| stored_with(&world.issuer, "inperson.code.", stop),
+    );
+}
+
+/// A receive the wallet stopped at before its answer was stored is answered when the code is
+/// read again.
+#[test]
+fn a_send_code_received_without_its_answer_is_answered_when_it_is_read_again() {
+    stopped_at_each_write(
+        || {
+            let world = World::new();
+            let code = world.show_send(&relays(&world.payer));
+            (world, code)
+        },
+        |world| &world.issuer,
+        |world, code| {
+            let _ = world.block_on(world.issuer.wallet.contact_book().in_person_receive(
+                &relays(&world.issuer),
+                &code.bytes,
+                ReceiveRequest::default(),
+            ));
+        },
+        |world, code, stop| {
+            let received = !world
+                .issuer
+                .read(|repos| repos.transactions(ACCOUNT))
+                .is_empty();
+            let again = world.receive_with(&world.issuer, code);
+            assert_eq!(again.slate_id, code.slate_id);
+            assert!(stored_with(&world.issuer, "inperson.reply.", stop));
+            received
+        },
+    );
 }
 
 #[test]
@@ -454,7 +572,7 @@ fn a_paypoint_on_another_relay_is_answered_on_its_own_relay() {
 }
 
 #[test]
-fn a_second_answer_with_the_same_check_code_is_flagged_and_the_payee_picks_one() {
+fn a_second_answer_with_the_same_check_code_is_flagged_and_neither_is_finalized_by_code() {
     let world = World::new();
     let mut issuer_events = world.issuer.wallet.subscribe();
     let code = world.show(&relays(&world.issuer));
@@ -518,12 +636,35 @@ fn a_second_answer_with_the_same_check_code_is_flagged_and_the_payee_picks_one()
         InPersonRefusal::NoAnswer
     );
 
+    // The check code does not tell the two apart: neither is finalized by it.
+    for answer in [1, 2] {
+        assert_eq!(
+            refusal(
+                world.block_on(world.issuer.wallet.contact_book().in_person_finalize(
+                    code.slate_id,
+                    answer,
+                    Propagation::Stem,
+                ))
+            ),
+            InPersonRefusal::SameCode
+        );
+    }
+    assert!(world.node.pushed_transactions().is_empty());
+    let entry = world
+        .issuer
+        .read(|repos| repos.transaction(code.tx_id))
+        .unwrap();
+    assert_eq!(entry.state, TxState::Received);
+
+    // A caller that names the answer by its number still finalizes it, once.
     world
-        .block_on(world.issuer.wallet.contact_book().in_person_finalize(
-            code.slate_id,
-            2,
-            Propagation::Stem,
-        ))
+        .block_on(
+            world
+                .issuer
+                .wallet
+                .contact_book()
+                .in_person_finalize_numbered(code.slate_id, 2, Propagation::Stem),
+        )
         .unwrap();
 
     assert_eq!(world.node.pushed_transactions().len(), 1);
@@ -659,7 +800,7 @@ fn a_wallet_on_this_device_relay_shows_codes_without_a_mailbox() {
 }
 
 #[test]
-fn a_payment_past_the_ttl_frees_its_inputs_at_a_refresh_and_the_code_is_forgotten() {
+fn a_paid_request_stays_locked_past_its_cutoff() {
     let world = World::new();
     let code = world.show(&relays(&world.issuer));
     let paid = world
@@ -669,30 +810,43 @@ fn a_payment_past_the_ttl_frees_its_inputs_at_a_refresh_and_the_code_is_forgotte
             pay_request(),
         ))
         .unwrap();
-    assert!(world.payer.wallet.balance(ACCOUNT).unwrap().locked > Amount::ZERO);
+
+    crate::signed_cutoff::a_paid_invoice_stays_locked_until_recovered(&world, paid.tx_id, true);
+}
+
+#[test]
+fn a_payment_past_the_ttl_keeps_its_inputs_at_a_refresh_and_the_code_is_forgotten() {
+    let world = World::new();
+    let code = world.show(&relays(&world.issuer));
+    let paid = world
+        .block_on(world.payer.wallet.contact_book().in_person_pay(
+            &relays(&world.payer),
+            &code.bytes,
+            pay_request(),
+        ))
+        .unwrap();
+    let locked = world.payer.wallet.balance(ACCOUNT).unwrap().locked;
+    assert!(locked > Amount::ZERO);
 
     let offered_at = code.ttl_cutoff + INVOICE_TTL_MARGIN_BLOCKS;
     world
         .node
         .update_chain(|chain| chain.tip.height = Height::new(offered_at));
-    // The refresh at the payer's release height expires the payment the node never saw and
-    // frees its inputs, so the sweep has nothing left to offer for a cancel.
+    // The node never saw the payment, but its payee can still post it: a refresh keeps it and
+    // its inputs, and the sweep offers it for a recovery.
     world.block_on(world.payer.wallet.refresh()).unwrap();
     let sweep = world
         .block_on(world.payer.wallet.sweep_invoices(InvoiceExpiry::default()))
         .unwrap();
-    assert_eq!(sweep.cancellable, Vec::new());
+    assert_eq!(sweep.cancellable, vec![paid.tx_id]);
 
-    assert_eq!(
-        world.payer.wallet.balance(ACCOUNT).unwrap().locked,
-        Amount::ZERO
-    );
+    assert_eq!(world.payer.wallet.balance(ACCOUNT).unwrap().locked, locked);
     let paid_state = world
         .payer
         .read(|repos| repos.transaction(paid.tx_id))
         .unwrap()
         .state;
-    assert_eq!(paid_state, TxState::Expired);
+    assert_eq!(paid_state, TxState::Sent);
 
     world
         .block_on(world.issuer.wallet.cancel(code.tx_id))
@@ -739,8 +893,7 @@ fn a_failing_lookup_leaves_its_payment_to_the_next_sweep_and_the_others_are_swep
     };
     let (first_cutoff, first) = pay();
     let (second_cutoff, second) = pay();
-    // The confirmed tip is past both release heights. No refresh runs, so neither payment
-    // has been expired before the sweep looks at it.
+    // The confirmed tip is past the margin of both cutoffs.
     let offered_at = first_cutoff.max(second_cutoff) + INVOICE_TTL_MARGIN_BLOCKS;
     world
         .payer
@@ -921,7 +1074,8 @@ fn a_send_code_shown_offline_takes_the_answer_shown_back() {
 }
 
 #[test]
-fn a_second_answer_to_a_send_with_the_same_check_code_is_flagged_and_the_sender_picks_one() {
+fn a_second_answer_to_a_send_with_the_same_check_code_is_flagged_and_neither_is_finalized_by_code()
+{
     let world = World::new();
     let mut payer_events = world.payer.wallet.subscribe();
     let code = world.show_send(&relays(&world.payer));
@@ -976,12 +1130,35 @@ fn a_second_answer_to_a_send_with_the_same_check_code_is_flagged_and_the_sender_
         InPersonRefusal::NoAnswer
     );
 
+    // The check code does not tell the two apart: neither is finalized by it.
+    for answer in [1, 2] {
+        assert_eq!(
+            refusal(
+                world.block_on(world.payer.wallet.contact_book().in_person_finalize(
+                    code.slate_id,
+                    answer,
+                    Propagation::Stem,
+                ))
+            ),
+            InPersonRefusal::SameCode
+        );
+    }
+    assert!(world.node.pushed_transactions().is_empty());
+    let entry = world
+        .payer
+        .read(|repos| repos.transaction(code.tx_id))
+        .unwrap();
+    assert_eq!(entry.state, TxState::Sent);
+
+    // A caller that names the answer by its number still finalizes it, once.
     world
-        .block_on(world.payer.wallet.contact_book().in_person_finalize(
-            code.slate_id,
-            2,
-            Propagation::Stem,
-        ))
+        .block_on(
+            world
+                .payer
+                .wallet
+                .contact_book()
+                .in_person_finalize_numbered(code.slate_id, 2, Propagation::Stem),
+        )
         .unwrap();
     assert_eq!(world.node.pushed_transactions().len(), 1);
     // The other answer can no longer be finalized.
@@ -1166,21 +1343,17 @@ fn an_answer_to_a_payment_that_ended_is_not_posted() {
             pay_request(),
         ))
         .unwrap();
-    // A signed payment is not cancelled; here it ends by its expiry.
+    // A signed payment is neither cancelled nor ended by a refresh; an earlier version stored it
+    // expired at its cutoff.
     assert!(matches!(
         world.block_on(world.payer.wallet.cancel(paid.tx_id)),
         Err(WalletError::NeedsSpendBack(id)) if id == paid.tx_id
     ));
-    world.node.update_chain(|chain| {
-        chain.tip.height = Height::new(code.ttl_cutoff + INVOICE_TTL_MARGIN_BLOCKS);
+    world.payer.write(|repos| {
+        let mut entry = repos.transaction(paid.tx_id)?.unwrap();
+        entry.state = TxState::Expired;
+        repos.update_transaction(paid.tx_id, &entry)
     });
-    world.block_on(world.payer.wallet.refresh()).unwrap();
-    let state = world
-        .payer
-        .read(|repos| repos.transaction(paid.tx_id))
-        .unwrap()
-        .state;
-    assert_eq!(state, TxState::Expired);
 
     assert_eq!(
         refusal(
@@ -1197,9 +1370,129 @@ fn an_answer_to_a_payment_that_ended_is_not_posted() {
     assert_eq!(world.collect_with(&world.issuer, &relays(&world.issuer)), 0);
 }
 
+/// A code paid by a wallet that stopped before it posted the answer: a refresh and an outbox run
+/// post nothing, reading the code again pays nothing twice, and one press posts the payment once.
+#[test]
+fn a_paid_code_never_posted_goes_out_once_when_asked() {
+    let world = World::new();
+    let code = world.show(&relays(&world.issuer));
+    let book = world.payer.wallet.contact_book();
+    let to = relays(&world.payer);
+    let paid = world
+        .block_on(book.in_person_pay(&to, &code.bytes, pay_request()))
+        .unwrap();
+
+    world.payer.clock.advance(Duration::from_secs(31));
+    world.block_on(world.payer.wallet.refresh()).unwrap();
+    crate::epic1_outbox::due_over(&world, &world.payer, &to);
+    assert_eq!(world.relay.received("PostSlate"), 0);
+    let locked = world.payer.wallet.balance(ACCOUNT).unwrap().locked;
+    assert!(locked > Amount::ZERO);
+
+    // The other coins are locked by the payment, so there is no fee to show for a second one.
+    let read = world
+        .block_on(book.in_person_read(&to, options(), &code.bytes))
+        .unwrap();
+    assert_eq!(read.slate_id, paid.slate_id);
+    assert_eq!(read.fee, None);
+    let second = world.block_on(book.in_person_pay(&to, &code.bytes, pay_request()));
+    assert!(
+        matches!(
+            second,
+            Err(ContactError::Invoice(InvoiceError::AlreadyPaid { .. }))
+        ),
+        "{second:?}"
+    );
+    assert_eq!(world.payer.wallet.balance(ACCOUNT).unwrap().locked, locked);
+
+    let posted = world
+        .block_on(book.in_person_post(&to, paid.slate_id))
+        .unwrap();
+    assert_eq!(posted.check_code, paid.check_code);
+    assert_eq!(world.relay.received("PostSlate"), 1);
+    assert_eq!(world.collect_with(&world.issuer, &relays(&world.issuer)), 1);
+    world
+        .block_on(world.issuer.wallet.contact_book().in_person_finalize(
+            code.slate_id,
+            1,
+            Propagation::Stem,
+        ))
+        .unwrap();
+    assert_eq!(world.node.pushed_transactions().len(), 1);
+}
+
+/// A code paid by an app that ended before the post: the answer is stored, and neither a
+/// refresh nor an outbox run posts it. The payer's post does, once.
+#[test]
+fn an_answer_stored_and_never_posted_leaves_only_with_a_post() {
+    let world = World::new();
+    let code = world.show(&relays(&world.issuer));
+    let book = world.payer.wallet.contact_book();
+    let paid = world
+        .block_on(book.in_person_pay(&relays(&world.payer), &code.bytes, pay_request()))
+        .unwrap();
+
+    world.block_on(world.payer.wallet.refresh()).unwrap();
+    world.payer.clock.advance(Duration::from_secs(31));
+    crate::epic1_outbox::due_over(&world, &world.payer, &relays(&world.payer));
+    assert_eq!(world.relay.received("PostSlate"), 0);
+
+    world
+        .block_on(book.in_person_post(&relays(&world.payer), paid.slate_id))
+        .unwrap();
+    crate::epic1_outbox::due_over(&world, &world.payer, &relays(&world.payer));
+    assert_eq!(world.relay.received("PostSlate"), 1);
+}
+
+/// The answer to a paid code that no relay took is posted again when the payer asks, up to the
+/// block before its payment's cutoff, and to nobody from the cutoff on, though the payment stays
+/// open. No outbox run posts it.
+fn refused_answer_posted_again_before_cutoff(before: u64) -> bool {
+    let world = World::new();
+    let code = world.show(&relays(&world.issuer));
+    let book = world.payer.wallet.contact_book();
+    let paid = world
+        .block_on(book.in_person_pay(&relays(&world.payer), &code.bytes, pay_request()))
+        .unwrap();
+    world.relay.set_refusing(true);
+    let _ = world.block_on(book.in_person_post(&relays(&world.payer), paid.slate_id));
+    world.relay.set_refusing(false);
+    let rows = || crate::epic1_outbox::rows(&world.payer, paid.slate_id);
+    assert_eq!(rows().len(), 1);
+    assert_eq!(rows()[0].entry.state, OutboxState::Failed);
+    assert_eq!(rows()[0].entry.cutoff_height, None);
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, paid.tx_id, before);
+    let posts = world.relay.received("PostSlate");
+
+    world.payer.clock.advance(Duration::from_secs(31));
+    crate::epic1_outbox::due_over(&world, &world.payer, &relays(&world.payer));
+
+    assert_eq!(world.relay.received("PostSlate"), posts);
+    assert_eq!(rows()[0].entry.state, OutboxState::Failed);
+    let again = world.block_on(book.in_person_post(&relays(&world.payer), paid.slate_id));
+    let sent = world.relay.received("PostSlate") - posts;
+    if before == 0 {
+        assert_eq!(refusal(again), InPersonRefusal::Ended);
+        assert_eq!(rows().len(), 1);
+    } else {
+        again.unwrap();
+        assert_eq!(sent, 1);
+    }
+    sent > 0
+}
+
+#[test]
+fn a_refused_answer_to_a_code_is_not_posted_again_at_its_cutoff() {
+    assert!(!refused_answer_posted_again_before_cutoff(0));
+}
+
+#[test]
+fn a_refused_answer_to_a_code_is_posted_again_before_its_cutoff() {
+    assert!(refused_answer_posted_again_before_cutoff(1));
+}
+
 /// A paid code the payer spends back is not answered again, even when the node refused the
-/// spend back: the payment stays open with its coins held until it expires or a new recovery
-/// ends it.
+/// spend back: the payment stays open with its coins held until a new recovery ends it.
 #[test]
 fn an_answer_to_a_payment_spent_back_is_not_posted() {
     let world = World::new();

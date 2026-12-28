@@ -631,9 +631,6 @@ async fn engine<H: Host>(service: &Service<'_, H>, event: &EngineEvent) {
         E::AnsweredAgain(again) => {
             payment(s, &slate(again.slate_id), Updated(&["answers"])).await;
         }
-        E::ReplyUndelivered(reply) => {
-            payment(s, &slate(reply.slate_id), Updated(&["delivery"])).await;
-        }
         E::Sync(sync) => progress(s, sync.height.value(), sync.target.value()).await,
         E::Transport(status)
             if status.transport == lepic_epicbox::TRANSPORT_ID
@@ -692,7 +689,7 @@ async fn engine<H: Host>(service: &Service<'_, H>, event: &EngineEvent) {
             s,
             "slate.unmatched",
             &json!({
-                "reason": "unknown_slate",
+                "reason": if unknown.refused { "unknown_slate_refused" } else { "unknown_slate" },
                 "slate_id": slate(unknown.slate_id),
                 "stage": unknown.stage.as_str(),
                 "sender": unknown.sender,

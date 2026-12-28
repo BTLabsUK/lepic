@@ -69,7 +69,7 @@ use zeroize::Zeroizing;
 use crate::api::at_rest::{RetiredPlainStore, StoreAtRest, StoreAtRestState};
 use crate::api::epic1::ListenerSocket;
 use crate::api::error::{WalletError, WalletErrorKind};
-use crate::api::policy::Policy;
+use crate::api::policy::{Policy, approved_slate_id};
 use crate::api::runtime::{ClaimHolder, ClaimedStores, RuntimeInner};
 use crate::api::secret_store::AppSecretStore;
 use crate::api::types::{
@@ -1249,6 +1249,12 @@ impl Session {
     /// can warn, and the send itself refuses.
     async fn slate_size(&self, request: SendRequest) -> Option<PostedSize> {
         let method = self.epicbox_method().ok()?;
+        // Nothing is sent, so neither the id nor the fee the user approved is checked.
+        let request = SendRequest {
+            slate_id: None,
+            max_fee: None,
+            ..request
+        };
         measured_size(self.engine.estimate_slate_size(method, request, None).await)
     }
 
@@ -1298,13 +1304,17 @@ impl Session {
         request: SelfSendRequest,
         minimum_confirmations: u64,
     ) -> Result<SelfSentTx, WalletError> {
+        let slate_id = approved_slate_id(request.slate_id.as_deref())?;
+        let max_fee = request.max_fee.map(Fee::new);
         let request = self.self_send_request(request)?;
         let sent = self
             .engine
-            .send_to_self(
+            .send_to_self_as(
                 self.self_send_options(minimum_confirmations),
                 request,
                 self.engine.push_propagation(),
+                slate_id,
+                max_fee,
             )
             .await?;
         self_sent_tx(&sent)
@@ -1606,7 +1616,7 @@ impl Session {
         if write_response {
             file.export(&received.reply, &Location::File(response_path(path)))
                 .await
-                .map_err(|error| transport_error(&error))?;
+                .map_err(|error| transport_error(&error).with_tx(received.tx_id.0))?;
         }
         received_slate(&received)
     }
@@ -1647,7 +1657,7 @@ impl Session {
         Ok(FinalizedTx {
             tx_id: finalized.tx_id.0,
             slate_id: finalized.slate.id().to_string(),
-            posted: !self.offline,
+            posted: finalized.posted,
         })
     }
 
@@ -2308,6 +2318,7 @@ fn transaction_details(
             generation: listing.generation(),
         }),
         ttl_cutoff_height: details.ttl_cutoff_height.map(Height::value),
+        post_cutoff_height: details.post_cutoff_height.map(Height::value),
         undelivered: details.undelivered,
         messages: details
             .messages
@@ -2458,11 +2469,9 @@ fn delivery_state(state: lepic_store::OutboxState) -> DeliveryState {
     }
 }
 
-/// The view of a transaction's pushes to the node, for the transaction now in `state`. The next
-/// push is given only while the wallet still pushes it, in `Finalized` or `Posted`. The node's
-/// text is passed on as [`node_text`] makes it plain.
+/// The view of a transaction's pushes to the node, for the transaction now in `state`. The
+/// node's text is passed on as [`node_text`] makes it plain.
 fn node_post_view(record: &lepic_store::NodePost, state: TxState) -> NodePostView {
-    let pushing = matches!(state, TxState::Finalized | TxState::Posted);
     NodePostView {
         attempts: record.attempts,
         last_outcome: match record.last_outcome {
@@ -2478,10 +2487,10 @@ fn node_post_view(record: &lepic_store::NodePost, state: TxState) -> NodePostVie
             lepic_wallet::PostAnswer::ChainUnread => NodePostAnswer::ChainUnread,
             lepic_wallet::PostAnswer::Refused => NodePostAnswer::Refused,
             lepic_wallet::PostAnswer::Unreachable => NodePostAnswer::Unreachable,
+            lepic_wallet::PostAnswer::Dropped => NodePostAnswer::Dropped,
         },
         last_error: record.last_error.as_deref().map(node_text),
         last_attempt_at_ms: record.last_at.as_millisecond(),
-        next_attempt_height: pushing.then(|| lepic_wallet::next_attempt_height(record).value()),
         accepted_once: record.accepted_once,
     }
 }
@@ -2665,7 +2674,11 @@ fn invoice_event(event: &Event) -> Option<WalletEvent> {
             slate_id: Some(unknown.slate_id.to_string()),
             sender: Some(unknown.sender.clone()),
             slate_stage: Some(unknown.stage.as_str().to_owned()),
-            ..WalletEvent::of(WalletEventKind::UnknownSlate)
+            ..WalletEvent::of(if unknown.refused {
+                WalletEventKind::UnknownSlateRefused
+            } else {
+                WalletEventKind::UnknownSlate
+            })
         },
         Event::ReceiveSuperseded(superseded) => WalletEvent {
             tx_id: Some(superseded.tx_id.0),
@@ -3409,7 +3422,7 @@ mod tests {
             coinbase: true,
             expired_reason: Some(lepic_wallet::details::ExpiredReason::RejectedByNode),
             cancelled_reason: Some(lepic_wallet::details::CancelledReason::Recovered),
-            post_cutoff_height: None,
+            post_cutoff_height: Some(Height::new(350)),
             relay_cancellable: true,
             recovery: Some(lepic_wallet::details::RecoveryDetails {
                 sent_tx: TxId(14),
@@ -3444,6 +3457,7 @@ mod tests {
                 counterparty: Some(address.to_owned()),
                 receive_listing: None,
                 ttl_cutoff_height: Some(360),
+                post_cutoff_height: Some(350),
                 undelivered: true,
                 messages: vec![SlateMessage {
                     role: crate::api::types::SlateRole::Receiver,
@@ -3609,7 +3623,7 @@ mod tests {
     }
 
     #[test]
-    fn the_post_record_shows_the_node_reason_and_next_attempt() {
+    fn the_post_record_shows_the_node_reason() {
         let at = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
         let record = lepic_store::NodePost {
             tx_id: TxId(3),
@@ -3630,13 +3644,10 @@ mod tests {
                 answer: NodePostAnswer::Refused,
                 last_error: Some("double spend".to_owned()),
                 last_attempt_at_ms: 1_700_000_000_000,
-                // The second refused push waits two blocks.
-                next_attempt_height: Some(102),
                 accepted_once: false,
             }
         );
         let ended = node_post_view(&record, TxState::Expired);
-        assert_eq!(ended.next_attempt_height, None);
         assert_eq!(ended.last_error.as_deref(), Some("double spend"));
         let accepted = node_post_view(
             &lepic_store::NodePost {
@@ -3649,7 +3660,6 @@ mod tests {
         );
         assert_eq!(accepted.last_outcome, NodePostOutcome::Accepted);
         assert!(accepted.accepted_once);
-        assert_eq!(accepted.next_attempt_height, Some(110));
         assert_eq!(accepted.answer, NodePostAnswer::Accepted);
         // A refusal reads by the state it left, an unanswered push by the node's text.
         for (outcome, text, state, answer) in [
@@ -3689,6 +3699,12 @@ mod tests {
                 "node did not answer within the request timeout",
                 TxState::Finalized,
                 NodePostAnswer::Unreachable,
+            ),
+            (
+                "unreachable",
+                "the node does not hold the transaction",
+                TxState::Posted,
+                NodePostAnswer::Dropped,
             ),
         ] {
             let record = lepic_store::NodePost {
@@ -3792,19 +3808,22 @@ mod tests {
     #[test]
     fn an_answer_for_an_unknown_slate_is_its_own_event_with_its_sender() {
         use lepic_wallet::event::{SlateId, UnknownSlate};
+        use lepic_wallet::slate::Stage;
         let slate_id = SlateId::from_bytes([4; 16]);
         let sender = "esWpjSHdScqVnFSkbM8mPEpzAGBWWSFg4Pu3sKHnqCsKgjzU4YD6@relay.example.org";
-        for (stage, text) in [
-            (lepic_wallet::slate::Stage::S2, "S2"),
-            (lepic_wallet::slate::Stage::I2, "I2"),
+        for (stage, text, refused, kind) in [
+            (Stage::S2, "S2", false, WalletEventKind::UnknownSlate),
+            (Stage::I2, "I2", false, WalletEventKind::UnknownSlate),
+            (Stage::S2, "S2", true, WalletEventKind::UnknownSlateRefused),
         ] {
             let event = wallet_event(&Event::UnknownSlate(UnknownSlate {
                 slate_id,
                 stage,
                 sender: sender.to_owned(),
+                refused,
             }))
             .unwrap();
-            assert_eq!(event.kind, WalletEventKind::UnknownSlate);
+            assert_eq!(event.kind, kind);
             assert_eq!(event.slate_id, Some(slate_id.to_string()));
             assert_eq!(event.slate_stage.as_deref(), Some(text));
             assert_eq!(event.sender.as_deref(), Some(sender));

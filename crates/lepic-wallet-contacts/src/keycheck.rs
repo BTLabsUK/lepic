@@ -18,7 +18,7 @@ use lepic_epicbox::{EpicboxAddress, Handled};
 use lepic_node::NodeApi;
 use lepic_store::{
     ContactId, ContactMailbox, ContactRecord, ContactState, Repositories, SealMode, SlateStage,
-    StoreError, WalletStore,
+    StoreError, TxState, WalletStore,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, instrument, warn};
@@ -31,6 +31,7 @@ use super::{ContactError, ContactRelays, LockedRng, new_id, pairing_id_of};
 use crate::ContactBook;
 use lepic_methods::epicbox::relay_network;
 use lepic_wallet::account::parent_key_id;
+use lepic_wallet::contact_link::tx_contact;
 use lepic_wallet::event::{ContactEvent, Event};
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 
@@ -609,7 +610,8 @@ where
     }
 
     /// Ends checks that went unanswered for a day, and removes new pairings folded into an old
-    /// record once nothing for them waits in the outbox.
+    /// record once nothing for them waits in the outbox and no payment on them waits for an
+    /// answer, which only the new pairing's keys open.
     pub(crate) async fn tend_key_checks(&self) -> Result<(), ContactError> {
         let session = self.wallet.session()?;
         let changed = self
@@ -623,6 +625,7 @@ where
                             && crate::outbox::contact_rows(repos, id)?
                                 .iter()
                                 .all(|row| !crate::outbox::waiting(row.entry.state))
+                            && !awaits_answer(repos, id)?
                         {
                             super::pairing::end_pending(repos, pairing_id_of(id))?;
                             drop_contact_invoices(repos, id)?;
@@ -660,6 +663,28 @@ where
         }
         Ok(())
     }
+}
+
+/// Whether a payment sent to, or an invoice issued to, the contact has no answer yet.
+fn awaits_answer(repos: &dyn Repositories, contact: ContactId) -> Result<bool, StoreError> {
+    for state in [TxState::Sent, TxState::Received] {
+        let open = repos.transactions_in_state(state, "", u32::MAX)?;
+        for (tx_id, _) in open.oldest {
+            if tx_contact(repos, tx_id)? != Some(contact) {
+                continue;
+            }
+            // A received payment was answered; an issued invoice is the one that waits.
+            if state == TxState::Sent {
+                return Ok(true);
+            }
+            if let Some(slate_id) = repos.transaction(tx_id)?.and_then(|tx| tx.slate_id)
+                && repos.slate(slate_id, SlateStage::Invoice1)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Y's answer to the key check `check_envelope` over the new pairing `record`, decided and kept

@@ -317,8 +317,8 @@ fn an_answered_send_never_finalized_expires_as_not_mined() {
     );
 }
 
-both_stores!(never_expires_a_send_without_a_ttl_but_expires_a_posted_one_past_it);
-fn never_expires_a_send_without_a_ttl_but_expires_a_posted_one_past_it() {
+both_stores!(never_expires_a_send_without_a_ttl_nor_a_posted_one_past_its_ttl);
+fn never_expires_a_send_without_a_ttl_nor_a_posted_one_past_its_ttl() {
     let (sender, funding) = funded();
     let without_ttl = sender
         .harness
@@ -357,16 +357,16 @@ fn never_expires_a_send_without_a_ttl_but_expires_a_posted_one_past_it() {
     set_tip(&sender, TIP + 50);
     let summary = refresh(&sender);
 
-    assert_eq!(summary.expired_transactions, 1);
+    assert_eq!(summary.expired_transactions, 0);
     assert_eq!(state(&sender, without_ttl.tx_id), TxState::Sent);
-    assert_eq!(state(&sender, posted.tx_id), TxState::Expired);
+    assert_eq!(state(&sender, posted.tx_id), TxState::Posted);
     assert_eq!(
         output(&sender, &funding).unwrap().status,
         OutputStatus::Locked
     );
     assert_eq!(
         output(&sender, &funding_9).unwrap().status,
-        OutputStatus::Unspent
+        OutputStatus::Locked
     );
 }
 

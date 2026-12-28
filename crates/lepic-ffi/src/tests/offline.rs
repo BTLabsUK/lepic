@@ -150,6 +150,17 @@ async fn an_offline_wallet_pays_by_slate_text_without_reaching_the_node_or_relay
     let parts = encode_ur_slate(finished.clone(), 200, None).unwrap();
     let decoded = decode_ur_slate(parts).unwrap();
     assert_eq!(decoded.json.as_deref(), Some(finished.as_str()));
+    // Given out, it is spent back, which takes a node.
+    let details = cold.transaction(s1.tx_id).await.unwrap();
+    assert!(details.needs_spend_back);
+    assert_eq!(
+        kind(cold.cancel_transaction(s1.tx_id).await),
+        WalletErrorKind::Offline
+    );
+    assert_eq!(
+        kind(cold.recover_transaction(s1.tx_id).await),
+        WalletErrorKind::Offline
+    );
 }
 
 #[tokio::test]

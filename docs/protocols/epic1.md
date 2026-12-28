@@ -207,7 +207,7 @@ unless it is in the wallet's mailbox list, on any port; a payer leaves such an e
    of the link. An `http` or `tor` entry is posted to that host and answered in the same
    request. A link without such entries goes to the address's delivery slot on the 3 healthiest
    mailboxes of the payer's list at once ([Delivery](delivery.md#where-mail-goes)). The payment counts as posted when any mailbox takes it; the mailboxes
-   that did not are tried again on the outbox's schedule until the payment is answered or ends.
+   that did not get no copy later.
    A link with `http` or `tor` entries never falls back to the slot.
 
 The payer's wallet checks before it stores anything that the payee can be reached. If the payer's
@@ -229,16 +229,16 @@ A post of the same payment that a mailbox refuses because the payment was cancel
 the answer was taken, ends quietly.
 
 A post to an entry that is not sent, or that the host refuses, moves on to the next entry at once
-with the same bytes. A post that was sent and not answered may have arrived, so the wallet tries
-it again on the same entry and moves on only when the host asks: `lepic epic1 post-next` posts the
-same bytes to the next entry. `epic1_read` returns `http_host`, the host of the link's first `http`
+with the same bytes. A post that was sent and not answered may have arrived, so the wallet stops
+there. No payment is posted later on its own: `lepic epic1 post-next` posts the same bytes to the
+next entry, or, when no entry took the payment, to the last one again. `epic1_read` returns `http_host`, the host of the link's first `http`
 or `tor` entry, or none for a payment through the slot.
 
 `Epic1Paid` lists the posts in `attempts`, one per mailbox a payment to the slot was taken by. `posted` is
 the entry the payment went to. `uncertain` marks a post that may have arrived, in two cases. For a
 payment to the slot, no mailbox of the list took it and at least one gave no answer: that mailbox may
 still hold it. For a payment on the link's entries, the post on an entry failed after it was sent,
-and the next entry may be tried: it is the same payment, so it never pays twice. A second payment to
+and the next entry may be tried with the same payment and id. A second payment to
 an address whose first payment waits for its answer is posted as usual; each payment has its own id.
 
 **Payee.** On collect, the payee:

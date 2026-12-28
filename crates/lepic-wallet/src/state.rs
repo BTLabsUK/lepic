@@ -93,9 +93,10 @@ pub const fn is_allowed(from: TxState, to: TxState) -> bool {
         | (Cancelled, Cancelled)
         | (Expired, Expired) => true,
         (Sent | Received, Finalized | Confirmed | Cancelled | Expired)
-        // A finalized or posted transaction may still be mined after its TTL. Only an invoice
-        // issuer's, which it no longer posts from its cutoff, expires, and its kernel stays
-        // watched.
+        // A finalized or posted transaction may still be mined after its TTL, so a payment of
+        // this wallet does not expire at it. An invoice issuer's, which it no longer posts from
+        // its cutoff, does, and so does a send 60 blocks after a reorganisation took its inputs
+        // (ADR 0071). The kernel stays watched.
         | (Finalized, Posted | Confirmed | Cancelled | Expired)
         | (Posted, Confirmed | Cancelled | Expired) => true,
         _ => false,

@@ -55,16 +55,28 @@ async fn an_invoice_paid_in_person_is_finalized_only_when_its_answer_is_picked()
         .unwrap();
     assert_eq!(reply.slate_id, code.slate_id);
     assert!(reply.armored.starts_with("BEGINEPICTX."));
+    // The stored answer can be shown again; the showing side has none.
+    assert_eq!(
+        payer
+            .in_person_answer(reply.slate_id.clone())
+            .await
+            .unwrap(),
+        reply
+    );
+    assert_eq!(
+        kind(shop.in_person_answer(reply.slate_id.clone()).await),
+        WalletErrorKind::InPersonNotFound
+    );
     assert_eq!(
         kind(payer.in_person_post(reply.slate_id.clone(), Offline).await),
         WalletErrorKind::ContactsOffline
     );
-    // The check code comes with the post, not before it.
     let posted = payer
         .in_person_post(reply.slate_id.clone(), Online)
         .await
         .unwrap();
     assert_eq!(posted.check_code.len(), 4);
+    assert_eq!(posted.check_code, reply.check_code);
     assert!(
         posted
             .check_code
@@ -202,7 +214,10 @@ async fn a_send_received_in_person_takes_the_answer_shown_back() {
         .unwrap();
     assert_eq!(taken.slate_id, code.slate_id);
     assert_eq!(taken.answer, 1);
-    assert_eq!(taken.check_code.len(), 4);
+    // With no post, the answering side has the check code with the answer it shows.
+    assert_eq!(taken.check_code, reply.check_code);
+    let shown = receiver.in_person_answer(reply.slate_id.clone()).await;
+    assert_eq!(shown.unwrap().check_code, taken.check_code);
     assert!(!taken.duplicate);
     assert_eq!(world.chain.pushed_count(), 0);
 

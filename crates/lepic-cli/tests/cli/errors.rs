@@ -674,7 +674,7 @@ fn human_errors_end_with_a_hint_and_json_errors_carry_none() {
     );
     assert_eq!(outcome.code, 11, "{outcome:?}");
     for expected in [
-        "hint: the inputs stay locked",
+        "is stored and stays open",
         "lepic tx resend ",
         "lepic tx cancel ",
     ] {
@@ -704,7 +704,7 @@ fn human_errors_end_with_a_hint_and_json_errors_carry_none() {
         "",
     );
     assert_eq!(outcome.code, 11, "{outcome:?}");
-    for expected in ["hint: the inputs stay locked", "<key>@127.0.0.1:80"] {
+    for expected in ["is stored and stays open", "<key>@127.0.0.1:80"] {
         assert!(outcome.stderr.contains(expected), "{}", outcome.stderr);
     }
 }

@@ -39,6 +39,7 @@ use lepic_wallet::invoice::{InvoiceError, InvoiceField};
 use lepic_wallet::receive::ReceiveError;
 use lepic_wallet::selection::SelectionError;
 use lepic_wallet::send::SendError;
+use lepic_wallet::sign_in::SignInError;
 use lepic_wallet::state::InvalidTransition;
 use lepic_wallet::{AccountError, ConfigError, SecretVaultError, WalletError};
 
@@ -153,7 +154,37 @@ pub fn wallet_errors() -> Vec<WalletError> {
         WalletError::NoValidKey,
     ];
     errors.extend(cancelled_task().map(WalletError::Task));
+    errors.extend(sign_in_errors().into_iter().map(WalletError::SignIn));
     errors
+}
+
+/// Every variant of [`SignInError`].
+fn sign_in_errors() -> Vec<SignInError> {
+    vec![
+        SignInError::BadLink("origin"),
+        SignInError::WrongNetwork {
+            requested: "floonet",
+        },
+        SignInError::Expired,
+        SignInError::ExpiryTooFar,
+        SignInError::NotRelated {
+            origin: "https://b.example".into(),
+            primary: "https://a.example".into(),
+        },
+        SignInError::RelatedUnavailable {
+            primary: "https://a.example".into(),
+            reason: "timeout".into(),
+        },
+        SignInError::RelatedMalformed {
+            primary: "https://a.example".into(),
+            reason: "not json",
+        },
+        SignInError::SiteRefused { status: 403 },
+        SignInError::SiteUnreachable {
+            reason: "timeout".into(),
+        },
+        SignInError::Signing,
+    ]
 }
 
 /// Every variant of [`SendError`].
@@ -199,12 +230,20 @@ pub fn send_errors() -> Vec<SendError> {
         },
         SendError::Undelivered {
             tx_id: TX,
+            signed: false,
             slate_id: SLATE,
             source: transport(),
+        },
+        SendError::Interrupted {
+            tx_id: TX,
+            slate_id: SLATE,
+            signed: false,
+            source: WalletError::Locked,
         },
         SendError::CancelledOnRelay {
             tx_id: TX,
             slate_id: SLATE,
+            signed: false,
         },
         SendError::SlateTooLarge {
             bytes: 131_072,
@@ -311,6 +350,7 @@ pub fn finalize_errors() -> Vec<FinalizeError> {
         FinalizeError::StoredSlate(DecodeError::UnknownFormat),
         FinalizeError::MissingContext { slate_id: SLATE },
         FinalizeError::MalformedContext,
+        FinalizeError::Carried(Box::new(std::fmt::Error)),
         FinalizeError::Node(node()),
         FinalizeError::UnexpectedAnswerer { tx_id: TX },
         FinalizeError::NotPostable {
@@ -337,6 +377,7 @@ pub fn finalize_errors() -> Vec<FinalizeError> {
         },
         FinalizeError::InputsReorged {
             tx_id: TX,
+            needs_spend_back: false,
             source: node(),
         },
     ]
@@ -372,6 +413,11 @@ pub fn invoice_errors() -> Vec<InvoiceError> {
             slate_id: SLATE,
             tx_id: TX,
         },
+        InvoiceError::FeeAboveMaximum {
+            fee: Fee::new(800_000),
+            max_fee: Fee::new(700_000),
+        },
+        InvoiceError::Carried(Box::new(std::fmt::Error)),
         InvoiceError::Expired {
             cutoff: Height::new(1),
             tip: Height::new(2),
@@ -457,6 +503,7 @@ pub fn invoice_errors() -> Vec<InvoiceError> {
         },
         InvoiceError::InputsReorged {
             tx_id: TX,
+            needs_spend_back: false,
             source: node(),
         },
         InvoiceError::NotParked { slate_id: SLATE },
@@ -535,6 +582,7 @@ pub fn in_person_refusals() -> Vec<InPersonRefusal> {
         R::AnswerToCode,
         R::DirectRoute,
         R::RepeatDiffers,
+        R::SameCode,
     ]
 }
 
@@ -579,6 +627,7 @@ pub fn contact_errors() -> Vec<ContactError> {
             cause: Box::new(ContactError::Offline),
             cancel: WalletError::Locked,
         },
+        ContactError::NotWritten(transport()),
         ContactError::TooLarge { max: 1 },
         ContactError::StoredData(Decode::Damaged),
         ContactError::KeyCheckRefused,
@@ -715,6 +764,12 @@ mod tests {
             "WalletError",
             &wallet_errors(),
             "",
+        );
+        covers(
+            "../lepic-wallet/src/sign_in.rs",
+            "SignInError",
+            &wallet_errors(),
+            "SignIn(",
         );
         covers(
             "../lepic-wallet/src/send.rs",

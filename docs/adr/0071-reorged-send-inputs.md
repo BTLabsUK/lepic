@@ -38,9 +38,9 @@ false.
   confirmation recheck); the reward's own `expired` (`orphaned`) stays as ADR 0070 has it.
 - A post or push refused for reorged inputs keeps the send. `finalize` and `post` return
   `FinalizeError::InputsReorged`, `pay_invoice` returns `InvoiceError::InputsReorged`; the
-  transaction stays finalized or posted, its coins held. A refresh pushes it again with the usual
-  backoff, and the push goes through once the maker is mined again. A recovery leaves such a
-  send unchanged.
+  transaction stays finalized or posted, its coins held. The wallet does not push it again by
+  itself; a push the user asks for goes through once the maker is mined again. A recovery leaves
+  such a send unchanged.
 - A refresh keeps a posted send whose inputs are reorged and logs `inputs reorged, waiting`
   (`warn`, fields `tx_id` and `inputs`). It no longer marks a coin of an open send spent while the
   maker is off chain.
@@ -50,12 +50,12 @@ false.
 - The wait is bounded: `REORG_WAIT_BLOCKS` = 60 blocks from the tip at which the wallet first
   saw the send waiting. A send still waiting at that tip ends `expired`; its coins go back to
   their makers (a reward's coin to the reward, in the state ADR 0070's orphan rule gives it),
-  and the refresh logs `inputs reorged, expired` (`warn`, fields `tx_id` and `inputs`). The post cutoff still
-  ends the send earlier if it comes first. Either way a send that carries the mark ends with
+  and the refresh logs `inputs reorged, expired` (`warn`, fields `tx_id` and `inputs`). The
+  cutoff ends only an unanswered send earlier. Either way a send that carries the mark ends with
   the reason `InputsReorged`, which wins over `RejectedByNode`; the serve API names it
   `expired_inputs_reorged`. The bound: Epic blocks come every 60 seconds; ADR 0070 expects
   a reorganisation to stay within 10 blocks of the tip (`REORG_WINDOW`), so 60 blocks is six
-  times that; the maker comes back as soon as any node or the payer's wallet posts it again;
+  times that; the maker comes back as soon as any node or wallet posts it again;
   about an hour caps how long the send's other inputs stay held.
 - The marks live under settings keys, so the store schema stays: `send.inputs_reorged.<slate
   id>` holds the tip of first sight, `tx.reopened.<slate id>` the tip at which a refresh
@@ -74,11 +74,11 @@ false.
 ## Consequences
 
 - A send that spends the change of a reorged transaction goes through once that transaction is
-  mined again, with no action from the user.
-- A send stays open while its maker is off chain, for at most 60 blocks or until its post
-  cutoff. It ends by confirmation, by the owner's cancel, by the spent-elsewhere rule once the
-  maker's kernel is back and the coin is still gone, or `expired` with `InputsReorged` once the
-  wait runs out. A maker that is never mined again gets its coin back, unconfirmed.
+  mined again and the host posts it again.
+- A send stays open while its maker is off chain, for at most 60 blocks, an unanswered one also
+  no longer than its cutoff. It ends by confirmation, by the owner's cancel, by the
+  spent-elsewhere rule once the maker's kernel is back and the coin is still gone, or `expired`
+  with `InputsReorged` once the wait runs out. A maker that is never mined again gets its coin back, unconfirmed.
 - Each refused push or refresh check of a send with a missing input costs a kernel lookup per
   missing input whose maker is held confirmed.
 - A coin spent by a send that was later cancelled is not followed; the maker's own

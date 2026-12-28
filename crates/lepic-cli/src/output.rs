@@ -365,16 +365,13 @@ pub struct SendReport {
     /// The send was made before under the same `--slate-id`; this run sent nothing.
     pub repeated: bool,
     /// Whether a delivery attempt got the slate to the other party. `false` for a repeat that
-    /// was never delivered, and for a send to a contact that no mailbox took yet: the outbox
-    /// posts it again, and `tx resend` or `tx cancel` ends it.
+    /// was never delivered, and for a send to a contact that no mailbox confirmed: only
+    /// `contact send-slate` sends that one again, and `tx cancel` ends it.
     pub delivered: bool,
     /// Why the last post did not go, with the mailbox and its words when one refused. Only an
     /// undelivered send has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// When the outbox posts an undelivered send next.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_attempt_at: Option<String>,
     /// How the slate went: `legacy` JSON, the one format this wallet writes. Null for a repeat,
     /// which sent nothing.
     pub format: Option<&'static str>,
@@ -424,6 +421,8 @@ pub struct FinalizeReport {
     pub tx_id: u32,
     pub slate_id: String,
     pub state: String,
+    /// Whether the node has it, as far as the wallet knows.
+    pub posted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,7 +436,7 @@ pub struct PostReport {
     pub height: Option<u64>,
 }
 
-/// A recovery the node took, already held or could not be reached for, or a send another
+/// A recovery the node took, already held or did not confirm, or a send another
 /// wallet on the phrase spent an input of; a failed recovery is an error.
 #[derive(Debug, Serialize)]
 pub struct RecoverReport {
@@ -450,7 +449,7 @@ pub struct RecoverReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_tx_id: Option<u32>,
     /// When `recovering`: `posted`, `confirming` when the node already holds it, or
-    /// `uncertain` when the node could not be reached.
+    /// `uncertain` when the node did not confirm that it took it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
@@ -578,13 +577,13 @@ pub struct TxReport {
 pub struct TxDeliveryReport {
     /// Always `true`: the report exists only for a send nothing took yet.
     pub undelivered: bool,
-    /// No route took the send in the time the outbox allows before it marks one. A mark
-    /// only: the outbox tries on, and `tx cancel` ends the send.
+    /// The payment did not go out, and only the user sends it again or ends it with
+    /// `tx cancel`; or no route took an answer in the time the outbox allows, and it tries on.
     pub stuck: bool,
-    /// When the send is, or will be, marked stuck.
+    /// When it is, or will be, marked stuck.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stuck_at: Option<String>,
-    /// When the outbox posts it next.
+    /// When the outbox posts an answer next. A payment of this wallet has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<String>,
     /// The posts made, over every route.
@@ -674,6 +673,12 @@ pub struct InvoicePayReport {
     /// The reply to give the issuer, who finalizes it; only for an invoice slate file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_file: Option<String>,
+    /// Whether a mailbox of the contact confirmed the payment; only for a contact's invoice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
+    /// Why no mailbox confirmed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -724,8 +729,8 @@ pub struct ExpiredReport {
     pub deleted: Vec<String>,
     /// Invoices this wallet issued and cancelled unpaid.
     pub cancelled: Vec<u32>,
-    /// Payments of invoices that were not posted within their TTL; `tx cancel` gives up on
-    /// them.
+    /// Payments of invoices that were not posted within their TTL; `tx recover` takes their
+    /// coins back.
     pub cancellable: Vec<u32>,
 }
 
@@ -807,7 +812,7 @@ pub struct InPersonRouteReport {
     pub value: String,
 }
 
-/// An answer to a scanned code, from `in-person pay`.
+/// An answer to a scanned code, from `in-person pay`, `receive` and `answer`.
 #[derive(Debug, Serialize)]
 pub struct InPersonPaidReport {
     pub tx_id: u32,
@@ -817,6 +822,10 @@ pub struct InPersonPaidReport {
     pub envelope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// The check code the other screen shows for this answer, from `in-person answer`: to show
+    /// once the other side has the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_code: Option<String>,
     pub mailbox: Option<InPersonHostReport>,
     /// The domain the paid code is signed for, from `in-person pay`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -954,8 +963,8 @@ pub struct ContactCollectReport {
     pub unreachable: Vec<String>,
     /// The mailboxes of `unreachable` that answered without mux/1: not down, just not read.
     pub no_mux: Vec<String>,
-    /// Sends no mailbox took for longer than the outbox allows before it marks one. The
-    /// outbox keeps trying; `tx cancel` ends one.
+    /// Sends no mailbox is known to have taken. The wallet does not send them again by itself:
+    /// `contact send-slate` does, and `tx cancel` ends one.
     pub stuck: Vec<StuckSendReport>,
     /// The posts of this run that a mailbox refused, one per post, with the mailbox's words and
     /// the wait it asked for.
@@ -974,7 +983,7 @@ pub struct MailboxRefusalReport {
     /// The wait the mailbox asked for before the next post, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
-    /// The refusal passes: the outbox posts again after the wait. Any other refusal is final.
+    /// The refusal passes: a post after the wait may be taken. Any other refusal is final.
     pub retryable: bool,
     /// The refusal as one line: "mailbox X refused the post: <reason>, retry in N s".
     pub text: String,
@@ -1067,8 +1076,8 @@ pub struct ContactRemoveReport {
 
 #[derive(Debug, Serialize)]
 pub struct ContactSlateReport {
-    /// `sealed`, `sent`, `plain`, `received`, `paid`, `finalized`, or `invoice` (an I1 shown,
-    /// not paid: pass its amount to pay it).
+    /// `sealed`, `sent`, `not_delivered` (no mailbox confirmed it), `plain`, `received`, `paid`,
+    /// `finalized`, `posted`, or `invoice` (an I1 shown, not paid: pass its amount to pay it).
     pub action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact_id: Option<String>,
@@ -1086,6 +1095,9 @@ pub struct ContactSlateReport {
     /// The slate or the answer, when no file was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Why no mailbox confirmed it, for `not_delivered`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1565,10 +1577,12 @@ struct ErrorBody<'a> {
 fn write_contact_slate(out: &mut Vec<u8>, r: &ContactSlateReport) -> std::io::Result<()> {
     let what = match r.action {
         "sealed" => "Sealed",
-        "sent" => "Queued for the contact's mailbox:",
+        "sent" => "Sent to the contact's mailbox:",
+        "not_delivered" => "No mailbox of the contact confirmed",
         "received" => "Received",
         "paid" => "Paid",
-        "finalized" => "Finalized and posted",
+        "finalized" => "Finalized, not posted,",
+        "posted" => "Finalized and posted",
         _ => "An invoice, not paid:",
     };
     let stage = r.stage.unwrap_or("slate");
@@ -1588,6 +1602,12 @@ fn write_contact_slate(out: &mut Vec<u8>, r: &ContactSlateReport) -> std::io::Re
             out,
             "Pay it with `--amount <AMOUNT>` once the amount is right."
         )?;
+    }
+    if r.action == "not_delivered" {
+        if let Some(reason) = &r.reason {
+            writeln!(out, "Reason: {reason}.")?;
+        }
+        writeln!(out, "Run the same command to send it again.")?;
     }
     if let Some(file) = &r.file {
         writeln!(out, "Written to {file}.")?;
@@ -1806,8 +1826,8 @@ fn write_expired(out: &mut Vec<u8>, expired: Option<&ExpiredReport>) -> std::io:
     for tx_id in &expired.cancellable {
         writeln!(
             out,
-            "Transaction {tx_id} paid an invoice that was not posted in time; `lepic tx cancel \
-             {tx_id}` gives up on it."
+            "Transaction {tx_id} paid an invoice that was not posted in time; `lepic tx recover \
+             {tx_id}` takes its coins back."
         )?;
     }
     Ok(())
@@ -2073,9 +2093,17 @@ fn write_transaction_human(out: &mut Vec<u8>, report: &Report) -> std::io::Resul
     match report {
         Report::Send(r) if r.repeated && !r.delivered => writeln!(
             out,
-            "Transaction {} was made before under slate {} and is {}; nothing was sent now. It \
-             is not delivered yet: run `lepic tx resend {}`.",
-            r.tx_id, r.slate_id, r.state, r.tx_id
+            "Transaction {} was made before under slate {} and is {}; nothing was sent now. No \
+             confirmation of its delivery yet: run `lepic {} {}`.",
+            r.tx_id,
+            r.slate_id,
+            r.state,
+            if r.transport == "contact" {
+                "contact send-slate CONTACT"
+            } else {
+                "tx resend"
+            },
+            r.tx_id
         ),
         Report::Send(r) if r.repeated => writeln!(
             out,
@@ -2085,19 +2113,17 @@ fn write_transaction_human(out: &mut Vec<u8>, report: &Report) -> std::io::Resul
         Report::Send(r) if !r.delivered => {
             writeln!(
                 out,
-                "Transaction {} is stored for {} EPIC (fee {}) to {}, but no mailbox took it \
-                 yet.\nSlate {}.",
+                "Transaction {} is stored for {} EPIC (fee {}) to {}, but no mailbox \
+                 confirmed it.\nSlate {}.",
                 r.tx_id, r.amount, r.fee, r.destination, r.slate_id
             )?;
             if let Some(reason) = &r.reason {
                 writeln!(out, "Last attempt: {reason}")?;
             }
-            if let Some(next) = &r.next_attempt_at {
-                writeln!(out, "The outbox posts it again at {next}.")?;
-            }
             writeln!(
                 out,
-                "To drop it instead, run `lepic tx cancel {}`.",
+                "The wallet does not send it again by itself. `lepic contact send-slate CONTACT \
+                 {0}` sends it again, `lepic tx cancel {0}` drops it.",
                 r.tx_id
             )
         }
@@ -2131,6 +2157,12 @@ fn write_transaction_human(out: &mut Vec<u8>, report: &Report) -> std::io::Resul
             out,
             "Transaction {} receives {} EPIC. Return {} to the sender.\nSlate {}.",
             r.tx_id, r.amount, r.reply_file, r.slate_id
+        ),
+        Report::Finalize(r) if !r.posted => writeln!(
+            out,
+            "Transaction {0} is finalized, but not known to be at the node. `lepic tx post {0}` \
+             posts it again.\nSlate {1}.",
+            r.tx_id, r.slate_id
         ),
         Report::Finalize(r) => writeln!(
             out,
@@ -2183,7 +2215,6 @@ fn write_outputs(out: &mut Vec<u8>, r: &OutputsReport) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The transaction list of an account, one row per transaction.
 /// `tx recover`: the recovery as its push left it, or the send another wallet spent.
 fn write_recover(out: &mut Vec<u8>, r: &RecoverReport) -> std::io::Result<()> {
     let Some(recovery_tx_id) = r.recovery_tx_id else {
@@ -2198,8 +2229,8 @@ fn write_recover(out: &mut Vec<u8>, r: &RecoverReport) -> std::io::Result<()> {
         Some(state) if state == recovery_state_name(RecoveryState::Uncertain) => writeln!(
             out,
             "The recovery of transaction {} is stored as transaction {recovery_tx_id}; the node \
-             could not be reached, and each refresh posts it again.",
-            r.tx_id
+             did not confirm that it took it. `lepic tx recover {}` posts it again.",
+            r.tx_id, r.tx_id
         ),
         Some(state) if state == recovery_state_name(RecoveryState::Confirming) => writeln!(
             out,
@@ -2436,13 +2467,17 @@ fn write_delivery(
     if delivery.stuck {
         writeln!(
             out,
-            "{label:<12} stuck: no mailbox took it in a long time; the outbox keeps trying, or \
-             drop it with `lepic tx cancel {tx_id}`"
+            "{label:<12} no confirmation{}; `lepic tx cancel {tx_id}` drops it",
+            if delivery.next_attempt_at.is_some() {
+                " in a long time"
+            } else {
+                ", and the wallet does not send it again by itself"
+            }
         )?;
     } else {
         writeln!(
             out,
-            "{label:<12} not delivered yet, {} attempts",
+            "{label:<12} not confirmed yet, {} attempts",
             delivery.attempts
         )?;
     }
@@ -2495,6 +2530,21 @@ fn write_invoice_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<()
                 "Transaction {} pays {} EPIC (fee {}). Return {reply} to the issuer.\nSlate {}.",
                 r.tx_id, r.amount, r.fee, r.slate_id
             ),
+            None if r.delivered == Some(false) => {
+                writeln!(
+                    out,
+                    "Transaction {} pays {} EPIC (fee {}); no mailbox confirmed the payment.",
+                    r.tx_id, r.amount, r.fee
+                )?;
+                if let Some(reason) = &r.reason {
+                    writeln!(out, "Reason: {reason}.")?;
+                }
+                writeln!(
+                    out,
+                    "Send it again with `lepic contact send-slate {} {}`.\nSlate {}.",
+                    r.destination, r.tx_id, r.slate_id
+                )
+            }
             None => writeln!(
                 out,
                 "Transaction {} pays {} EPIC (fee {}); the payment went by {} to {}.\nSlate {}.",
@@ -2665,17 +2715,14 @@ fn write_pairing_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<()
                 )?;
             }
             for stuck in &r.stuck {
-                write!(
-                    out,
-                    "Transaction {} is stuck: no mailbox took it in a long time.",
-                    stuck.tx_id
-                )?;
+                write!(out, "No mailbox confirmed transaction {}.", stuck.tx_id)?;
                 if let Some(reason) = &stuck.reason {
                     write!(out, " Last attempt: {reason}.")?;
                 }
                 writeln!(
                     out,
-                    " The outbox keeps trying; drop it with `lepic tx cancel {}`.",
+                    " `lepic contact send-slate CONTACT {0}` sends it again, `lepic tx cancel {0}` \
+                     drops it.",
                     stuck.tx_id
                 )?;
             }
@@ -2686,7 +2733,7 @@ fn write_pairing_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<()
                     refused.slate_id,
                     refused.refusal.text,
                     if refused.refusal.retryable {
-                        "; the outbox posts it again"
+                        "; it can be tried again"
                     } else {
                         ""
                     }
@@ -2821,7 +2868,14 @@ fn write_in_person_human(out: &mut Vec<u8>, report: &Report) -> std::io::Result<
             if let Some(domain) = &r.domain {
                 write_in_person_domain(out, domain)?;
             }
-            writeln!(out, "Transaction {}.", r.tx_id)
+            writeln!(out, "Transaction {}.", r.tx_id)?;
+            let Some(code) = &r.check_code else {
+                return Ok(());
+            };
+            writeln!(
+                out,
+                "Check code {code}: show it only once the other side has the answer."
+            )
         }
         Report::InPersonPost(r) => write_in_person_post(out, r),
         Report::InPersonTaken(r) if r.duplicate => writeln!(
@@ -3106,6 +3160,44 @@ mod tests {
 
     fn text(value: &str) -> String {
         value.to_owned()
+    }
+
+    #[test]
+    fn a_finalized_payment_not_known_to_be_at_the_node_is_not_said_posted() {
+        let shown = |posted| {
+            let report = Report::Finalize(FinalizeReport {
+                tx_id: 4,
+                slate_id: text("s"),
+                state: text("posted"),
+                posted,
+            });
+            render(&report, OutputFormat::Human)
+        };
+
+        assert!(shown(false).contains("not known to be at the node"));
+        assert!(!shown(false).contains("posted"));
+        assert!(!shown(true).contains("not known"));
+    }
+
+    #[test]
+    fn an_unconfirmed_delivery_is_not_said_undelivered() {
+        let report = Report::ContactSlate(ContactSlateReport {
+            action: "not_delivered",
+            contact_id: Some(text("c")),
+            tx_id: Some(1),
+            slate_id: Some(text("s")),
+            stage: Some("S1"),
+            amount: None,
+            file: None,
+            text: None,
+            reason: Some(text("no answer")),
+        });
+
+        assert_eq!(
+            render(&report, OutputFormat::Human).as_str(),
+            "No mailbox of the contact confirmed S1, transaction 1, contact c.\n\
+             Reason: no answer.\nRun the same command to send it again.\n"
+        );
     }
 
     #[test]
@@ -3431,7 +3523,6 @@ mod tests {
                     repeated: false,
                     delivered: true,
                     reason: None,
-                    next_attempt_at: None,
                     format: Some("legacy"),
                     slate_bytes: None,
                     slate_limit: None,
@@ -3473,8 +3564,9 @@ mod tests {
                     tx_id: 1,
                     slate_id: text("s"),
                     state: text("posted"),
+                    posted: true,
                 }),
-                vec!["slate_id", "state", "tx_id"],
+                vec!["posted", "slate_id", "state", "tx_id"],
             ),
             (
                 Report::Post(PostReport {
@@ -3604,6 +3696,8 @@ mod tests {
                     transport: text("file"),
                     destination: text("f"),
                     reply_file: Some(text("f")),
+                    delivered: None,
+                    reason: None,
                 }),
                 vec![
                     "amount",
@@ -3624,6 +3718,8 @@ mod tests {
                     transport: text("epicbox"),
                     destination: text("a"),
                     reply_file: None,
+                    delivered: None,
+                    reason: None,
                 }),
                 vec![
                     "amount",
@@ -3912,6 +4008,7 @@ mod tests {
                     amount: Some(text("1")),
                     file: Some(text("f")),
                     text: None,
+                    reason: None,
                 }),
                 vec![
                     "action",
@@ -4253,8 +4350,8 @@ mod tests {
         );
         assert_eq!(
             recover("uncertain"),
-            "The recovery of transaction 3 is stored as transaction 8; the node could not be \
-             reached, and each refresh posts it again.\n"
+            "The recovery of transaction 3 is stored as transaction 8; the node did not confirm \
+             that it took it. `lepic tx recover 3` posts it again.\n"
         );
         assert_eq!(
             recover("confirming"),
@@ -4496,7 +4593,7 @@ mod tests {
         assert!(
             swept.contains("\nDeleted 1 parked invoices")
                 && swept.contains("\nTransaction 4 cancelled;")
-                && swept.contains("`lepic tx cancel 7` gives up on it.\n"),
+                && swept.contains("`lepic tx recover 7` takes its coins back.\n"),
             "{swept}"
         );
         assert!(
@@ -4518,7 +4615,10 @@ mod tests {
             .map(String::as_str)
             .collect();
         inner.sort_unstable();
-        assert_eq!(inner, ["causes", "exit_code", "kind", "message"]);
+        assert_eq!(
+            inner,
+            ["causes", "exit_code", "kind", "message", "recovery"]
+        );
         assert_eq!(value["error"]["kind"], "interrupted");
         assert_eq!(value["error"]["exit_code"], 12);
     }
@@ -4626,7 +4726,7 @@ mod refusal_tests {
     }
 
     #[test]
-    fn a_collect_lists_each_refused_post_and_says_when_it_goes_again() {
+    fn a_collect_lists_each_refused_post_and_says_when_it_may_go_again() {
         let collect = |retryable| {
             let mut report = ContactCollectReport {
                 mailboxes: 0,
@@ -4660,9 +4760,9 @@ mod refusal_tests {
         write_human(&mut out, &Report::ContactCollect(collect(true))).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("retry in 12 s"), "{out}");
-        assert!(out.contains("posts it again"), "{out}");
+        assert!(out.contains("it can be tried again"), "{out}");
         let mut out = Vec::new();
         write_human(&mut out, &Report::ContactCollect(collect(false))).unwrap();
-        assert!(!String::from_utf8(out).unwrap().contains("posts it again"));
+        assert!(!String::from_utf8(out).unwrap().contains("tried again"));
     }
 }

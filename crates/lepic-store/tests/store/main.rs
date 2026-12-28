@@ -16,6 +16,7 @@
 mod support;
 
 mod encrypted;
+mod file;
 mod legacy;
 mod sqlite;
 mod suite;

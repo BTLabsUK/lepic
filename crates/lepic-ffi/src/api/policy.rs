@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use std::num::NonZeroUsize;
 
-use lepic_primitives::amount::Amount;
+use lepic_primitives::amount::{Amount, Fee};
 use lepic_wallet::DEFAULT_TTL_BLOCKS;
 use lepic_wallet::WalletPolicy;
 use lepic_wallet::epicbox_invoice::{DEFAULT_INVOICE_EXPIRY, InvoiceExpiry};
+use lepic_wallet::event::SlateId;
 use lepic_wallet::invoice::{
     INVOICE_TTL_BLOCKS, MAX_INVOICE_TTL_LEAD_BLOCKS, MAX_INVOICE_TTL_LEAD_CEILING_BLOCKS,
     PayRequest,
@@ -161,6 +162,12 @@ pub(crate) struct Policy {
 /// The longest an unpaid invoice may be kept unless the app sets another: two days.
 const DEFAULT_INVOICE_EXPIRY_MAX: Duration = Duration::from_secs(48 * 60 * 60);
 
+/// The slate id the caller gave a send. Fails with `InvalidArgument` when it is no UUID.
+pub(crate) fn approved_slate_id(text: Option<&str>) -> Result<Option<SlateId>, WalletError> {
+    text.map(|text| SlateId::parse(text).map_err(|_| invalid("not a slate id")))
+        .transpose()
+}
+
 fn invalid(what: &str) -> WalletError {
     WalletError::new(WalletErrorKind::InvalidArgument, what.to_owned())
 }
@@ -292,7 +299,8 @@ impl Policy {
         }
     }
 
-    /// Fails with `InvalidArgument` for change outputs outside 1..=`max_change_outputs`.
+    /// Fails with `InvalidArgument` for change outputs outside 1..=`max_change_outputs` and a
+    /// slate id that is no UUID.
     pub(crate) fn send_request_with(
         &self,
         amount: u64,
@@ -309,6 +317,8 @@ impl Policy {
             strategy,
             change_outputs,
             exclude_outputs,
+            slate_id: approved_slate_id(options.slate_id.as_deref())?,
+            max_fee: options.max_fee.map(Fee::new),
             ..request
         })
     }
@@ -342,6 +352,7 @@ impl Policy {
             change_outputs: defaults.change_outputs,
             message: defaults.message,
             exclude_outputs: defaults.exclude_outputs,
+            max_fee: defaults.max_fee,
             max_ttl_lead_blocks: self.max_invoice_ttl_lead_blocks,
             ..PayRequest::new(DEFAULT_ACCOUNT, Amount::new(amount))
         })
@@ -469,6 +480,8 @@ mod tests {
             strategy: SelectionStrategy::Smallest,
             change_outputs,
             exclude_outputs: Vec::new(),
+            slate_id: None,
+            max_fee: None,
         };
         assert!(
             policy

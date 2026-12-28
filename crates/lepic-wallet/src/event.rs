@@ -31,10 +31,6 @@ pub enum Event {
     /// A slate received before arrived again and was answered with the reply stored the first
     /// time. Nothing changed; no [`Event::Received`] follows for it.
     AnsweredAgain(AnsweredSlate),
-    /// A payment received over Epicbox was stored, but its S2 reply could not be delivered: the
-    /// relay refused it, or delivering it kept failing. The transaction stays received and its
-    /// message is settled; a sender that sends the same S1 again is answered with the stored S2.
-    ReplyUndelivered(UndeliveredReply),
     Sync(SyncProgress),
     Transport(TransportStatus),
     /// A transport's connection dropped: why, and how long it waits before it tries again.
@@ -66,8 +62,8 @@ pub enum Event {
     /// message is left on the relay for that install, and requeued for it, for up to
     /// [`crate::inbox::TWIN_REQUEUE_WINDOW`]; the host should say that the other install must
     /// be opened to finish the payment. Raised once per answer, when it is first seen, and
-    /// also when it is refused at once because [`crate::inbox::MAX_TWIN_ANSWERS`] others are
-    /// cycling. Nothing changed here. Nothing verifies the slate id or the
+    /// also, with `refused`, when it is not kept because [`crate::inbox::MAX_TWIN_ANSWERS`]
+    /// others are cycling. Nothing changed here. Nothing verifies the slate id or the
     /// sender: anyone who knows the payments address can raise this with any id, so the host
     /// must only inform the user, never act on it or treat the sender as trusted.
     UnknownSlate(UnknownSlate),
@@ -162,6 +158,10 @@ pub enum Event {
     /// same route), to failed (no route took it, or its time or cutoff ran out), or from
     /// uncertain to posted (the same route took it later). Raised once for each change. The
     /// host may move an uncertain or failed payment on with its next route.
+    ///
+    /// For a payment received over Epicbox: failed when its S2 could not be delivered (the
+    /// relay refused it, or delivering it kept failing), posted when the sender sent the same
+    /// S1 again and was answered. The transaction stays received either way.
     DeliveryChanged(DeliveryNews),
     /// The contact's answer (S2) to a payment this wallet sent through its mailbox arrived and
     /// the payment was finalized. Its posting shows as [`Event::Transaction`].
@@ -174,9 +174,10 @@ pub enum Event {
     /// acknowledges payloads with [`crate::Wallet::contact_payloads_ack`].
     ContactPayloadsParked(ContactEvent),
     /// The node refused a finalized transaction or could not be reached when it was pushed.
-    /// The transaction stays finalized and stored with its inputs locked, and a refresh pushes
-    /// it again while it may still be mined. The host may push it sooner with
-    /// [`crate::Wallet::post`], or cancel it. Raised for the first failed push of a
+    /// The transaction stays finalized and stored with its inputs locked, and the wallet does
+    /// not push it again by itself: [`crate::Wallet::post`] does while it may still be mined;
+    /// [`crate::Wallet::cancel`] ends it only while the node refused
+    /// every push, else [`crate::Wallet::recover`] does. Raised for the first failed push of a
     /// transaction, from a finalize, a repost, a refresh, an Epicbox answer or an invoice
     /// payment, and again only when the next failure differs in kind or in the node's text;
     /// a push the node refused because inputs were spent ends the transaction instead and
@@ -256,7 +257,7 @@ pub struct OutboxNews {
 pub struct DeliveryNews {
     pub slate_id: SlateId,
     /// [`lepic_store::OutboxState::Uncertain`], [`lepic_store::OutboxState::Failed`], or
-    /// [`lepic_store::OutboxState::Posted`] after uncertain.
+    /// [`lepic_store::OutboxState::Posted`] after either.
     pub state: lepic_store::OutboxState,
     /// The route the post went to as the link or the contact names it: an Epicbox address,
     /// or the endpoint of an `http` or `tor` entry.
@@ -400,13 +401,6 @@ pub struct SelfSentTransaction {
     pub amount: Amount,
 }
 
-/// A received transaction whose S2 reply was not delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UndeliveredReply {
-    pub tx_id: TxId,
-    pub slate_id: SlateId,
-}
-
 /// The transaction a repeated slate was received as before, and the transport it came over
 /// this time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +452,9 @@ pub struct UnknownSlate {
     pub stage: Stage,
     /// The address the message came from, as the relay reported it.
     pub sender: String,
+    /// The answer was refused and is gone from the relay; otherwise it is kept there for the
+    /// other install.
+    pub refused: bool,
 }
 
 /// A new payment refused at an open receipt cap, or by the payment check.

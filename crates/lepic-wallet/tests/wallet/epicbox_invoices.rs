@@ -39,6 +39,14 @@ fn uuid(slate_id: lepic_slate::model::SlateId) -> Uuid {
 
 /// The issuer issues an invoice by file; returns it with its I1.
 fn issue_by_file(world: &World, message: Option<&str>) -> (IssuedInvoice, WireSlate) {
+    issue_with_ttl(world, message, None)
+}
+
+fn issue_with_ttl(
+    world: &World,
+    message: Option<&str>,
+    ttl_blocks: Option<u64>,
+) -> (IssuedInvoice, WireSlate) {
     let file = crate::support::file();
     let issued = world
         .block_on(world.issuer.wallet.issue_invoice(
@@ -47,7 +55,7 @@ fn issue_by_file(world: &World, message: Option<&str>) -> (IssuedInvoice, WireSl
                 account: ACCOUNT,
                 amount: Amount::new(AMOUNT),
                 message: message.map(str::to_owned),
-                ttl_blocks: None,
+                ttl_blocks,
             },
             Delivery::Export {
                 to: lepic_transport::transport::Location::File(
@@ -279,6 +287,73 @@ fn a_paid_invoice_is_spent_back_with_exactly_its_inputs() {
         .map(|input| input.commitment)
         .collect();
     assert_eq!(pushed_inputs, inputs);
+}
+
+/// "Send again" hands out the answer to an invoice up to the block before its cutoff, and
+/// refuses from the cutoff on, though the payment stays open.
+#[test]
+fn a_paid_invoice_is_sent_again_only_before_its_cutoff() {
+    let world = World::new();
+    let (_, i1) = issue_with_ttl(&world, None, Some(60));
+    let paid = world
+        .block_on(
+            world
+                .payer
+                .wallet
+                .pay_invoice(&crate::support::file(), &i1, pay_request()),
+        )
+        .unwrap();
+    let resend = || {
+        world.block_on(world.payer.wallet.resend(
+            &world.payer.method,
+            paid.tx_id,
+            Delivery::Deliver {
+                to: lepic_transport::transport::Destination::new(world.issuer.address.to_string()),
+            },
+        ))
+    };
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, paid.tx_id, 1);
+    resend().unwrap();
+
+    crate::signed_cutoff::payer_refreshes_before_cutoff(&world, paid.tx_id, 0);
+    let refused = resend();
+
+    assert!(
+        matches!(
+            refused,
+            Err(lepic_wallet::send::SendError::NotResendable { tx_id }) if tx_id == paid.tx_id
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Paid with the invoice from a file or through the mailbox: the issuer never posts it.
+fn paid_past_the_cutoff_stays_locked(by_mailbox: bool) {
+    let world = World::new();
+    let (_, i1) = issue_with_ttl(&world, None, Some(60));
+    let file = crate::support::file();
+    let method = if by_mailbox {
+        &world.payer.method
+    } else {
+        &file
+    };
+    let paid = world
+        .block_on(world.payer.wallet.pay_invoice(method, &i1, pay_request()))
+        .unwrap();
+
+    crate::signed_cutoff::a_paid_invoice_stays_locked_until_recovered(
+        &world, paid.tx_id, by_mailbox,
+    );
+}
+
+#[test]
+fn an_invoice_paid_by_file_stays_locked_past_its_cutoff() {
+    paid_past_the_cutoff_stays_locked(false);
+}
+
+#[test]
+fn an_invoice_paid_through_the_mailbox_stays_locked_past_its_cutoff() {
+    paid_past_the_cutoff_stays_locked(true);
 }
 
 #[test]

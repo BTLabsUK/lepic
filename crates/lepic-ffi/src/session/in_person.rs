@@ -150,6 +150,7 @@ fn reply(paid: lepic_wallet_contacts::InPersonPaid) -> InPersonReply {
         slate_id: paid.slate_id.to_string(),
         armored: lepic_wallet_contacts::armor_tx(&paid.envelope),
         envelope: paid.envelope,
+        check_code: paid.check_code,
         mailbox: paid.mailbox.map(host),
         format: SlateWire::Native,
     }
@@ -326,6 +327,18 @@ impl Session {
         Ok(reply(received))
     }
 
+    pub(crate) async fn in_person_answer(&self, slate: &str) -> Result<InPersonReply, WalletError> {
+        let id = slate_id(slate)?;
+        let relays = self.contact_relays(ContactRelayMode::Offline)?;
+        let stored = self
+            .engine
+            .contact_book()
+            .in_person_answer(&relays, id)
+            .await
+            .map_err(in_person_error)?;
+        Ok(reply(stored))
+    }
+
     pub(crate) async fn in_person_post(
         &self,
         slate: &str,
@@ -423,7 +436,7 @@ impl Session {
         Ok(FinalizedTx {
             tx_id: finalized.tx_id.0,
             slate_id: finalized.slate.id().to_string(),
-            posted: !self.offline,
+            posted: finalized.posted,
         })
     }
 }

@@ -231,7 +231,7 @@ pub(crate) fn open_makers(
 /// amount. An answer also carries the outputs of the stage it answers, which are left out. A
 /// transaction stores stages of one flow only, and a self-send both parties' stages under one
 /// slate id.
-fn made_outputs(
+pub(crate) fn made_outputs(
     repos: &dyn Repositories,
     codecs: &CodecRegistry,
     tx_id: TxId,
@@ -274,6 +274,61 @@ fn made_outputs(
             .collect());
     }
     Ok(Vec::new())
+}
+
+/// The inputs `tx_id` spends, as the slate it stored last with them lists them. The incoming
+/// entry of a send to the wallet itself shares that slate.
+pub(crate) fn spent_inputs(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    tx_id: TxId,
+    entry: &TransactionEntry,
+) -> Result<Vec<Commitment>, StoreError> {
+    let Some(slate_id) = entry.slate_id else {
+        return Ok(Vec::new());
+    };
+    for stage in [
+        SlateStage::Standard3,
+        SlateStage::Standard1,
+        SlateStage::Invoice2,
+    ] {
+        if let Some(slate) = stored_slate(repos, codecs, tx_id, slate_id, stage)? {
+            return Ok(slate
+                .inputs()
+                .iter()
+                .map(|input| input.commitment)
+                .collect());
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The payment of this wallet that spends `coin`, whose maker is mined at `height`, with its
+/// state: one confirmed at that height or above, or else an open one. Of two open ones the second
+/// is the recovery of the first, and the first holds the coin until the recovery settles.
+pub(crate) fn own_spender(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    coin: &Commitment,
+    height: Height,
+) -> Result<Option<(TxId, TxState)>, StoreError> {
+    let mut open: Vec<TxId> = open_transactions(repos)?
+        .into_iter()
+        .map(|stored| stored.id)
+        .collect();
+    open.sort_unstable();
+    let confirmed = repos.confirmed_from(height)?;
+    for tx_id in confirmed.into_iter().map(|(tx_id, _)| tx_id).chain(open) {
+        let Some(entry) = repos.transaction(tx_id)? else {
+            continue;
+        };
+        if entry.direction == TxDirection::Outgoing
+            && spent_inputs(repos, codecs, tx_id, &entry)?.contains(coin)
+        {
+            return Ok(Some((tx_id, entry.state)));
+        }
+    }
+    Ok(None)
 }
 
 impl<N, S, V> Wallet<N, S, V>

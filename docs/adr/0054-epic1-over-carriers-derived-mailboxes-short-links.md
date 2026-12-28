@@ -259,9 +259,8 @@ lists. Contacts without `box_secret` keep the shipped slot on the home mailbox (
 | uncertain | The frame was sent and no acknowledgement came (lost connection, timeout) |
 | failed | The frame was never sent (no connection, refused before sending) |
 
-An uncertain post counts as posted for every decision that could pay twice: the wallet refuses a
-second payment to the same link while one to it is unfinalized, and offers to post the same sealed
-bytes again (`post-next`), which is always safe.
+An uncertain post counts as posted for every decision that could pay twice. The wallet offers to post the same sealed
+bytes again (`post-next`) and sends them unchanged.
 
 **Messages drained from a slot.** Each one ends in one state:
 

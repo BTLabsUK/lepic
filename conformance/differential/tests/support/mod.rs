@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 use epic_core::core::Transaction;
 
-use self::lepic::LepicParty;
+use self::faults::CrashPoint;
+use self::lepic::{LepicParty, Recovery};
 use self::node::TestNode;
 use self::upstream::UpstreamParty;
 use self::view::PartyView;
@@ -338,6 +339,14 @@ impl World {
             Subject::Lepic(lepic) => Some(&mut **lepic),
             Subject::Reference(_) => None,
         }
+    }
+
+    /// [`LepicParty::finalize_stopped`] of the subject, against this world's node.
+    pub fn finalize_stopped(&mut self, input: &Path, point: CrashPoint) -> Recovery {
+        let Subject::Lepic(lepic) = &mut self.subject else {
+            panic!("only a LEPIC subject is stopped");
+        };
+        lepic.finalize_stopped(input, point, || self.node.pool_len())
     }
 
     pub fn mnemonic(&self, who: Who) -> String {

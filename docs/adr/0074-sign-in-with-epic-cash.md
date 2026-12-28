@@ -113,7 +113,8 @@ expires-at: 2026-12-09T10:05:00Z
   in base64url without padding).
 - `issued-at` is the wallet's clock when the user approves; `expires-at` is copied from the
   request. Both are `YYYY-MM-DDTHH:MM:SSZ`, UTC to the second. The wallet refuses a request that
-  has already expired or that expires more than 10 minutes ahead of its clock.
+  has already expired or that expires more than 10 minutes ahead of its clock, when it reads the
+  link and again when it signs.
 
 The digest is the tagged hash LEPIC uses for the listing signature, without the domain field:
 
@@ -302,7 +303,8 @@ The product owner decided these on 2026-12-09:
 - The app gains a link handler, a QR route, an approval screen and a list of signed-in sites.
 - The QR route carries the relay risk above for as long as it is offered.
 - With Tor on, the wallet fetches the related file and posts the answer over Tor, so a site
-  reachable only on a private network cannot be reached.
+  reachable only on a private network cannot be reached. The CLI reaches sites directly and
+  refuses with Tor expected unless `http_direct` is set (ADR 0021).
 
 ## Alternatives considered
 

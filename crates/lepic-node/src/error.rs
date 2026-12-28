@@ -77,7 +77,7 @@ pub enum NodeError {
     #[error("node request cut off: the wallet is moving to another node")]
     Switched,
     /// The node said it does not take transactions yet: it is still syncing. Nothing was
-    /// sent. Not transient: the next refresh asks again.
+    /// sent. Not transient: only another post asks again.
     #[error("node does not take transactions yet: it is still syncing")]
     NotReady,
 }

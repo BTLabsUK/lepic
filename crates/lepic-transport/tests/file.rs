@@ -167,3 +167,27 @@ fn file_transport_offers_exchange_only_and_accepts_both_legacy_codecs() {
         &[LEGACY_V2_JSON, LEGACY_V3_JSON]
     );
 }
+
+#[tokio::test]
+async fn check_export_leaves_the_path_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileTransport::new();
+    let written = dir.path().join("written.slate");
+    std::fs::write(&written, "kept").unwrap();
+    files.check_export(&written).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "kept");
+
+    let fresh = dir.path().join("fresh.slate");
+    files.check_export(&fresh).await.unwrap();
+    assert!(!fresh.exists());
+
+    assert!(matches!(
+        files
+            .check_export(&dir.path().join("missing/a.slate"))
+            .await,
+        Err(TransportError::File(FileError::Io {
+            operation: FileOperation::Create,
+            ..
+        }))
+    ));
+}

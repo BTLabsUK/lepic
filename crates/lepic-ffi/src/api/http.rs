@@ -115,8 +115,9 @@ pub struct HttpSentTx {
     pub slate_id: String,
     pub amount: u64,
     pub fee: u64,
-    /// The node accepted the transaction. When false it is finalized and stored but the node
-    /// refused it: post it again with `repost_transaction`.
+    /// The node accepted the transaction. When false it is finalized and stored, but the node
+    /// refused it or did not answer, and then may hold it: post it again with
+    /// `repost_transaction`.
     pub posted: bool,
     /// How the S1 went out.
     pub format: SlateWire,

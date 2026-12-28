@@ -19,20 +19,23 @@ use crate::pairing_helpers as helpers;
 use helpers::{HOUR, MINUTE, accept, events, invite_request, relays};
 use lepic_contact::{
     ContactCard, ContactKind, EncSecretKey, Invite, InviteFields, Network as ContactNetwork,
-    PairingLink, SealedEnvelope, open_reply, pairing_envelope_from_link, seal_reply,
+    PairingLink, Purpose, SealedEnvelope, open_reply, pairing_envelope_from_link, seal_reply,
 };
 use lepic_epicbox::{Domain, Network as RelayNetwork, RelayEndpoint, Security};
 use lepic_methods::epicbox::Epicbox;
-use lepic_store::{AccountIndex, ContactId, ContactState, WalletStore};
+use lepic_primitives::amount::Amount;
+use lepic_store::{AccountIndex, ContactId, ContactState, TxState, WalletStore};
 use lepic_wallet::Event;
 use lepic_wallet::event::{ContactChange, ContactEvent, ContactUpdate, FailedPairing};
+use lepic_wallet::selection::SelectionStrategy;
+use lepic_wallet::send::SendRequest;
 use lepic_wallet_contacts::{
     AcceptRequest, CollectTrigger, ContactError, ContactRelays, InviteExpiry, InviteRequest,
     KeyCheckStart, KeysDecision, LinkOutcome, PairingClass, PairingEndReason, PairingFailure,
     PairingStatus, PayloadId, RelayMode, SasDecision, WalletContacts,
 };
 use rand::SeedableRng;
-use world::{Party, World};
+use world::{AMOUNT, FUNDING, Party, World};
 
 mod legacy_address;
 mod relays;
@@ -1205,6 +1208,48 @@ fn a_re_pairing_with_the_backup_folds_into_the_restored_record() {
     assert_eq!(after.peer.as_ref().unwrap().bytes, kept.own_card);
     assert_eq!(after.peer.unwrap().sig_key, before.peer.unwrap().sig_key);
     assert_eq!(after.state, before.state);
+}
+
+/// A payment sent on the new pairing while the check runs gets its answer: the new pairing
+/// stays until then, and folds after.
+#[test]
+fn a_payment_sent_during_a_key_check_gets_its_answer() {
+    let world = World::new();
+    let (anna_side, _) = world.pair_by_link();
+    let restored = world.payer_twin();
+    let (new_on_issuer, _) = world.pair(&world.issuer, &restored);
+    world.issuer.fund(1, FUNDING);
+    key_check(&world, &world.issuer, new_on_issuer, anna_side);
+    world.collect(&restored);
+    let sent = world
+        .block_on(world.issuer.wallet.contact_book().contact_send(
+            &relays(&world.issuer),
+            new_on_issuer,
+            SendRequest {
+                minimum_confirmations: 1,
+                strategy: SelectionStrategy::Smallest,
+                ..SendRequest::new(AccountIndex(0), Amount::new(AMOUNT))
+            },
+            tempfile::tempdir().unwrap().keep().join("s1.tx"),
+            Some(Purpose::Payment),
+        ))
+        .unwrap();
+    world.collect(&world.issuer);
+    assert_eq!(
+        world.contact_ids(&world.issuer).len(),
+        2,
+        "the payment waits for its answer"
+    );
+
+    settle(&world, &world.issuer, &restored);
+
+    let state = world
+        .issuer
+        .read(|repos| repos.transaction(sent.tx_id))
+        .unwrap()
+        .state;
+    assert_eq!(state, TxState::Posted);
+    assert_eq!(world.contact_ids(&world.issuer), vec![anna_side]);
 }
 
 /// C-12 with another seed: nothing is found, the old record stays as it was, and the new

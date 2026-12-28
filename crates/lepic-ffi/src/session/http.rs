@@ -245,7 +245,10 @@ impl Session {
             )
             .await?;
         let slate_id = sent.slate_id.to_string();
-        let posted = self.finalize_sent_reply(TRANSPORT_ID, &slate_id).await?;
+        let posted = self
+            .finalize_sent_reply(TRANSPORT_ID, &slate_id)
+            .await
+            .map_err(|error| error.with_tx(sent.tx_id.0))?;
         Ok(http_sent(&sent, slate_id, posted))
     }
 
@@ -282,7 +285,10 @@ impl Session {
                 },
             )
             .await?;
-        let posted = self.finalize_sent_reply(TRANSPORT_ID, &slate_id).await?;
+        let posted = self
+            .finalize_sent_reply(TRANSPORT_ID, &slate_id)
+            .await
+            .map_err(|error| error.with_tx(tx_id))?;
         Ok(HttpResentTx {
             tx_id,
             slate_id,
@@ -315,7 +321,7 @@ impl Session {
     }
 
     /// Finalizes `reply`, the answer a direct send over `transport` kept, and posts it.
-    /// Returns whether the node accepted the transaction.
+    /// Returns whether the node has the transaction.
     pub(super) async fn finalize_direct_reply(
         &self,
         transport: TransportId,
@@ -335,7 +341,7 @@ impl Session {
             .finalize(method, &reply, self.engine.push_propagation())
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(finalized) => Ok(finalized.posted),
             Err(error) => {
                 let error = WalletError::from(error);
                 if error.kind == WalletErrorKind::NotPosted {

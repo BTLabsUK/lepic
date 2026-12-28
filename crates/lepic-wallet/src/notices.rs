@@ -651,7 +651,7 @@ fn withdraw(
     Ok(Effect::Withdrawn { tx_id: Some(tx_id) })
 }
 
-/// The invoice whose `withdrawn` goes to its paired contact for the cancelled transaction
+/// The invoice whose `withdrawn` goes to its paired contact for the ended transaction
 /// `tx_id`: one this wallet issued to the contact, while no payment of it was finalized.
 fn withdrawal_target(repos: &dyn Repositories, tx_id: TxId) -> Result<Option<SlateId>, StoreError> {
     let Some(entry) = repos.transaction(tx_id)? else {
@@ -849,9 +849,10 @@ where
         }
     }
 
-    /// Tells the paired contact the cancelled invoice `tx_id` was issued to that it is
-    /// withdrawn, and records that it was told. Fails with why such a notice was not queued.
-    pub(crate) async fn notify_withdrawn(&self, tx_id: TxId) -> Result<(), Hold> {
+    /// Tells the paired contact the cancelled or expired invoice `tx_id` was issued to that it
+    /// is withdrawn, and records that it was told. Told again, the contact only notes it. Fails
+    /// with why such a notice was not queued.
+    pub async fn notify_withdrawn(&self, tx_id: TxId) -> Result<(), Hold> {
         let target = async {
             let session = self.session()?;
             self.blocking(move |_, _| {

@@ -36,17 +36,20 @@ use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
-use crate::cancel::{cancel_partner, drop_holdings, pool_kernels, self_send_partner};
+use crate::cancel::{
+    cancel_partner, drop_holdings, pool_kernels, self_send_partner, signed_invoice_payment,
+};
 use crate::chain::{self, ChainPosition, ImplausibleNodeData};
 use crate::codecs;
 use crate::error::WalletError;
 use crate::event::{Balance, Event, PostedInvoice, SlateId, SupersededReceive};
 use crate::finalize::answered_excess;
-use crate::invoice::{earliest_cutoff, payer_release_height};
+use crate::finished::forget_given_out;
+use crate::invoice::earliest_cutoff;
 use crate::lifecycle::Session;
 use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::in_stem_window;
+use crate::post_record::in_stem_window;
 use crate::recover::{
     kept_for_recovery, open_recoveries, open_recovery, recovering, recovery_entries,
 };
@@ -128,7 +131,8 @@ pub struct RefreshSummary {
     pub spent_outputs: u64,
     /// Transactions confirmed by one of their outputs or by their kernel.
     pub confirmed_transactions: u64,
-    /// Transactions at or past their TTL cutoff, now expired.
+    /// Transactions now expired: those past their cutoff that this wallet did not sign as a
+    /// payment, and sends whose inputs a reorganisation took for too long.
     pub expired_transactions: u64,
     /// Open or recently confirmed payments left as they are because a node lookup for them
     /// failed or gave an implausible answer; a later refresh decides them. Above zero, the
@@ -318,20 +322,17 @@ where
     /// request misses them too, confirms open
     /// transactions with no change output by their kernel, and expires transactions at or past
     /// their TTL cutoff, or a send at or past its local cutoff
-    /// ([`crate::send::SendRequest::local_ttl_blocks`]), or an invoice payment
-    /// [`crate::invoice::INVOICE_TTL_MARGIN_BLOCKS`] past its cutoff, releasing their inputs. A
-    /// posted or finalized transaction is never expired, since it may still be mined, except at
-    /// the cutoff from which [`Wallet::post`] no longer posts it an invoice this wallet issued,
-    /// and a finalized send whose every recorded push the node's pool refused.
+    /// ([`crate::send::SendRequest::local_ttl_blocks`]), releasing their inputs. A payment this
+    /// wallet signed, finalized, posted or of an invoice, is never expired at a cutoff, since it
+    /// may still be mined: it keeps its inputs until it confirms, is cancelled or is recovered
+    /// ([`Wallet::recover`]). An invoice this wallet issued expires at the cutoff from which
+    /// [`Wallet::post`] no longer posts it.
     /// One that can never be mined, because an input it spends is gone from the chain while
     /// neither the node's pool nor its chain holds its kernel, is cancelled. Either stays
-    /// watched as below. Then, while the session is online and before their cutoff, it pushes
-    /// to the node again each finalized transaction this wallet may post, after a wait in
-    /// blocks that grows with each push ([`crate::post_retry::RETRY_BACKOFF_BLOCKS`]), and each
-    /// posted one whose kernel neither the pool nor the chain holds
-    /// [`crate::post_retry::POSTED_RECHECK_BLOCKS`] after the node accepted it. The first of
-    /// these pushes that finds the node unreachable ends them for this refresh, and none fails
-    /// it. Last, it looks for each transaction that was
+    /// watched as below. Then it records where each finalized or posted
+    /// transaction this wallet may post stands at the node, and pushes none of them: a posted
+    /// one that neither the pool nor the chain holds is told by [`Event::NotPosted`] and is
+    /// posted again only by [`Wallet::post`]. Last, it looks for each transaction that was
     /// released, cancelled or expired although its peer may still complete it: by its kernel
     /// for [`crate::release::RELEASED_WATCH_BLOCKS`] after a send ended and
     /// [`crate::release::ENDED_RECEIVE_WATCH_BLOCKS`] after a received payment ended, then by
@@ -415,16 +416,15 @@ where
         let found_outputs: BTreeSet<Commitment> = found.keys().copied().collect();
         let mut summary = RefreshSummary::default();
         let mut skips = Skips::default();
-        let reopened = self
-            .recheck_confirmed(
-                &session,
-                &found_outputs,
-                &mut tip,
-                now,
-                &mut skips,
-                &mut summary,
-            )
-            .await?;
+        self.recheck_confirmed(
+            &session,
+            &found_outputs,
+            &mut tip,
+            now,
+            &mut skips,
+            &mut summary,
+        )
+        .await?;
 
         let seen = ChainSeen {
             tip: tip.height,
@@ -452,7 +452,6 @@ where
             &mut tip,
             now,
             &found_outputs,
-            reopened,
             &mut skips,
             &mut summary,
         )
@@ -495,8 +494,8 @@ where
     }
 
     /// The steps of a refresh after its outputs are applied: every open payment is decided from
-    /// the chain, posts that are due are pushed again, recoveries settle and released sends are
-    /// watched. A payment a node answer failed for is left in `skips` for the next refresh.
+    /// the chain, released sends are watched, recoveries settle and posts are looked up at the
+    /// node. A payment a node answer failed for is left in `skips` for the next refresh.
     #[allow(clippy::too_many_arguments)]
     async fn decide_payments(
         &self,
@@ -504,14 +503,11 @@ where
         tip: &mut RefreshTip,
         now: Timestamp,
         found_outputs: &BTreeSet<Commitment>,
-        reopened: BTreeSet<TxId>,
         skips: &mut Skips,
         summary: &mut RefreshSummary,
     ) -> Result<(), RefreshError> {
-        let mut kernel_missing = self
-            .confirm_kernels(session, tip, now, skips, summary)
+        self.confirm_kernels(session, tip, now, skips, summary)
             .await?;
-        kernel_missing.extend(reopened);
         self.report_pooled_invoices(session, skips).await?;
         self.end_superseded(session, found_outputs, tip, now, skips, summary)
             .await?;
@@ -523,15 +519,14 @@ where
             .await?;
         self.mark_unanswered(session, now).await?;
         self.sweep_reorg_marks(session).await?;
-        // A recovery that settles or fails here needs no further push.
+        // Before the recoveries settle: a payment mined first ends its own recovery.
+        let changes = self.watch_released(session, tip.height, now, skips).await?;
+        self.record_changes(summary, changes, "kernel_on_chain");
         let changes = self
             .settle_recoveries(session, tip.height, now, skips)
             .await?;
         self.record_changes(summary, changes, "recovery_settled");
-        self.push_due(session, tip.height, &kernel_missing, skips)
-            .await;
-        let changes = self.watch_released(session, tip.height, now, skips).await?;
-        self.record_changes(summary, changes, "kernel_on_chain");
+        self.watch_posts(session, tip.height, now, skips).await;
         Ok(())
     }
 
@@ -545,7 +540,7 @@ where
         now: Timestamp,
         skips: &mut Skips,
         summary: &mut RefreshSummary,
-    ) -> Result<BTreeSet<TxId>, RefreshError> {
+    ) -> Result<(), RefreshError> {
         let codecs = codecs::legacy(self.config().network.params().default_base_fee());
         let lookups = {
             let session = Arc::clone(session);
@@ -555,17 +550,12 @@ where
             .await??
         };
         let mut mined = Vec::new();
-        let mut kernel_missing = BTreeSet::new();
         for lookup in lookups {
             let answer = self
                 .chain_kernel(tip, (lookup.excess, lookup.min_height), true)
                 .await;
-            match skips.answer([lookup.tx_id], "kernel", answer)? {
-                Some((Some(height), _)) => mined.push((lookup.tx_id, height)),
-                Some((None, _)) => {
-                    kernel_missing.insert(lookup.tx_id);
-                }
-                None => {}
+            if let Some((Some(height), _)) = skips.answer([lookup.tx_id], "kernel", answer)? {
+                mined.push((lookup.tx_id, height));
             }
         }
         let ids: Vec<TxId> = mined.iter().map(|(tx_id, _)| *tx_id).collect();
@@ -575,34 +565,27 @@ where
         if let Some(changes) = skips.answer(ids, "inputs", changes)? {
             self.record_changes(summary, changes, "kernel_on_chain");
         }
-        Ok(kernel_missing)
+        Ok(())
     }
 
-    /// Looks the kernel `(excess, min_height)` up on chain from the floor
-    /// [`chain::kernel_floor`] gives, up to the refresh's tip when `to_tip`, else up to the
-    /// node's own tip, so a block mined since the tip was read counts. A kernel found above the
+    /// Looks `kernel` up on chain as [`find_kernel`] does. A kernel found above the
     /// tip has the tip read once more ([`Self::cover`]), and its height must then lie between
     /// the floor and the tip. Returns the height of the block that holds it, if any, and the
     /// floor.
     async fn chain_kernel(
         &self,
         tip: &mut RefreshTip,
-        (excess, min_height): KernelAt,
+        kernel: KernelAt,
         to_tip: bool,
     ) -> Result<(Option<Height>, Height), RefreshError> {
-        let floor = chain::kernel_floor(min_height, tip.height);
-        let max = to_tip.then_some(tip.height);
-        let Some(kernel) = self
-            .ports()
-            .node
-            .get_kernel(&excess, Some(floor), max)
-            .await?
-        else {
+        let node = &self.ports().node;
+        let (found, floor) = find_kernel(node, kernel, tip.height, to_tip).await?;
+        let Some(height) = found else {
             return Ok((None, floor));
         };
-        self.cover(tip, kernel.height).await?;
-        chain::check_kernel_height(kernel.height, floor, tip.height)?;
-        Ok((Some(kernel.height), floor))
+        self.cover(tip, height).await?;
+        chain::check_kernel_height(height, floor, tip.height)?;
+        Ok((Some(height), floor))
     }
 
     /// Confirms each of `mined`, open payments whose kernel the chain holds in the block at
@@ -764,8 +747,7 @@ where
     /// Checks that the chain still holds the transactions confirmed within the last
     /// [`CONFIRMATION_RECHECK_BLOCKS`]: one of its own outputs among those `found`, or else its
     /// kernel. A kernel mined again at another height moves the confirmation height; a kernel
-    /// the chain no longer holds reopens the transaction ([`reopen`]). Returns the transactions
-    /// reopened.
+    /// the chain no longer holds reopens the transaction ([`reopen`]).
     async fn recheck_confirmed(
         &self,
         session: &Arc<Session<S::Store>>,
@@ -774,7 +756,7 @@ where
         now: Timestamp,
         skips: &mut Skips,
         summary: &mut RefreshSummary,
-    ) -> Result<BTreeSet<TxId>, RefreshError> {
+    ) -> Result<(), RefreshError> {
         let base_fee = self.config().network.params().default_base_fee();
         let rechecks = {
             let session = Arc::clone(session);
@@ -803,9 +785,8 @@ where
             }
         }
         if moved.is_empty() && gone.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(());
         }
-        let reopened = gone.iter().copied().collect();
         if !gone.is_empty() {
             session.chain_watch.replaced(tip.height);
         }
@@ -821,19 +802,14 @@ where
                     }
                     let mut changes = Vec::new();
                     for tx_id in &gone {
-                        changes.extend(reopen(repos, &codecs, *tx_id, now)?);
-                        if let Some(slate_id) =
-                            repos.transaction(*tx_id)?.and_then(|entry| entry.slate_id)
-                        {
-                            reorg_marks::mark_reopened(repos, slate_id, height)?;
-                        }
+                        changes.extend(reopen_replaced(repos, &codecs, *tx_id, height, now)?);
                     }
                     Ok::<_, RefreshError>(changes)
                 }))
             })
             .await??;
         self.record_changes(summary, changes, "block_replaced");
-        Ok(reopened)
+        Ok(())
     }
 
     /// Expires the transactions past their cutoff whose kernel neither the pool nor the chain
@@ -1206,9 +1182,7 @@ where
                     .any(|input| gone.contains(input) && post.shows_spent(input, tip.height))
             })
             .collect();
-        let mut spent = Vec::new();
-        let mut reorged = Vec::new();
-        let mut mined = Vec::new();
+        let (mut spent, mut reorged, mut mined) = (Vec::new(), Vec::new(), Vec::new());
         for post in candidates {
             // A transaction whose input another one spent on chain can only be mined by its
             // kernel being on chain already: the pool, which drops it, decides nothing.
@@ -1227,7 +1201,11 @@ where
                 }
                 None => None,
             };
-            let answer = self.lost_inputs(session, &post, &gone, tip.height).await;
+            let inputs = post.inputs.iter().copied();
+            let inputs = inputs.filter(|input| gone.contains(input)).collect();
+            let answer = self
+                .lost_inputs(session, post.tx_id, inputs, tip.height)
+                .await;
             let (lost, ends) = match skips.answer([post.tx_id], "inputs", answer)? {
                 Some(Lost::Spent(lost)) => (lost, &mut spent),
                 Some(Lost::Reorged(lost)) => (lost, &mut reorged),
@@ -1280,9 +1258,9 @@ where
     /// confirmed when the chain holds its kernel ([`Self::confirm_mined`]), else left open.
     /// The pool is asked before the tip is read, so a payment that leaves the pool for a block
     /// is found on chain up to that tip. One pushed within the stem window that neither the chain
-    /// nor an end by its inputs decides counts as in the pool ([`in_stem_window`]). Unlike a refresh, any failed lookup fails the call:
-    /// a pool the node did not answer for is [`WalletError::PoolUnread`], since the payment
-    /// may sit in it. While the node's tip is below the last refresh's height, missing inputs
+    /// nor an end by its inputs decides counts as in the pool ([`in_stem_window`]). Unlike a
+    /// refresh, any failed lookup fails the call: a pool the node did not answer for is
+    /// [`WalletError::PoolUnread`], since the payment may sit in it. While the node's tip is below the last refresh's height, missing inputs
     /// decide nothing, and a kernel on chain fails the call with
     /// [`ImplausibleNodeData::TipChanged`]: the payment stays as it is for a refresh to confirm.
     /// Announces the state changes.
@@ -1405,18 +1383,12 @@ where
     async fn lost_inputs(
         &self,
         session: &Arc<Session<S::Store>>,
-        post: &PendingPost,
-        gone: &BTreeSet<Commitment>,
+        tx_id: TxId,
+        gone: Vec<Commitment>,
         tip: Height,
     ) -> Result<Lost, RefreshError> {
         let held = {
             let session = Arc::clone(session);
-            let gone: Vec<Commitment> = post
-                .inputs
-                .iter()
-                .copied()
-                .filter(|input| gone.contains(input))
-                .collect();
             self.blocking(move |_, _| {
                 Ok(session.store.read(|repos| {
                     let mut held = Vec::new();
@@ -1433,15 +1405,9 @@ where
         if held.is_empty() {
             return Ok(Lost::Spent(held));
         }
-        let looked_up = match self
-            .own_spender(session, post.tx_id, held.clone(), tip)
-            .await
-        {
+        let looked_up = match self.own_spender(session, tx_id, held.clone(), tip).await {
             Ok(Some(_)) => return Ok(Lost::Spent(Vec::new())),
-            Ok(None) => {
-                self.inputs_reorged(session, post.tx_id, held.clone(), tip)
-                    .await
-            }
+            Ok(None) => self.inputs_reorged(session, tx_id, held.clone(), tip).await,
             Err(error) => Err(error),
         };
         match looked_up {
@@ -1449,11 +1415,34 @@ where
             Ok(true) => Ok(Lost::Reorged(held)),
             Ok(false) => Ok(Lost::Spent(held)),
             Err(RefreshError::Node(error @ NodeError::Rejected { .. })) => {
-                warn!(tx_id = %post.tx_id, error = %ErrorChain(&error), "kernel lookup refused");
+                warn!(tx_id = %tx_id, error = %ErrorChain(&error), "kernel lookup refused");
                 Ok(Lost::Wait)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether an input among `held`, what the payment `tx_id` locks with the height each is
+    /// stored at, was spent for good by another transaction the chain holds at `tip`.
+    pub(crate) async fn locked_inputs_spent(
+        &self,
+        session: &Arc<Session<S::Store>>,
+        tx_id: TxId,
+        held: &[(Commitment, Height)],
+        tip: Height,
+    ) -> Result<bool, RefreshError> {
+        let shown: Vec<Commitment> = held
+            .iter()
+            .filter(|(_, stored)| tip_reaches(*stored, tip))
+            .map(|(commitment, _)| *commitment)
+            .collect();
+        let gone = self.missing_twice(&shown).await?;
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        let gone = gone.into_iter().collect();
+        let lost = self.lost_inputs(session, tx_id, gone, tip).await?;
+        Ok(matches!(lost, Lost::Spent(_)))
     }
 
     /// Marks each of `reorged`, sends waiting for inputs a reorganisation took, with the tip it
@@ -1496,7 +1485,7 @@ where
 
     /// Of `commitments`, those the node holds in neither of two answers: the second asks only
     /// for the ones the first left out.
-    async fn missing_twice(
+    pub(crate) async fn missing_twice(
         &self,
         commitments: &[Commitment],
     ) -> Result<BTreeSet<Commitment>, RefreshError> {
@@ -1988,8 +1977,9 @@ struct KnownState {
     last_confirmed: Option<Height>,
     position: ChainPosition,
     /// Every output the node is asked about, in every account: all those not stored as spent,
-    /// those a recent refresh took for another wallet's spend, and the spent inputs of open
-    /// sends, which a reorganisation may bring back (ADR 0071), apart from candidates.
+    /// those a recent refresh took for another wallet's spend, the spent inputs of open sends,
+    /// which a reorganisation may bring back (ADR 0071), and those of ended sends still watched
+    /// for, apart from candidates.
     tracked: Vec<ReadOutput>,
     /// The coinbase candidates, by the height they were built for, and the orphaned block
     /// rewards within [`CONFIRMATION_RECHECK_BLOCKS`] of the tip, by their height: their blocks
@@ -2000,6 +1990,13 @@ struct KnownState {
 fn known_state(repos: &dyn Repositories, tip: Height) -> Result<KnownState, RefreshError> {
     let recently_spent = other_wallet::recently_spent(repos, tip)?;
     let open_sends = open_sends(repos)?;
+    // A coin such a send released, once gone from the chain, is stored as spent with no entry,
+    // as the send may have been mined after all: only asking again brings it back.
+    let watched: BTreeSet<TxId> = repos
+        .tx_watches()?
+        .into_iter()
+        .map(|(tx_id, _)| tx_id)
+        .collect();
     let mut tracked = Vec::new();
     let mut candidates: BTreeMap<Height, BTreeSet<Commitment>> = BTreeMap::new();
     for account in repos.accounts()? {
@@ -2027,7 +2024,9 @@ fn known_state(repos: &dyn Repositories, tip: Height) -> Result<KnownState, Refr
                 }
             } else if output.status != OutputStatus::Spent
                 || recently_spent.contains(&output.id.commitment)
-                || output.tx.is_some_and(|tx_id| open_sends.contains(&tx_id))
+                || output
+                    .tx
+                    .is_some_and(|tx_id| open_sends.contains(&tx_id) || watched.contains(&tx_id))
             {
                 tracked.push(ReadOutput {
                     commitment: output.id.commitment,
@@ -2160,11 +2159,12 @@ fn apply_outputs(
                     ..stored.clone()
                 }
             }
-            // Only another wallet's spend leaves any other spent output tracked: the node
-            // holds it unspent after all, so that spend is undone.
+            // Any other spent output is tracked for another wallet's spend, or for a send that
+            // ended and may still be mined. The node holds it unspent after all, so it counts
+            // again.
             Some(location) if stored.status == OutputStatus::Spent => {
                 other_wallet::revived(repos, &stored)?;
-                debug!(height = %location.height, "output taken for another wallet's spend found again");
+                debug!(height = %location.height, "output taken for spent found again");
                 OutputRecord {
                     status: OutputStatus::Unspent,
                     height: location.height,
@@ -2342,6 +2342,7 @@ pub(crate) fn confirm(
     let change = apply_transition(repos, tx_id, TxState::Confirmed, now)?;
     repos.set_confirmed_height(tx_id, height)?;
     forget_receive_seen(repos, tx_id)?;
+    forget_given_out(repos, tx_id)?;
     Ok(change)
 }
 
@@ -2449,13 +2450,13 @@ fn confirm_all(
 }
 
 /// A confirmed transaction whose kernel a refresh looks up again.
-struct ConfirmedRecheck {
-    tx_id: TxId,
+pub(crate) struct ConfirmedRecheck {
+    pub(crate) tx_id: TxId,
     /// The stored confirmation height.
     confirmed: Height,
-    excess: Commitment,
+    pub(crate) excess: Commitment,
     /// The height of the slate the kernel comes from, below which it cannot be.
-    min_height: Height,
+    pub(crate) min_height: Height,
 }
 
 /// The transactions confirmed within the last [`CONFIRMATION_RECHECK_BLOCKS`] of `tip` none of
@@ -2465,12 +2466,12 @@ struct ConfirmedRecheck {
 /// plain output, another wallet's spend) or one with no final slate stored. So are the two
 /// entries of an open recovery, which settles them itself, and those confirmed above `tip`
 /// ([`tip_reaches`]).
-fn confirmed_rechecks(
+pub(crate) fn confirmed_rechecks(
     repos: &dyn Repositories,
     codecs: &CodecRegistry,
     tip: Height,
     found: &BTreeSet<Commitment>,
-) -> Result<Vec<ConfirmedRecheck>, RefreshError> {
+) -> Result<Vec<ConfirmedRecheck>, StoreError> {
     let from = Height::new(
         tip.value()
             .saturating_sub(CONFIRMATION_RECHECK_BLOCKS.saturating_sub(1)),
@@ -2488,9 +2489,17 @@ fn confirmed_rechecks(
             continue;
         };
         let outputs = repos.outputs_of_transaction(tx_id)?;
-        let on_chain = outputs
-            .iter()
-            .any(|output| made_by(output, confirmed) && found.contains(&output.id.commitment));
+        let shown = |output: &&OutputRecord| {
+            made_by(output, confirmed) && found.contains(&output.id.commitment)
+        };
+        // The slate is read only when an output may show the transaction on chain.
+        let on_chain = outputs.iter().any(|output| shown(&output)) && {
+            let inputs = inputs_of_send(repos, codecs, tx_id, &entry)?;
+            outputs
+                .iter()
+                .filter(shown)
+                .any(|output| !inputs.contains(&output.id.commitment))
+        };
         if on_chain {
             continue;
         }
@@ -2511,10 +2520,25 @@ fn confirmed_rechecks(
     Ok(rechecks)
 }
 
-/// Whether `output`, linked to a transaction confirmed at `confirmed`, is one the transaction
-/// made rather than an input it spent: an input was mined earlier, below it.
+/// Whether `output`, linked to a transaction confirmed at `confirmed`, may be one the
+/// transaction made rather than an input it spent. An input was mined earlier, below it, or in
+/// the same block, where only the slate tells the two apart ([`inputs_of_send`]).
 fn made_by(output: &OutputRecord, confirmed: Height) -> bool {
     output.status == OutputStatus::Unconfirmed || output.height >= confirmed
+}
+
+/// The inputs a send spends, by its slate; none for an incoming entry, which in a send to the
+/// wallet itself shares the slate of the outgoing one.
+fn inputs_of_send(
+    repos: &dyn Repositories,
+    codecs: &CodecRegistry,
+    tx_id: TxId,
+    entry: &TransactionEntry,
+) -> Result<Vec<Commitment>, StoreError> {
+    match entry.direction {
+        TxDirection::Outgoing => crate::origin::spent_inputs(repos, codecs, tx_id, entry),
+        TxDirection::Incoming => Ok(Vec::new()),
+    }
 }
 
 /// The kernel of a confirmed transaction and the height below which it cannot be: that of its
@@ -2542,12 +2566,13 @@ pub(crate) fn confirmed_kernel(
 
 /// Reopens a confirmed transaction whose outputs and kernel the chain no longer holds: a
 /// reorganisation took the block that confirmed it. It waits again in the state it held before:
-/// `posted` when this wallet holds the final transaction, which a refresh pushes again;
+/// `posted` when this wallet holds the final transaction, which [`Wallet::post`] pushes again;
 /// otherwise `received` for a payment received and `sent` for an invoice paid, for the peer to
 /// post. The outputs it made are unconfirmed again, any record of another wallet's spend of
-/// them is undone, and the inputs it spent are locked again. Its confirmation height is
-/// cleared. A block reward, which has no slate, expires instead ([`crate::coinbase::orphan`]).
-fn reopen(
+/// them is undone, and the inputs it spent are locked again, also one a scan found unspent
+/// before this. Its confirmation height is cleared. A block reward, which has no slate, expires
+/// instead ([`crate::coinbase::orphan`]).
+pub(crate) fn reopen(
     repos: &mut dyn Repositories,
     codecs: &CodecRegistry,
     tx_id: TxId,
@@ -2578,7 +2603,22 @@ fn reopen(
         (false, TxDirection::Outgoing) => TxState::Sent,
         (false, TxDirection::Incoming) => TxState::Received,
     };
+    let inputs = inputs_of_send(repos, codecs, tx_id, &entry)?;
+    for input in &inputs {
+        let Some(mut coin) = repos.output(input.as_bytes())? else {
+            continue;
+        };
+        // A scan that found a coin the store had dropped links it to the payment that made it.
+        if coin.tx == Some(tx_id) || coin.status == OutputStatus::Unspent {
+            coin.status = OutputStatus::Locked;
+            coin.tx = Some(tx_id);
+            repos.put_output(&coin)?;
+        }
+    }
     for mut output in repos.outputs_of_transaction(tx_id)? {
+        if inputs.contains(&output.id.commitment) {
+            continue;
+        }
         if made_by(&output, confirmed) {
             if output.status == OutputStatus::Spent {
                 other_wallet::revived(repos, &output)?;
@@ -2596,6 +2636,39 @@ fn reopen(
     repos.clear_confirmed_height(tx_id)?;
     warn!(tx_id = %tx_id, height = %confirmed, "confirmed transaction no longer on chain");
     Ok(change)
+}
+
+/// Reopens a confirmed transaction ([`reopen`]) whose kernel a lookup up to `tip` did not find,
+/// and records that a reorganisation reopened it.
+pub(crate) fn reopen_replaced(
+    repos: &mut dyn Repositories,
+    codecs: &CodecRegistry,
+    tx_id: TxId,
+    tip: Height,
+    now: Timestamp,
+) -> Result<Option<StateChange>, RefreshError> {
+    let change = reopen(repos, codecs, tx_id, now)?;
+    if let Some(slate_id) = repos.transaction(tx_id)?.and_then(|entry| entry.slate_id) {
+        reorg_marks::mark_reopened(repos, slate_id, tip)?;
+    }
+    Ok(change)
+}
+
+/// Looks the kernel `(excess, min_height)` up on chain from the floor [`chain::kernel_floor`]
+/// gives, up to `tip` when `to_tip`, else up to the node's own tip, so a block mined since the
+/// tip was read counts. Returns the height the node gives for it, not yet checked, if any, and
+/// the floor.
+pub(crate) async fn find_kernel(
+    node: &impl NodeApi,
+    (excess, min_height): KernelAt,
+    tip: Height,
+    to_tip: bool,
+) -> Result<(Option<Height>, Height), NodeError> {
+    let floor = chain::kernel_floor(min_height, tip);
+    let kernel = node
+        .get_kernel(&excess, Some(floor), to_tip.then_some(tip))
+        .await?;
+    Ok((kernel.map(|kernel| kernel.height), floor))
 }
 
 /// Where a kernel sits on chain: the height of its block and its index in the kernel MMR.
@@ -2825,14 +2898,33 @@ pub(crate) fn pending_kernel(
     }
 }
 
+/// Whether `entry` is a payment this wallet signed, or the incoming entry of one it signed to
+/// itself: finalized, posted, or an invoice payment its issuer can post
+/// ([`signed_invoice_payment`]). A transaction on chain carries no TTL, so it may be mined past
+/// its cutoff, and only a confirmation, a cancel or a recovery ends it.
+fn may_still_be_mined(
+    repos: &dyn Repositories,
+    entry: &TransactionEntry,
+) -> Result<bool, StoreError> {
+    let signed = |entry: &TransactionEntry| {
+        Ok(entry.direction == TxDirection::Outgoing
+            && matches!(entry.state, TxState::Finalized | TxState::Posted)
+            || signed_invoice_payment(repos, entry)?)
+    };
+    if entry.direction == TxDirection::Outgoing {
+        return signed(entry);
+    }
+    self_send_partner(repos, entry)?.map_or(Ok(false), |send| signed(&send.entry))
+}
+
 /// Open transactions that end at `tip`: those at or past their TTL cutoff, or a send's local
-/// cutoff ([`crate::send::SendRequest::local_ttl_blocks`]) when that is earlier, an invoice
-/// payment [`crate::invoice::INVOICE_TTL_MARGIN_BLOCKS`] past its cutoff, and a received
+/// cutoff ([`crate::send::SendRequest::local_ttl_blocks`]) when that is earlier, and a received
 /// payment with no TTL, answered with an S2, once [`UNFINALIZED_RECEIVE_BLOCKS`] have passed
 /// since a refresh first saw it. An invoice this wallet issued ends once the earlier of its
-/// I3's cutoff and the one it was issued with passes. No state is left out: each comes with the
-/// kernel it may still be mined with, which is looked up before it ends and stays watched
-/// after, so a payment mined later is restored ([`crate::release`]).
+/// I3's cutoff and the one it was issued with passes. A payment this wallet signed never ends
+/// here ([`may_still_be_mined`]). Each comes with the kernel it may still be mined with, which
+/// is looked up before it ends and stays watched after, so a payment mined later is restored
+/// ([`crate::release`]).
 fn expiring(
     repos: &dyn Repositories,
     codecs: &CodecRegistry,
@@ -2842,7 +2934,7 @@ fn expiring(
     let mut expiring = Vec::new();
     for stored in open_transactions(repos)? {
         // Its recovery ends it at the count, or fails and leaves it to this check again.
-        if recovering.contains(&stored.id) {
+        if recovering.contains(&stored.id) || may_still_be_mined(repos, &stored.entry)? {
             continue;
         }
         if let Some((cutoff, kernel)) = issued_post_cutoff(repos, codecs, &stored)? {
@@ -2856,11 +2948,8 @@ fn expiring(
         };
         let slate_ttl = ttl_cutoff(repos, codecs, stored.id, slate_id)?;
         let cutoff = match effective_cutoff(repos, stored.id, slate_ttl)? {
-            Some(cutoff) if invoice_payment(repos, &stored, slate_id)? => {
-                Some(payer_release_height(cutoff))
-            }
-            Some(cutoff) => Some(cutoff),
             None => unfinalized_receive_cutoff(repos, codecs, &stored)?,
+            cutoff => cutoff,
         };
         if cutoff.is_some_and(|cutoff| tip >= cutoff) {
             let kernel = pending_kernel(repos, codecs, &stored)?;
@@ -3362,7 +3451,7 @@ fn expire(
 
 pub(crate) fn open_transactions(
     repos: &dyn Repositories,
-) -> Result<Vec<StoredTransaction>, RefreshError> {
+) -> Result<Vec<StoredTransaction>, StoreError> {
     let mut open = Vec::new();
     for account in repos.accounts()? {
         open.extend(

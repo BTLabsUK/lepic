@@ -53,8 +53,8 @@ Surfaces:
 
 - FFI: `relay_cancel_transaction(tx_id)`, `TransactionDetails.relay_cancellable`, error kind
   `CancelledOnRelay` (code 115).
-- CLI: `lepic tx cancel TX_ID [--local-only]` asks the mailbox first when the transaction is
-  mailbox-cancellable, then always runs the local cancel. JSON `relay` is `cancelled`,
+- CLI: `lepic tx cancel TX_ID [--local-only]` runs the local cancel first and asks the mailbox only
+  when that succeeded and the transaction was filed there. JSON `relay` is `cancelled`,
   `not_found_or_not_participant`, `no_relay_id`, `unsupported` or `failed` (with `relay_error`).
   A send the mailbox refuses as cancelled exits 7 and has serve error code `cancelled_on_relay`.
 - `POST /payments/{id}/cancel` in `lepic serve` stays local-only.

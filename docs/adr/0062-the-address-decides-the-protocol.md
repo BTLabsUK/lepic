@@ -164,12 +164,14 @@ addresses. Their open pain is a payment that gets no answer, and both pin a LEPI
 - `GET /payments/{id}` finds a payment by id or alias without loading every transaction. Delivery
   state moves into tables with an index on both.
 - `state_reason` gains values for an expiry: no answer before expiry, and not mined.
-- A third expiry reason, `expired_rejected_by_node`: the wallet's own node's pool refused every
-  push of a finalized send. Only the node's own pool refusal counts as refused; every other
-  error (a proxy's 502 or 504, a timeout, an answer the wallet does not recognise) counts as
-  unreachable and keeps the send open. The ended send keeps its kernel watch, so a transaction
-  mined later still shows as confirmed. "Not mined" keeps only its existing case. An answered
-  payment that the node accepted once never expires by itself.
+- A third expiry reason, `expired_rejected_by_node`, names a stored send that ended after the
+  wallet's own node's pool refused every push of it. Only the node's own pool refusal counts as
+  refused; every other error (a proxy's 502 or 504, a timeout, an answer the wallet does not
+  recognise) counts as unreachable. The ended send keeps its kernel watch, so a transaction mined
+  later still shows as confirmed. "Not mined" names an answered payment that ended at
+  its cutoff without being mined, such as a received payment its sender never posted. A payment of this
+  wallet that is signed never expires at its cutoff, whatever the node answered: another node may
+  still mine it, so its coins stay locked until it is mined or the owner recovers them.
 - `GET /status` also carries the node tip as the last refresh saw it, with the time it last moved,
   open-payment counts per state, and the oldest payment awaiting an answer and the oldest
   finalized one. These fields only add data and never query the node.
@@ -185,7 +187,7 @@ addresses. Their open pain is a payment that gets no answer, and both pin a LEPI
 
 - The core offers one last-resort action that gives the owner's coins back from any payment that
   holds them: a stuck send, a cancelled payment, or any other case. Stuck sends are handled
-  first by the re-push to the node and the expiry above; recovery is for when the owner wants
+  first by a push the user asks for and by the expiry above; recovery is for when the owner wants
   the coins back regardless.
 - The sending wallet alone builds, finalizes and posts a transaction that spends all of the
   payment's inputs to one new output of its own, for one ordinary fee paid by the sender. Once

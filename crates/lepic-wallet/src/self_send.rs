@@ -7,7 +7,7 @@
 use std::num::NonZeroUsize;
 
 use lepic_node::{NodeApi, Propagation};
-use lepic_primitives::amount::Amount;
+use lepic_primitives::amount::{Amount, Fee};
 use lepic_slate::codec::EncodeContext;
 use lepic_slate::model::SlateId;
 use lepic_store::{OutputRecord, StoreError, TxId, WalletStore};
@@ -107,23 +107,29 @@ where
         request: SelfSendRequest,
         propagation: Propagation,
     ) -> Result<SelfSent, SelfSendError> {
-        self.send_to_self_as(options, request, propagation, None)
+        self.send_to_self_as(options, request, propagation, None, None)
             .await
     }
 
     /// [`Wallet::send_to_self`] under the caller's `slate_id`, so that a repeat cannot make a
     /// second one. Fails, storing nothing, with [`SendError::SlateIdTaken`] when the wallet
-    /// already stores that slate id, as [`Wallet::send`] does.
+    /// already stores that slate id, and with [`SendError::FeeAboveMaximum`] when it needs a
+    /// fee above `max_fee`, as [`Wallet::send`] does.
     pub async fn send_to_self_as(
         &self,
         options: SelectionOptions,
         request: SelfSendRequest,
         propagation: Propagation,
         slate_id: Option<SlateId>,
+        max_fee: Option<Fee>,
     ) -> Result<SelfSent, SelfSendError> {
-        self.self_send_chosen(options, propagation, slate_id, move |outputs, selection| {
-            selection::select_to_self(outputs, selection, &request)
-        })
+        self.self_send_chosen(
+            options,
+            propagation,
+            slate_id,
+            max_fee,
+            move |outputs, selection| selection::select_to_self(outputs, selection, &request),
+        )
         .await
     }
 
@@ -133,6 +139,7 @@ where
         options: SelectionOptions,
         propagation: Propagation,
         slate_id: Option<SlateId>,
+        max_fee: Option<Fee>,
         choose: impl Fn(&[OutputRecord], &SelectionRequest) -> Result<Selection, SelectionError>
         + Send
         + 'static,
@@ -181,6 +188,15 @@ where
                         options.request(Amount::ZERO, tip, base_fee),
                     )?;
                     let chosen = choose(&outputs, &request).map_err(SendError::from)?;
+                    if let Some(max_fee) = max_fee
+                        && chosen.fee > max_fee
+                    {
+                        return Err(SendError::FeeAboveMaximum {
+                            fee: chosen.fee,
+                            max_fee,
+                        }
+                        .into());
+                    }
                     let request = SendRequest {
                         minimum_confirmations: options.minimum_confirmations,
                         max_outputs: options.max_outputs,

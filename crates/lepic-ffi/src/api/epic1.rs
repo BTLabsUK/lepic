@@ -99,7 +99,8 @@ impl EpicWallet {
     /// message the link asks; an empty `message`, or one of spaces only, pays without one. The
     /// payment is stored, then posted to the link's first `http` or `tor` entry. A post that was
     /// not sent, or was refused, goes to the next entry at once; one sent and not answered stays on
-    /// its entry and is posted again later. A link without such entries is posted to the payee's
+    /// its entry. The wallet posts the payment in this call only: one no entry took waits for
+    /// [`EpicWallet::epic1_post_next`]. A link without such entries is posted to the payee's
     /// delivery mailbox on each mailbox of the list not known to lack mux/1, or on those of
     /// `mailboxes` alone when it names any: the payee's own, given by the user. The payee answers
     /// on the relay it read the payment from, or in the reply to an `http` or `tor` post. The
@@ -116,7 +117,9 @@ impl EpicWallet {
     /// `mailboxes`, `NoSharedMailbox` before anything is stored when a payment to the
     /// payee's mailbox would go through a list that keeps none of the shipped mailboxes and
     /// `mailboxes` names none (the message names the shipped ones; ask the user for the
-    /// payee's mailbox), and as `send` fails.
+    /// payee's mailbox), and as `send` fails. A lock during the call can return `Cancelled` for a
+    /// payment that is stored, and that goes out only with [`EpicWallet::epic1_post_next`]: read
+    /// the transactions again before a new payment is offered.
     #[allow(clippy::too_many_arguments)] // The app's send form, one value per field.
     pub async fn epic1_pay(
         &self,
@@ -142,6 +145,25 @@ impl EpicWallet {
                     require_proof,
                 )
                 .await
+        })
+        .await
+    }
+
+    /// Posts the stored payment `slate_id` again, the same bytes, because the user asked: to
+    /// the entry of its link that follows those it was posted to, or, when none is left and no
+    /// entry took it, to the last one again. A payment stored and never posted goes to its
+    /// first entry. The payee answers one payment, however often it arrives.
+    ///
+    /// Fails with `Epic1NotFound` when no payment waits for a post, `Epic1Finalized` once it was
+    /// finalized, and `Epic1NoMoreRelays` when an entry took it and no other is left, or its
+    /// cutoff passed.
+    pub async fn epic1_post_next(
+        &self,
+        slate_id: String,
+        relay_mode: ContactRelayMode,
+    ) -> Result<Epic1Paid, WalletError> {
+        self.run("epic1_post_next", |session| async move {
+            session.epic1_post_next(&slate_id, relay_mode).await
         })
         .await
     }

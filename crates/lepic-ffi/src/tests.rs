@@ -14,6 +14,7 @@ use crate::session::SeedOrigin;
 use crate::vault_port::VAULT_KEY;
 
 mod address_signature;
+mod approval;
 mod contact;
 mod epic1;
 mod http;
@@ -655,6 +656,8 @@ async fn send_tor_takes_the_send_options_of_the_other_sends() {
         strategy: crate::api::types::SelectionStrategy::All,
         change_outputs: 11,
         exclude_outputs: Vec::new(),
+        slate_id: None,
+        max_fee: None,
     };
 
     let sent = wallet

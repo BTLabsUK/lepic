@@ -226,10 +226,39 @@ session holds the list in memory only. The CLI keeps its list in `settings.toml`
   the list holds none of the shipped mailboxes and `mailboxes` is empty, it fails with
   `NoSharedMailbox`, whose `message` names the shipped mailboxes, and stores nothing.
 - `message`: `None` takes the link's message; an empty or blank string pays without one.
+- `options.slate_id` and `options.max_fee` bind the payment to one approval, as in every call that
+  takes `SendOptions`: a second payment under the id fails with `SlateIdTaken`, a higher fee with
+  `FeeAboveMaximum`.
+- `Epic1Paid`: with `posted` `None` no entry took the payment; it is stored, and only
+  `epic1_post_next` posts it. An attempt a mailbox refused has a `refusal` with its words, the wait
+  it asked for and whether it is `retryable`. A lock during the call can return `Cancelled` for a
+  stored payment, so read the transactions before paying again.
 - `epic1_restore(relay_mode)` returns `Epic1Restored`: how many payments it took, and in
   `not_read` each mailbox it could not read with the reason (`NoPush`, `NotAnswering`,
   `SlotsLeftOut`). A mailbox not read is no failure of the call; it fails with
   `TransportFailed` only when no mailbox could be read.
+
+### Cancel and recover
+
+- `cancel_transaction(tx_id)` cancels a transaction that was not pushed to the node, or that the
+  node refused at every push, and unlocks its outputs. It returns `Cancelled`, `AlreadyCancelled`,
+  or `SpentElsewhere` when another wallet on the phrase spent an input of it. A `Posted` send, a
+  `Finalized` one with a push the node took or did not answer or that `finished_payment` gave out,
+  and a payment of an invoice this wallet signed fail with `NeedsSpendBack`.
+  `TransactionDetails.needs_spend_back` says so before the call. A send to this wallet is one
+  payment: once pushed or given out, the cancel of either entry fails naming the outgoing entry.
+- `recover_transaction(tx_id)` builds a send to this wallet that spends the send's own inputs and
+  pushes it, once `TransactionDetails.recoverable` says it can. The send is `Cancelled` when the
+  recovery is `Done`. The recovery pays the fee of its inputs: 0.004 EPIC for one input, 0.003 for
+  two, 0.002 for three and 0.001 for four or more.
+- A cancel and a recovery fail with `InPool` or `OnChain` when the node holds the kernel, and with
+  `PoolUnread` when the node did not answer the pool read.
+- A signed payment, a `Finalized` or `Posted` send or a paid invoice, stays as it is past its
+  time limit with its coins locked, until it is mined, recovered, or cancelled where `cancel_transaction` allows it. It also ends when another wallet on the phrase spends its inputs (`SpentElsewhere`), and a signed payment whose inputs a reorganisation took ends `Expired` with `InputsReorged` if they stay gone for 60 blocks.
+  `TransactionDetails.post_cutoff_height` is the height from which `repost_transaction` no longer
+  posts it; it can be earlier than `ttl_cutoff_height`.
+- `relay_cancel_transaction(tx_id)` asks the Epicbox relay to cancel a transaction for both
+  parties. It changes nothing in this wallet.
 
 ### Polling and connections
 
@@ -274,7 +303,8 @@ Every failing call returns a `WalletError`:
 |---|---|
 | `kind`, `code` | The `WalletErrorKind` and its number |
 | `message` | Text for logs; it may change |
-| `tx_id` | The stored transaction, when the failure left one |
+| `tx_id` | The stored transaction, when the failure left one. For `SlateIdTaken`, the payment made earlier under the id |
+| `needed_fee` | For `FeeAboveMaximum`, the fee the payment needs, in base units |
 | `set_aside` | The file a damaged database was moved to, for `DamagedDatabase` and `DamagedKept` |
 | `retry_after_secs` | The seconds a mailbox or peer asked to wait before the post goes again (a rate limit or a full slot), when the refusal named a wait |
 | `mailbox` | The mailbox, `host[:port]`, that refused a post, or that an epic1 link of an earlier release names, when the error says which |
@@ -302,7 +332,7 @@ another kind.
 | 15 | `Locked` | The wallet handle is locked; open it again |
 | 16 | `ForeignWallet` | The directory holds another wallet's or network's database |
 | 17 | `SecretStore` | The app's store failed or returned damaged data |
-| 18 | `NotPosted` | Finalized and stored, but the node refused it; repost it |
+| 18 | `NotPosted` | Finalized and stored, but the node refused it or did not answer. The wallet does not post it again by itself; `repost_transaction` does. Do not pay again while it is open |
 | 19 | `Cancelled` | Stopped by `lock`, `cancel_scan` or `set_servers` |
 | 20 | `Unsupported` | Not available in this build or configuration |
 | 21 | `Panic` | A defect inside LEPIC; the wallet stays usable |
@@ -378,7 +408,7 @@ another kind.
 | 111 | `Epic1WrongNetwork` | The link is for another network |
 | 112 | `NotAnEpic1Link` | The text is not an epic1 link |
 | 113 | `WalletTooNew` | A newer LEPIC wrote the database; update the app |
-| 115 | `CancelledOnRelay` | The relay refused the slate because the other party cancelled it there; the transaction stays as it is here, its inputs locked until it is cancelled or expires |
+| 115 | `CancelledOnRelay` | The relay refused the slate because the other party cancelled it there; the transaction stays as it is here, its inputs locked until it is cancelled, or expires if it is not signed |
 | 116 | `RecoveryOpen` | The send has a recovery that is not done or failed |
 | 117 | `NotRecoverable` | The transaction cannot be recovered |
 | 118 | `SlateTooLarge` | The slate, or the answer to it, is longer than the mailbox takes; nothing was stored |
@@ -389,7 +419,19 @@ another kind.
 | 123 | `LastMailbox` | The last mailbox of the list cannot go |
 | 124 | `DamagedKept` | A damaged database was set aside earlier and is kept, and no database replaced it. Nothing was made; opening again gives this again. `set_aside` names the file. `start_over` (or `start_over_with_pin`) makes a new, empty database when the user asks |
 | 125 | `EarlierEpic1Address` | The text is an epic1 address or link of LEPIC 0.5 or earlier, which this version cannot read. Nothing was stored. `mailbox` names the link's mailbox when it has one. Ask for the payee's Epicbox address or an epic1 address or link from an updated wallet |
-| 126 | `InputsReorged` | The node refused the transaction because a reorganisation took the blocks of coins it spends. It stays finalized or posted, its coins held; a refresh posts it again once those coins are mined again, `repost_transaction` tries now, a cancel gives it up |
+| 126 | `InputsReorged` | The node refused the transaction because a reorganisation took the blocks of coins it spends. It stays finalized or posted, its coins held. `repost_transaction` posts it again once those coins are mined again; the wallet does not do it by itself |
+| 127 | `NeedsSpendBack` | The transaction left the wallet (a send the node took or did not answer or that `finished_payment` gave out, or a paid invoice), and the node's pool does not hold it, so the chain may still mine it: `cancel_transaction` refuses it. `recover_transaction` spends its inputs back to this wallet |
+| 128 | `PoolUnread` | The node did not answer the read of its transaction pool, so a transaction it may hold is not cancelled or recovered. Nothing changed |
+| 129 | `SignInBadLink` | The text is not a sign-in request this wallet accepts. Nothing was signed |
+| 130 | `SignInExpired` | The sign-in request expired, or expires more than 10 minutes from now. Nothing was signed |
+| 131 | `SignInWrongNetwork` | The sign-in request is for the other network. Nothing was signed |
+| 132 | `SignInNotRelated` | The primary site's list does not name the site that asks. Nothing was signed |
+| 133 | `SignInRelatedUnavailable` | The primary site's list could not be read or is malformed. Nothing was signed |
+| 134 | `SignInSiteRefused` | The site answered the signed answer with an error status |
+| 135 | `SignInSiteUnreachable` | The site could not be reached with the signed answer |
+| 136 | `FeeAboveMaximum` | The payment needs a higher fee than `max_fee` allows; nothing was stored. `needed_fee` names it |
+| 137 | `SlateIdTaken` | The wallet stores a transaction under the given slate id already; nothing new was stored. `tx_id` names the payment made under it, and is `None` when the id belongs to an incoming transaction or a declined send. Read that payment's state and show it; when it was cancelled, a new approval needs a new id. Any UUID is accepted as an id, a random one is best |
+| 138 | `InPersonSameCode` | Another answer to the in-person code has the same check code, so the code does not tell which one the other screen shows. Nothing was finalized; cancel and start again |
 
 ## Building the native libraries
 

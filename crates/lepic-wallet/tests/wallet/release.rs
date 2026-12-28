@@ -541,6 +541,78 @@ impl Releasing {
     }
 }
 
+both_stores!(a_released_sends_change_another_wallet_spent_does_not_return);
+/// Another wallet of the same seed spent the change before this one saw the send mined, so the
+/// chain no longer holds it: it never counts here.
+fn a_released_sends_change_another_wallet_spent_does_not_return() {
+    let releasing = Releasing::posted();
+    let change = releasing.change().remove(0);
+    let releasing = releasing.released_by_an_earlier_version();
+    releasing.mined_elsewhere_at(RELEASED_AT);
+    releasing.harness.node.update_chain(|chain| {
+        for output in &mut chain.outputs {
+            if output.commitment == change.id.commitment {
+                output.spent = true;
+            }
+        }
+    });
+
+    releasing.refresh();
+
+    assert_eq!(releasing.state(), TxState::Confirmed);
+    let stored = releasing
+        .outputs()
+        .into_iter()
+        .find(|output| output.id == change.id)
+        .unwrap();
+    assert_eq!(stored.status, OutputStatus::Spent);
+    assert_eq!(releasing.balance().total, Amount::ZERO);
+    let history = releasing.history();
+    assert!(
+        history
+            .iter()
+            .any(|entry| entry.transaction.id != releasing.tx_id
+                && entry.transaction.entry.amount_debited == change.amount),
+        "the spend is in the history: {history:?}"
+    );
+}
+
+both_stores!(a_released_send_waits_for_the_answer_about_its_change);
+/// The node answers for the wallet's coins and for the kernel, but not for the change: nothing
+/// is confirmed on half an answer, and the next refresh decides it.
+fn a_released_send_waits_for_the_answer_about_its_change() {
+    let releasing = Releasing::posted().released_by_an_earlier_version();
+    releasing.mined_elsewhere_at(RELEASED_AT);
+    let node = &releasing.harness.node;
+    // The change is asked for once the kernel is found.
+    node.fail_next_after("get_kernel", "get_outputs", MockFailure::Unreachable);
+    let before = node.calls().len();
+
+    let outcome = releasing
+        .harness
+        .block_on(releasing.wallet.refresh())
+        .unwrap();
+
+    let calls = node.calls()[before..].to_vec();
+    let RefreshOutcome::Refreshed(summary) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(summary.skipped_payments, 1, "{calls:?}");
+    assert_eq!(calls.last().map(String::as_str), Some("get_outputs"));
+    assert_eq!(releasing.state(), TxState::Cancelled);
+    assert!(
+        releasing
+            .change()
+            .iter()
+            .all(|output| output.status != OutputStatus::Unspent)
+    );
+
+    releasing.refresh();
+
+    assert_eq!(releasing.state(), TxState::Confirmed);
+    assert_eq!(releasing.change()[0].status, OutputStatus::Unspent);
+}
+
 both_stores!(cancel_asks_the_node_pool_before_its_chain);
 fn cancel_asks_the_node_pool_before_its_chain() {
     let releasing = Releasing::refused();

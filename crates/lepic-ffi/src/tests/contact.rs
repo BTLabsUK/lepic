@@ -146,7 +146,7 @@ pub(super) async fn pair(anna: &EpicWallet, ben: &EpicWallet) -> (String, String
 }
 
 /// Pairs and confirms the words on both sides.
-async fn verified_pair(anna: &EpicWallet, ben: &EpicWallet) -> (String, String) {
+pub(super) async fn verified_pair(anna: &EpicWallet, ben: &EpicWallet) -> (String, String) {
     let (anna_side, ben_side) = pair(anna, ben).await;
     anna.pairing_sas(anna_side.clone(), SasDecision::Match, Online)
         .await
@@ -704,9 +704,11 @@ async fn a_slate_sent_through_the_mailbox_is_answered_through_the_outbox() {
     let (anna_side, ben_side) = pair(&anna, &ben).await;
     let slate = anna.create_send_slate(EPIC, 1, None, None).await.unwrap();
 
-    anna.contact_post_slate(anna_side.clone(), slate.tx_id, None, Online)
+    let delivered = anna
+        .contact_post_slate(anna_side.clone(), slate.tx_id, None, Online)
         .await
         .unwrap();
+    assert!(delivered);
     let outbox = anna.contact_outbox(anna_side.clone()).await.unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].slate_id, slate.slate_id);
@@ -742,22 +744,28 @@ async fn a_slate_sent_through_the_mailbox_is_answered_through_the_outbox() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delivery_wake_delivers_the_outbox_and_reads_mailboxes() {
+async fn an_offline_payment_waits_for_send_again_and_delivery_wake_reads_the_answer() {
     let mut world = World::new();
     let anna = world.funded().await;
     let ben = world.wallet().await;
     let (anna_side, ben_side) = pair(&anna, &ben).await;
     let slate = anna.create_send_slate(EPIC, 1, None, None).await.unwrap();
-    // Offline queues the slate without posting it.
-    anna.contact_post_slate(anna_side.clone(), slate.tx_id, None, Offline)
+    // Offline queues the slate without posting it, and no delivery run posts it.
+    let delivered = anna
+        .contact_post_slate(anna_side.clone(), slate.tx_id, None, Offline)
         .await
         .unwrap();
-    assert_eq!(
-        anna.contact_outbox(anna_side.clone()).await.unwrap()[0].state,
-        OutboxState::Queued
-    );
-
+    assert!(!delivered);
+    let posts = world.relay.received("PostSlate");
     anna.delivery_wake(false).await.unwrap();
+    anna.delivery_wake(true).await.unwrap();
+    let outbox = anna.contact_outbox(anna_side.clone()).await.unwrap();
+    assert_eq!((outbox.len(), outbox[0].state), (1, OutboxState::Stuck));
+    assert_eq!(world.relay.received("PostSlate"), posts);
+
+    anna.contact_outbox_resend(outbox[0].id, Online)
+        .await
+        .unwrap();
 
     assert_eq!(
         anna.contact_outbox(anna_side).await.unwrap()[0].state,
@@ -1128,6 +1136,7 @@ fn an_error_names_the_stored_send_it_leaves_behind() {
     let tx_id = lepic_store::TxId(12);
     let undelivered = lepic_wallet::send::SendError::Undelivered {
         tx_id,
+        signed: false,
         slate_id: lepic_wallet::event::SlateId::from_bytes([7; 16]),
         source: transport_failure(),
     };

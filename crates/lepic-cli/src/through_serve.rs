@@ -661,6 +661,7 @@ mod tests {
             &["in-person", "take", "ab", "cd"],
             &["in-person", "finalize", "s1", "2", "--fluff"],
             &["in-person", "answers", "s1"],
+            &["in-person", "answer", "s1"],
             &["epic1", "address"],
             &["epic1", "pay", "epic:epic1x"],
             // A cutoff travels in the command; serve applies it.

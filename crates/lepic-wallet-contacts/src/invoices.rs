@@ -27,14 +27,15 @@ use super::collect::Told;
 use super::keys::{contact_network, signing_key};
 use super::quarantine::QuarantineReason;
 use super::{ContactError, ContactRelays, LockedRng, RelayMode};
-use crate::outbox::{contact_rows, waiting};
-use crate::{ContactBook, file_method};
+use crate::outbox::queue_for_contact;
+use crate::{ContactBook, carry, file_method, invoice_error};
 use lepic_primitives::error_chain::ErrorChain;
 use lepic_wallet::event::{ContactInvoiceEvent, ContactSlateEvent, Event};
 use lepic_wallet::invoice::{InvoiceError, InvoiceRequest, IssuedInvoice, PaidInvoice, PayRequest};
 use lepic_wallet::notice::{Notice, Payload, classify_text};
 use lepic_wallet::ports::{SecretVault, StoreOpener};
 use lepic_wallet::receive::{ReceiveError, ReceiveRequest, legacy_codecs};
+use lepic_wallet::send::StoreCarried;
 use lepic_wallet::{Asked, Note, NoticeFrom, Screened, SlateFormat, Taken, Via};
 
 /// Requests for the same amount from one contact within this window are grouped, so the user
@@ -281,7 +282,20 @@ where
         if record.state != ContactState::Verified {
             return Err(ContactError::NotVerified);
         }
-        let (tx_id, slate, wire) = self
+        let reference = details
+            .reference
+            .as_deref()
+            .map(lepic_contact::Reference::new)
+            .transpose()
+            .map_err(ContactError::Name)?;
+        let content = Content {
+            purpose: Some(details.purpose),
+            reference,
+            expires: details.expires,
+            ..Content::new(MessageType::Slate, Vec::new())
+        };
+        let carried = self.carried_slate(contact_id, SlateStage::Invoice1, content, false)?;
+        let (tx_id, slate, _) = self
             .wallet
             .issue_unsent_as(
                 &file_method(),
@@ -290,42 +304,10 @@ where
                     to: Destination::new(peer_mailbox),
                 },
                 slate_id,
+                Some(carried),
             )
             .await
-            .map_err(ContactError::Invoice)?;
-        let reference = details
-            .reference
-            .as_deref()
-            .map(lepic_contact::Reference::new)
-            .transpose()
-            .map_err(ContactError::Name)?;
-        let envelope = self
-            .seal_for_contact(
-                &record,
-                Content {
-                    purpose: Some(details.purpose),
-                    reference,
-                    expires: details.expires,
-                    ..Content::new(MessageType::Slate, wire.as_bytes().to_vec())
-                },
-            )
-            .await?;
-        let slate_uuid = uuid(slate.id());
-        let session = self.wallet.session()?;
-        self.contact_work(move |_, _| {
-            Ok(session.store.write(|repos| {
-                link_slate(repos, slate_uuid, contact_id)?;
-                lepic_wallet::contact_link::link_tx(repos, tx_id, contact_id)
-            })?)
-        })
-        .await?;
-        self.enqueue_armored(
-            contact_id,
-            slate_uuid,
-            SlateStage::Invoice1,
-            super::native::armor_slate(&envelope, false),
-        )
-        .await?;
+            .map_err(invoice_error)?;
         self.deliver_soon(relays).await;
         info!(tx_id = %tx_id, "invoice issued to a contact");
         Ok(IssuedInvoice {
@@ -400,7 +382,7 @@ where
 
     /// Pays a parked invoice from a contact after the user approved it (RFC 0002 12.3): the I2
     /// is stored as by [`Wallet::pay_invoice`], sealed and signed to the contact and queued for
-    /// its mailbox, then the outbox runs once when relays may be reached.
+    /// its mailbox, then posted once when relays may be reached.
     ///
     /// Fails with [`ContactError::Invoice`] carrying [`InvoiceError::NotParked`] when no invoice
     /// from a contact with that id waits, [`ContactError::NotVerified`] when its contact is no
@@ -450,6 +432,12 @@ where
         let i1 = file
             .decode(network, &wire)
             .map_err(|_| ContactError::NotASlate)?;
+        let carried = self.carried_slate(
+            contact_id,
+            SlateStage::Invoice2,
+            Content::new(MessageType::Slate, Vec::new()),
+            native,
+        )?;
         let paid = self
             .wallet
             .pay_decoded(
@@ -457,20 +445,12 @@ where
                 i1,
                 request,
                 Some(Destination::new(parked.sender_address)),
+                Some(carried),
             )
             .await
-            .map_err(ContactError::Invoice)?;
-        self.answer_contact(
-            contact_id,
-            paid.tx_id,
-            slate_uuid,
-            SlateStage::Invoice2,
-            &paid.reply,
-            native,
-        )
-        .await?;
+            .map_err(invoice_error)?;
         drop(turn);
-        self.deliver_soon(relays).await;
+        self.deliver_payment(relays, slate_uuid).await;
         info!(tx_id = %paid.tx_id, "contact invoice paid");
         let format = if native {
             SlateFormat::Native
@@ -480,20 +460,47 @@ where
         Ok((paid, format))
     }
 
-    /// Links the slate and the transaction to the contact, seals `reply` to it, signed, and
-    /// queues it for the contact's mailbox; `native` as [`Self::send_answer`] takes it.
-    async fn answer_contact(
+    /// What an invoice to the contact or a payment of its invoice stores in its own write: the
+    /// slate and the transaction linked to the contact, and `content` with the slate of `stage`
+    /// as its body, sealed and signed to the contact and queued for its mailbox; `native` as
+    /// [`Self::send_answer`] takes it. A slate another contact holds is refused.
+    fn carried_slate(
         &self,
         contact_id: ContactId,
-        tx_id: TxId,
-        slate_id: Uuid,
         stage: SlateStage,
-        reply: &WireSlate,
+        content: Content,
         native: bool,
-    ) -> Result<(), ContactError> {
-        self.link_exchange(contact_id, tx_id, slate_id).await?;
-        self.send_answer(contact_id, slate_id, stage, reply, native)
-            .await
+    ) -> Result<StoreCarried, ContactError> {
+        let network = self.wallet.config().network;
+        let session = self.wallet.session()?;
+        Ok(carry(move |repos, send, rng| {
+            let slate_id = uuid(send.slate_id);
+            if !link_slate(repos, slate_id, contact_id)? {
+                return Err(ContactError::UnknownTransaction);
+            }
+            lepic_wallet::contact_link::link_tx(repos, send.tx_id, contact_id)?;
+            let record = repos
+                .contact(contact_id)?
+                .ok_or(ContactError::UnknownContact)?;
+            let class = super::private::class_of(repos, &record)?;
+            let content = Content {
+                body: send.v3.to_vec(),
+                ..content.clone()
+            };
+            let envelope = seal_to_record(
+                &session.keychain,
+                network,
+                &record,
+                &class,
+                content,
+                native,
+                send.now,
+                &mut LockedRng(rng),
+            )?;
+            let payload = super::native::armor_slate(&envelope, native);
+            queue_for_contact(repos, contact_id, slate_id, stage, payload, send.now)?;
+            Ok(())
+        }))
     }
 
     /// Records the exchange of `slate_id` and `tx_id` with the contact.
@@ -824,12 +831,11 @@ where
                     }));
                 Ok(Handled::Stored)
             }
-            // Finalized and stored, but the node did not take it: the host hears of it now,
-            // and the message stays so the next collect finalizes it again from the stored
-            // slate and posts it again, as the Epicbox inbox does.
+            // Finalized and stored, but the node did not take it: the host hears of it and is
+            // the only one to post it again. The message is settled, as in the Epicbox inbox.
             Err(
                 lepic_wallet::finalize::FinalizeError::NotPosted { tx_id, source, .. }
-                | lepic_wallet::finalize::FinalizeError::InputsReorged { tx_id, source },
+                | lepic_wallet::finalize::FinalizeError::InputsReorged { tx_id, source, .. },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "answer from a contact finalized but not posted");
                 self.wallet
@@ -839,7 +845,7 @@ where
                         slate_id: slate.id(),
                         amount: slate.amount(),
                     }));
-                Ok(Handled::Later)
+                Ok(Handled::Stored)
             }
             Err(error) if !lepic_wallet::inbox::finalize_is_permanent(&error) => Ok(Handled::Later),
             // The contact answered a send cancelled here and waits for it to be posted: it
@@ -886,7 +892,7 @@ where
             }
             Err(
                 InvoiceError::NotPosted { tx_id, source, .. }
-                | InvoiceError::InputsReorged { tx_id, source },
+                | InvoiceError::InputsReorged { tx_id, source, .. },
             ) => {
                 warn!(tx_id = %tx_id, error = %ErrorChain(&source), "payment from a contact finalized but not posted");
                 self.wallet.emit(Event::InvoiceFinalized(
@@ -895,10 +901,24 @@ where
                         slate_id: slate.id(),
                     },
                 ));
-                Ok(Handled::Later)
+                Ok(Handled::Stored)
             }
             Err(error) if !lepic_wallet::inbox::invoice_finalize_is_permanent(&error) => {
                 Ok(Handled::Later)
+            }
+            // The contact paid an invoice that had ended here and waits with locked coins: it
+            // hears again that the invoice is withdrawn, once while that notice waits.
+            Err(
+                error @ InvoiceError::NotFinalizable {
+                    tx_id,
+                    state: TxState::Cancelled | TxState::Expired,
+                },
+            ) => {
+                debug!(slate_id = %slate.id(), error = %ErrorChain(&error), "payment from a contact of an ended invoice");
+                if let Err(hold) = self.wallet.notify_withdrawn(tx_id).await {
+                    warn!(tx_id = %tx_id, error = %ErrorChain(&hold), "withdrawn notice not queued for the contact");
+                }
+                Ok(Handled::Stored)
             }
             Err(error) => {
                 warn!(slate_id = %slate.id(), error = %ErrorChain(&error), "payment from a contact not finalized");
@@ -951,30 +971,16 @@ where
         slate: &lepic_slate::model::Slate,
         note: Option<Note>,
     ) -> Result<lepic_epicbox::Handled, ContactError> {
-        let slate_uuid = uuid(slate.id());
-        let session = self.wallet.session()?;
-        let waiting = self
-            .contact_work(move |_, _| {
-                Ok(session.store.read(|repos| {
-                    Ok::<_, StoreError>(contact_rows(repos, contact_id)?.iter().any(|stored| {
-                        stored.entry.payment_id == slate_uuid
-                            && stored.entry.notice
-                            && waiting(stored.entry.state)
-                    }))
-                })?)
-            })
-            .await?;
-        if waiting {
-            debug!("slate from a contact refused again; its declined still waits");
-            return Ok(lepic_epicbox::Handled::Stored);
-        }
         let notice = Notice::Declined {
             slate_id: slate.id(),
             reason: None,
             note,
         };
-        self.send_contact_notice(contact_id, notice).await?;
-        info!(slate_id = %slate.id(), "slate from a contact refused");
+        if self.send_contact_notice(contact_id, notice).await? {
+            info!(slate_id = %slate.id(), "slate from a contact refused");
+        } else {
+            debug!("slate from a contact refused again; its declined still waits");
+        }
         Ok(lepic_epicbox::Handled::Stored)
     }
 
@@ -1182,15 +1188,21 @@ where
             })
             .await?;
         info!("contact invoice declined");
-        self.send_contact_notice(
-            contact_id,
-            Notice::Declined {
-                slate_id,
-                reason: None,
-                note: None,
-            },
-        )
-        .await
+        self.tell_declined(contact_id, slate_id).await;
+        Ok(())
+    }
+
+    /// Queues the sealed `declined` of an invoice already deleted. A failure is only logged: the
+    /// invoice stays declined, and the issuer's copy ends at its cutoff.
+    async fn tell_declined(&self, contact_id: ContactId, slate_id: SlateId) {
+        let notice = Notice::Declined {
+            slate_id,
+            reason: None,
+            note: None,
+        };
+        if let Err(error) = self.send_contact_notice(contact_id, notice).await {
+            warn!(%slate_id, error = %error, "issuer not told that its invoice was declined");
+        }
     }
 
     /// Declines and deletes every unpaid invoice parked from the contact (RFC 0002 11.1), each
@@ -1208,15 +1220,8 @@ where
             })
             .await?;
         for slate_id in &declined {
-            self.send_contact_notice(
-                contact_id,
-                Notice::Declined {
-                    slate_id: SlateId::from_bytes(slate_id.into_bytes()),
-                    reason: None,
-                    note: None,
-                },
-            )
-            .await?;
+            self.tell_declined(contact_id, SlateId::from_bytes(slate_id.into_bytes()))
+                .await;
         }
         Ok(declined.len())
     }

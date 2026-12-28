@@ -46,7 +46,7 @@ source `EpicCash/epic-epicbox-docker` (`app_mongo.js`, `epicboxlib_source/`) at 
 
 `Busy` is what an overloaded relay answers (epic-epicbox-docker PR 11 sends it, with no
 description). A wait is never named. LEPIC takes it as passing on every request: a `PostSlate`
-answered `Busy` is retried by the outbox on its back-off and never ends the payment; a
+answered `Busy` is retried by the outbox on its back-off and never ends the payment, except a post that pays, which is not retried and which the user sends again; a
 `Subscribe` answered `Busy` ends the session and listen mode reconnects with back-off; a `Made`
 answered `Busy` leaves the message on the relay, which delivers it again.
 
@@ -253,8 +253,8 @@ address.
   stored. A message to a mailbox is posted from the sender's own mailbox key.
 - The plaintext is the armored sealed envelope (`BEGINEPICSEALED.`). A plain payload, an
   anonymous envelope, or one signed by any key but the contact's is acknowledged and dropped.
-- An outbox entry is posted at once and retried after 30 s, 2 min, 10 min, then every 30 min. An
-  entry undelivered after 24 hours is reported as stuck (`lepic-wallet-contacts/src/outbox.rs`).
+- An outbox entry is posted at once and retried after 30 s, 2 min, 10 min, then every 30 min; a post that pays is not retried and is
+  reported as stuck at once. Any other entry undelivered after 24 hours is reported as stuck (`lepic-wallet-contacts/src/outbox.rs`).
 - A contact update whose card names another relay is stored and the mailbox in use stays. The
   event `Event::ContactRelayMoveRequested` tells the host, which may apply the move with
   `ContactBook::apply_relay_move`. The old mailbox is then drained for 7 days and queued entries

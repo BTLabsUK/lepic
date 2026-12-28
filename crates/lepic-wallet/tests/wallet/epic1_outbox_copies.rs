@@ -57,12 +57,10 @@ fn copy(mailbox: &str, state: CopyState, attempts: u32) -> (String, CopyState, u
     (mailbox.to_owned(), state, attempts)
 }
 
-/// A payment to three mailboxes of which two refuse is posted at once, on the one that took
-/// it, and the two are stored as owed. The next outbox run posts to them again: the one that
-/// takes it now is stored as a taker, the one that still refuses is owed again on a longer
-/// back-off and is not asked before it.
+/// A payment to three mailboxes of which two refuse is posted at once, on the one that took it,
+/// and is owed to neither of the two: no outbox run posts to them.
 #[test]
-fn a_payment_two_of_three_mailboxes_refuse_is_posted_and_tried_again_on_the_two() {
+fn a_payment_two_of_three_mailboxes_refuse_is_posted_and_not_tried_again_on_the_two() {
     let world = World::new();
     world.confirm_tips();
     world.relay.set_relays_apart(true);
@@ -76,47 +74,23 @@ fn a_payment_two_of_three_mailboxes_refuse_is_posted_and_tried_again_on_the_two(
     assert_eq!(paid.posted, Some(0));
     let row = rows(&world.payer, paid.slate_id).remove(0);
     assert_eq!(row.entry.state, OutboxState::Posted);
-    assert_eq!(
-        copies(&world.payer, row.id),
-        [
-            copy("far.test:443", CopyState::Owed, 1),
-            copy("relay.test:80", CopyState::Taken, 1),
-            copy("shop.test:443", CopyState::Owed, 1),
-        ]
-    );
-    let shop = delivery_mailbox(&issued.link, "shop.test").unwrap();
-    let far = delivery_mailbox(&issued.link, "far.test").unwrap();
-    assert_eq!(world.relay.pending(&shop), 0);
-    let far_posts = world.relay.received_on("far.test", "PostSlate");
+    let taken = [copy("relay.test:80", CopyState::Taken, 1)];
+    assert_eq!(copies(&world.payer, row.id), taken);
+    let posts = world.relay.received("PostSlate");
 
     world.relay.set_domain_accepted("shop.test");
-    world.payer.clock.advance(LATER);
-    due_over(&world, &world.payer, &relays);
+    for _ in 0..2 {
+        world.payer.clock.advance(LATER);
+        due_over(&world, &world.payer, &relays);
+    }
 
-    assert_eq!(
-        copies(&world.payer, row.id),
-        [
-            copy("far.test:443", CopyState::Owed, 2),
-            copy("relay.test:80", CopyState::Taken, 1),
-            copy("shop.test:443", CopyState::Taken, 1),
-        ]
-    );
-    assert_eq!(world.relay.pending(&shop), 1);
-    assert_eq!(world.relay.pending(&far), 0);
-    assert_eq!(
-        world.relay.received_on("far.test", "PostSlate"),
-        far_posts + 1
-    );
+    assert_eq!(copies(&world.payer, row.id), taken);
+    let shop = delivery_mailbox(&issued.link, "shop.test").unwrap();
+    assert_eq!(world.relay.pending(&shop), 0);
+    assert_eq!(world.relay.received("PostSlate"), posts);
     let posted = rows(&world.payer, paid.slate_id);
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].entry.state, OutboxState::Posted);
-
-    // Before its back-off the refusing mailbox is not asked again.
-    due_over(&world, &world.payer, &relays);
-    assert_eq!(
-        world.relay.received_on("far.test", "PostSlate"),
-        far_posts + 1
-    );
 }
 
 /// A payment answered on one mailbox cancels its copy on the other mailbox that took one, and

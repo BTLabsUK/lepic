@@ -544,6 +544,25 @@ API:
 curl --unix-socket ./w.sock -X POST http://lepic/api/v1/payments/SLATE_ID/cancel
 ```
 
+### Take the coins of a send back
+
+For a send that was posted, or finalized with a push the node did not refuse, and for a payment of an invoice this wallet signed: `tx cancel` refuses these with exit code 7. Recovery spends the send's inputs back to this wallet, for a fee.
+
+CLI:
+
+```bash
+lepic tx recover TX_ID
+```
+
+API:
+
+```bash
+# Allowed when the payment's actions list recover; answers 202
+curl --unix-socket ./w.sock -X POST http://lepic/api/v1/payments/SLATE_ID/recover
+```
+
+Pay again only after the send shows `cancelled` with `state_reason` `recovered`. See [Recover a send](api/README.md#recover-a-send).
+
 ### Post a transaction again
 
 CLI:

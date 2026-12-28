@@ -39,7 +39,7 @@ use lepic_wallet::event::TransactionState;
 use lepic_wallet::finalize::{FinalizeError, Posted, SlateField};
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendRequest};
-use lepic_wallet::{Event, ProofKey, ReceiveError, ReceiveRequest, WalletError};
+use lepic_wallet::{Event, PostAnswer, ProofKey, ReceiveError, ReceiveRequest, WalletError};
 use receive_harness::{Receiver, json, vector};
 use send_support::{ACCOUNT, PEER, Sender, TIP, V2Only, legacy_codecs, uuid};
 use serde_json::Value;
@@ -352,9 +352,11 @@ fn finalizing_the_same_s2_after_confirmation_changes_nothing() {
     let second = exchange.finalize(&exchange.s2).unwrap();
 
     assert!(first.pushed && !second.pushed);
+    assert_eq!(second.state, TxState::Confirmed);
     assert_eq!(
         lepic_wallet::Finalized {
             pushed: true,
+            state: TxState::Posted,
             ..second
         },
         first
@@ -408,6 +410,12 @@ fn a_failed_post_leaves_the_transaction_finalized_until_it_is_posted_again() {
     assert!(!exchange.sender.has_sender_context(uuid(exchange.slate_id)));
     assert_eq!(exchange.pushed(), 0);
 
+    // The same answer again, as a mailbox or the user hands it over, posts nothing.
+    let again = exchange.finalize(&exchange.s2).unwrap();
+    assert!(!again.pushed);
+    assert_eq!(again.state, TxState::Finalized);
+    assert_eq!(exchange.pushed(), 0);
+
     exchange.post(exchange.tx_id).unwrap();
     assert_eq!(exchange.state(), TxState::Posted);
     assert_eq!(exchange.pushed(), 1);
@@ -449,8 +457,8 @@ fn a_repeated_failed_post_raises_not_posted_once_and_a_good_post_does_not() {
     }
 }
 
-both_stores!(finalizing_again_after_a_failed_post_posts);
-fn finalizing_again_after_a_failed_post_posts() {
+both_stores!(finalizing_again_after_a_failed_post_posts_nothing);
+fn finalizing_again_after_a_failed_post_posts_nothing() {
     let exchange = exchange(request(), None);
     exchange
         .sender
@@ -459,8 +467,14 @@ fn finalizing_again_after_a_failed_post_posts() {
         .fail_next("push_transaction", MockFailure::Unreachable);
     exchange.finalize(&exchange.s2).unwrap_err();
 
-    exchange.finalize(&exchange.s2).unwrap();
+    let again = exchange.finalize(&exchange.s2).unwrap();
 
+    assert!(!again.pushed);
+    assert_eq!(again.state, TxState::Finalized);
+    assert_eq!(exchange.state(), TxState::Finalized);
+    assert_eq!(exchange.pushed(), 0);
+
+    exchange.post(exchange.tx_id).unwrap();
     assert_eq!(exchange.state(), TxState::Posted);
     assert_eq!(exchange.pushed(), 1);
 }
@@ -863,8 +877,8 @@ fn a_finalized_send_past_its_local_cutoff_is_not_pushed_again() {
     set_tip(&exchange, TIP + 2);
     let error = exchange.post(exchange.tx_id).unwrap_err();
     assert!(is_expired_at(&error, TIP + 2), "{error:?}");
-    let error = exchange.finalize(&exchange.s2).unwrap_err();
-    assert!(is_expired_at(&error, TIP + 2), "{error:?}");
+    let again = exchange.finalize(&exchange.s2).unwrap();
+    assert!(!again.pushed);
     assert_eq!(exchange.state(), TxState::Finalized);
     assert_eq!(exchange.pushed(), 0);
 
@@ -1274,8 +1288,8 @@ fn funding_and_change(sender: &Sender) -> (lepic_store::OutputRecord, lepic_stor
     (funding, change)
 }
 
-both_stores!(a_payment_a_reorganisation_takes_off_the_chain_is_posted_again);
-fn a_payment_a_reorganisation_takes_off_the_chain_is_posted_again() {
+both_stores!(a_payment_a_reorganisation_takes_off_the_chain_is_posted_only_when_asked);
+fn a_payment_a_reorganisation_takes_off_the_chain_is_posted_only_when_asked() {
     let exchange = exchange(request(), None);
     exchange.finalize(&exchange.s2).unwrap();
     let sender = &exchange.sender;
@@ -1286,8 +1300,8 @@ fn a_payment_a_reorganisation_takes_off_the_chain_is_posted_again() {
     let pushes = sender.harness.node.pushed_transactions().len();
     let mut events = sender.wallet.subscribe();
 
-    // Another branch replaces the block, past the blocks a posted send waits before it is pushed
-    // again: the funding is unspent again, and neither the change nor the kernel exists.
+    // Another branch replaces the block, past the blocks a posted send may take to reach the
+    // pool: the funding is unspent again, and neither the change nor the kernel exists.
     let (funding, change) = funding_and_change(sender);
     sender.harness.node.update_chain(|chain| {
         chain
@@ -1315,8 +1329,15 @@ fn a_payment_a_reorganisation_takes_off_the_chain_is_posted_again() {
     assert_eq!(sender.transactions().len(), entries);
     assert_eq!(
         sender.harness.node.pushed_transactions().len(),
-        pushes + 1,
-        "the reopened payment is pushed again"
+        pushes,
+        "a refresh pushes nothing"
+    );
+    let record = sender
+        .read(|repos| repos.node_post(exchange.tx_id))
+        .unwrap();
+    assert_eq!(
+        PostAnswer::of(&record, TxState::Posted),
+        PostAnswer::Dropped
     );
     let events: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
     assert!(
@@ -1328,7 +1349,17 @@ fn a_payment_a_reorganisation_takes_off_the_chain_is_posted_again() {
         "{events:?}"
     );
 
-    // Mined again on the new branch, it is confirmed at its new height.
+    // The user posts it again, once, and mined on the new branch it is confirmed at its new
+    // height.
+    sender
+        .harness
+        .block_on(sender.wallet.post(exchange.tx_id, Propagation::Stem))
+        .unwrap();
+    assert_eq!(
+        sender.harness.node.pushed_transactions().len(),
+        pushes + 1,
+        "the user posts it again"
+    );
     mine_the_send_at(&exchange, TIP + 13);
     sender.harness.block_on(sender.wallet.refresh()).unwrap();
 

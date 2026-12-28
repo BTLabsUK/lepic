@@ -396,6 +396,20 @@ where
         }))
     }
 
+    /// The height a post the user asked for checks a payment's cutoff against: the highest tip
+    /// the wallet confirmed, or before the first one the node's, checked as a payment stage
+    /// checks it. Fails with [`WalletError::Locked`], [`WalletError::Node`] or
+    /// [`WalletError::Implausible`].
+    #[instrument(skip_all, fields(wallet = %self.config().name))]
+    pub async fn cutoff_tip(&self) -> Result<Height, WalletError> {
+        if let Some(tip) = self.confirmed_tip()? {
+            return Ok(tip.height);
+        }
+        let session = self.session()?;
+        let (tip, _) = self.stage_tip(&session, WalletError::Node).await?;
+        Ok(tip)
+    }
+
     /// The chain tip a payment stage acts on, with [`peer_height_limit`]. The node answers it
     /// and [`Self::check_plausible_tip`] checks it. In an offline session
     /// ([`crate::WalletConfig::offline`]) the node is not asked: the tip is the highest one a

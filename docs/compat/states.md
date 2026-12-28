@@ -26,7 +26,7 @@ LEPIC records each of these steps as its own state.
 | outgoing `posted` | `TxSentCreated`, or `TxSentMempool` once seen in the mempool | false | posting to the node |
 | outgoing `confirmed` | `TxSent` | true | a refresh finding one of its outputs on chain, or the kernel of a watched transaction (below) |
 | outgoing `cancelled` | `TxSentCancelled` | false | the owner's cancel; a recovery once it is done; a post, refresh, cancel, recover or scan from height 0 that finds an input of an open send gone from the chain while neither the node's pool nor its chain holds its kernel |
-| outgoing `expired` | `TxSentCancelled` | false | a refresh at or past the TTL cutoff height, or the send's wallet-local cutoff when that is earlier, or 10 blocks past the cutoff for an invoice payment, once the node holds no kernel the peer could have completed |
+| outgoing `expired` | `TxSentCancelled` | false | a refresh at or past the TTL cutoff height, or the send's wallet-local cutoff when that is earlier, for a send that was never answered; or 60 blocks after a reorganisation took an input of it (below) |
 | incoming `received` | `TxReceived` | false | receiving S1 (S2 returned), or issuing an invoice (I1) |
 | incoming `finalized` | `TxReceived`, with the transaction stored | false | the invoice issuer finalizing I3 |
 | incoming `posted` | `TxReceived`, or `TxReceivedMempool` once seen in the mempool | false | the invoice issuer posting |
@@ -78,22 +78,36 @@ LEPIC differs as follows:
   any more, a reorganisation took the block that confirmed it, and the transaction leaves
   `confirmed` for `posted` when this wallet holds the final transaction (a refresh then pushes it
   again), else for `received` or `sent`. Its outputs become `unconfirmed`, the inputs it spent are
-  `locked` again, the confirmation height is cleared, a state change is raised and the warning
-  `confirmed transaction no longer on chain` is logged. A transaction whose kernel the wallet does
-  not know (a coinbase, a scan's find, another wallet's spend) and the entries of an open recovery
-  are not checked. Older confirmations cost no lookup.
-- Every open payment expires at its cutoff, finalized and posted sends, a paid invoice and the
-  incoming entry of a send to the wallet itself included, once neither the node's pool nor its
-  chain holds its kernel and no push of it is within its stem window. Its kernel stays watched,
-  so a payment mined later is confirmed.
+  `locked` again, also when a scan had set them `unspent`, the confirmation height is cleared, a
+  state change is raised and the warning `confirmed transaction no longer on chain` is logged. A
+  transaction whose kernel the wallet does not know (a coinbase, a scan's find, another wallet's
+  spend) and the entries of an open recovery are not checked. Older confirmations cost no lookup.
+- A cutoff ends only a payment that gives no coins back while it can still be mined. A TTL is not
+  part of the transaction on chain, so a signed payment can be mined after its cutoff. A payment
+  of this wallet that is signed, a `finalized` or `posted` send or a paid invoice, stays as it is
+  past its cutoff with its inputs `locked`, also when it was never pushed or refused at every
+  push. So does the incoming entry of a send to the wallet itself while the outgoing one is
+  signed. A recovery (`Wallet::recover`) moves the coins back to this wallet on chain, for a fee;
+  once it is mined, the payment can no longer be.
+- An unanswered send, a received payment, an issued invoice and both entries of an unanswered
+  send to the wallet itself expire at their cutoff, once neither the node's pool nor its chain
+  holds the kernel and no push of it is within its stem window. A known kernel stays watched, so
+  a payment mined later is confirmed.
+- While the kernel of an ended payment is watched, a coin still linked to it that was taken for
+  `spent` is asked for at each refresh and is `unspent` again once the node reports it.
 - The owner may cancel a finalized transaction unless the node's chain or pool holds its kernel.
   The owner's cancel refuses a send that left the wallet (`NeedsSpendBack`): a `posted` send, or
   a `finalized` one with a push the node did not refuse, accepted, unanswered or still in
-  flight. Only a recovery spends its inputs again. A `finalized` send never pushed, or refused
-  at every push, is cancelled, its kernel watched.
+  flight, or one whose finished payment the wallet gave out (`Wallet::finished_payment`), which
+  whoever holds it can post. Only a recovery spends its inputs again. Any other `finalized` send
+  is cancelled, its kernel watched.
 - A cancel and a recovery first ask the chain, as a refresh does for that payment. A kernel on
   chain confirms the payment and the call fails with `OnChain`. An input another wallet on the
   phrase spent closes the payment as `cancelled`, and the call succeeds with `SpentElsewhere`.
+- A scan that finds the input of a confirmed payment unspent looks for the payment's kernel. When
+  the chain no longer holds it, the scan reopens the payment as a refresh does and locks the
+  input. A payment that confirmed 1,440 blocks or more ago stays `confirmed`, as in a refresh, and
+  its input is `unspent`.
 - A scan from height 0 ends with a refresh, so it confirms a mined payment and closes one that
   can never be mined. It reports each payment still open that holds coins. With
   `delete_unconfirmed` it cancels each of them, or spends one back where only a recovery can;
@@ -103,15 +117,15 @@ LEPIC differs as follows:
   kernel. It can never be mined then, and its kernel stays watched.
 - A finalized or posted send whose missing inputs a reorganisation took stays as it is (ADR
   0071): each was made by a transaction of this wallet that a refresh reopened, or whose kernel
-  the node no longer finds. Its coins stay `locked`, a refresh pushes it again, and it goes
+  the node no longer finds. Its coins stay `locked`, and a push the user asks for goes
   through once that transaction is mined again. A post refused for it returns `InputsReorged`.
   A send of a block reward whose kernel is gone waits the same way: the reward comes back if the
   chain returns to its block. A send still waiting 60 blocks (`REORG_WAIT_BLOCKS`) after the
   wallet first saw it waiting ends `expired` with reason `InputsReorged`, and its coins go back
-  to the transactions that made them, `unconfirmed` (a reward's coin to the reward). The post
-  cutoff still ends it earlier; the reason is `InputsReorged` then too.
+  to the transactions that made them, `unconfirmed` (a reward's coin to the reward). An
+  unanswered send that waits still ends at its cutoff if that comes first, with the same reason.
 - The two entries of a send to the wallet itself are one payment and end together. Once the
-  outgoing entry was pushed to the node, the cancel of either entry refuses with
+  outgoing entry was pushed to the node or given out, the cancel of either entry refuses with
   `NeedsSpendBack` naming the outgoing entry. The recovery of either entry spends the outgoing
   entry's inputs back and ends both. A scan lists both entries with the action taken on the
   pair.
@@ -127,7 +141,8 @@ the slate.
 
 Once the tip reaches the earlier of the slate TTL and the local cutoff, this wallet neither
 finalizes the send nor posts it, also not again after a failed post. A refresh expires the send
-there, a finalized or posted one once the node holds no kernel of it.
+there if it was never answered; a finalized or posted one keeps its inputs `locked` until it is
+mined or recovered.
 
 ### Sends an earlier version released
 
@@ -259,10 +274,9 @@ earlier.
 
 ### Invoice cutoff margin
 
-Issuer and payer read their tips from different nodes, which may stand a few blocks apart. So that
-a payer never releases the inputs of a payment its issuer posted in time, both keep a margin of
-`INVOICE_TTL_MARGIN_BLOCKS` (10, as many as a peer's slate height may lead the tip) on each side
-of the cutoff, the earlier of the I2's and the one the issuer issued:
+Issuer and payer read their tips from different nodes, which may stand a few blocks apart. Both
+keep a margin of `INVOICE_TTL_MARGIN_BLOCKS` (10, as many as a peer's slate height may lead the
+tip) around the cutoff, the earlier of the I2's and the one the issuer issued:
 
 - A LEPIC payer refuses to pay an I1 from 10 blocks before its cutoff on, and nothing is stored.
   It never signs a payment the issuer would refuse and never locks inputs for one. The refusal
@@ -270,11 +284,16 @@ of the cutoff, the earlier of the I2's and the one the issuer issued:
 - The issuer refuses to finalize a payment from 10 blocks before the cutoff on, also when the I2
   drops the TTL or moves it later. The refusal names that height as the cutoff reached.
 - The issuer refuses to post a finalized payment again after a failed post from the cutoff itself
-  on, whether by finalizing again or by `post`. That leaves the margin after the cutoff to an
-  issuer's node behind the payer's.
-- The payer's refresh expires a payment the issuer never finalizes, for example the second payment
-  of one request, 10 blocks after the cutoff, under the rules above. The Epicbox sweep lists one
-  as cancellable from the same height.
+  on, whether by finalizing again or by `post`.
+- A payment the issuer never finalizes, for example the second payment of one request, keeps the
+  payer's inputs `locked` past the cutoff: the issuer holds everything it needs to post it. The
+  invoice sweep lists it as overdue from 10 blocks after the cutoff, and a recovery takes the
+  coins back.
+- The payer's stored answer is handed to nobody once the payer's confirmed tip reached the cutoff,
+  though the payment stays open: an answer still queued for a mailbox ends failed, `resend`
+  returns `NotResendable`, and posting an In Person answer again is refused as `Ended`. Sending
+  the answer to a contact again, sealing it or posting it to the contact is refused as
+  `UnknownTransaction`, and an answer already delivered stays delivered.
 
 An invoice without a TTL has no margin and no limit on posting.
 
@@ -290,10 +309,10 @@ Epicbox. These rules cover them and add no state to transactions.
   than the window is deleted. An invoice the wallet issued over Epicbox whose incoming transaction
   is still `received` after the window is cancelled, as the owner's cancel does: its output and
   private context are dropped. An I2 that arrives over Epicbox is acknowledged and dropped.
-- A payment made to an Epicbox invoice is not expired by a refresh at its cutoff, unlike other
-  open transactions, because the issuer may have posted it. Once a confirmed height is 10 blocks
-  past the cutoff with the kernel neither in the node's pool nor on its chain, the sweep lists it
-  as cancellable, and the user decides.
+- A payment made to an Epicbox invoice keeps its inputs `locked` past its cutoff, as every paid
+  invoice does. Once a confirmed height is 10 blocks past the cutoff with the kernel neither in
+  the node's pool nor on its chain, the sweep lists it in `InvoiceSweep::cancellable`. Only a
+  recovery takes its coins back, and the user decides.
 
 ## Output states
 

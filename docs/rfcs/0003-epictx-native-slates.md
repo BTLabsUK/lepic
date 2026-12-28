@@ -755,8 +755,8 @@ fails at once with `NoSharedMailbox`. No link and no sealed payment names a rela
 4. posts it, by the rule of 5.14: to the delivery mailbox on every relay of its list at
    once, with a post key of role initiator, or to a link's `http` and `tor` entries in turn.
 
-A post sent and not answered is posted again on the same route; the payer moves to the next
-entry only when a post reaches nothing.
+A post sent and not answered stays on its route, and is posted again, the same bytes, only when
+the user asks; the payer moves to the next entry only when a post reaches nothing.
 
 **Payee.** A message at a delivery mailbox armored `BEGINEPICTX.` is a payment;
 `BEGINEPICSEALED.` is a notice from a payer (6.3); anything else is dropped. The payee opens a
@@ -911,8 +911,9 @@ as invoices from its mailbox and withdrawals as S1s, sealed and signed, as in 6.
 
 **Payer starts (send).** A shows an S1 the same way; its inputs stay locked until an answer is
 finalized, the TTL passes or the send is cancelled. B scans it, answers with a sealed S2, and
-shows its check code; B's wallet gives the check code with the post of the answer, not when it
-builds the answer. A's consumer asks A's user to confirm the code on B's screen before A
+shows its check code once A has the answer: after the post, or after A took the answer from B's
+screen. A code shown earlier lets an onlooker make another answer with the same digits. A's
+consumer asks A's user to confirm the code on B's screen before A
 finalizes.
 
 Section 9 states the rules for both.
@@ -1052,7 +1053,7 @@ check = u32(SHA256("epic-check/1" || excess)[0..4]) mod 10000, written with 4 di
 
 `excess` is the 33-byte public excess of the answering party: the payer's in an I2, the
 receiver's in an S2. Both screens show the same digits for the same answer. Two answers with the
-same digits are flagged.
+same digits are flagged, and neither is finalized by its check code.
 
 **Finalizing.** By default nothing finalizes by itself. Each answer is stored and reported with
 its number and check code; the user picks the one to finalize. Answers that arrive before the TTL

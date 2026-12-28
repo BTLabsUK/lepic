@@ -29,6 +29,19 @@ pub fn write_owner_only_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     sync_folder(path)
 }
 
+/// Fails where [`write_owner_only_atomic`] would fail to put a file at `path`. Nothing at `path`
+/// changes.
+pub fn check_replaceable(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    // Another name than the temporary's, which may hold what a stopped write left.
+    let mut probe = path.as_os_str().to_owned();
+    probe.push(format!(".check-{}", std::process::id()));
+    owner_only_new().open(&probe)?;
+    fs::remove_file(probe)
+}
+
 #[cfg(unix)]
 fn owner_only_new() -> OpenOptions {
     use std::os::unix::fs::OpenOptionsExt as _;

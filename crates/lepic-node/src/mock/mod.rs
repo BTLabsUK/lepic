@@ -98,6 +98,9 @@ struct State {
     failures: VecDeque<(String, MockFailure)>,
     standing: Vec<(String, MockFailure)>,
     changes: Vec<(String, ChainChange)>,
+    /// What [`MockNode::fail_next_after`] queued: the method to be answered first, then the
+    /// failure.
+    later: Vec<(String, (String, MockFailure))>,
 }
 
 /// A change [`MockNode::after_next`] applies to the chain once a call of its method is answered.
@@ -158,6 +161,7 @@ impl MockNode {
                 failures: VecDeque::new(),
                 standing: Vec::new(),
                 changes: Vec::new(),
+                later: Vec::new(),
             })),
         }
     }
@@ -180,6 +184,14 @@ impl MockNode {
     /// The next call of `method` fails this way. Several queued failures apply in order.
     pub fn fail_next(&self, method: &str, failure: MockFailure) {
         self.lock().failures.push_back((method.to_owned(), failure));
+    }
+
+    /// Once the next call of `answered` is answered, the next call of `method` fails this way,
+    /// however many calls of `method` came before it.
+    pub fn fail_next_after(&self, answered: &str, method: &str, failure: MockFailure) {
+        self.lock()
+            .later
+            .push((answered.to_owned(), (method.to_owned(), failure)));
     }
 
     /// Every call of `method` fails this way, once the failures [`Self::fail_next`] queued for
@@ -356,6 +368,7 @@ impl MockNode {
             }
         };
         state.apply_change(&request.method);
+        state.queue_later(&request.method);
         Ok(response)
     }
 }
@@ -369,6 +382,14 @@ impl State {
             if let Source::Chain(chain) = &mut self.source {
                 change(chain);
             }
+        }
+    }
+
+    /// Queues the first failure [`MockNode::fail_next_after`] kept for once `method` is answered.
+    fn queue_later(&mut self, method: &str) {
+        if let Some(position) = self.later.iter().position(|(kept, _)| kept == method) {
+            let (_, failure) = self.later.remove(position);
+            self.failures.push_back(failure);
         }
     }
 

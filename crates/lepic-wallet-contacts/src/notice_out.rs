@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::delivery::outbox::{self, Owed, Sender};
 use super::keys::contact_network;
-use super::outbox::peer_route;
+use super::outbox::{notice_waits, peer_route};
 use super::{ContactError, LockedRng};
 
 /// Where a notice goes, and how it is sealed.
@@ -138,35 +138,51 @@ where
     V: lepic_wallet::ports::SecretVault + 'static,
 {
     /// [`send_notice`] of `notice` to the contact of `contact_id`, in a write of its own. The
-    /// next outbox run delivers it.
+    /// next outbox run delivers it. A `withdrawn` or `declined` of a slate whose notice still
+    /// waits queues nothing, checked in the same write, so a contact is told once whoever asks.
+    /// Returns whether it queued the notice.
     ///
     /// Fails with [`ContactError::UnknownContact`] when there is no such contact.
     pub(crate) async fn send_contact_notice(
         &self,
         contact_id: lepic_store::ContactId,
         notice: Notice,
-    ) -> Result<(), ContactError> {
+    ) -> Result<bool, ContactError> {
         let network = self.wallet.config().network;
         let kind = notice.kind();
+        let told_once = match &notice {
+            Notice::Withdrawn { slate_id, .. } | Notice::Declined { slate_id, .. } => {
+                Some(Uuid::from_bytes(*slate_id.as_bytes()))
+            }
+            _ => None,
+        };
         let session = self.wallet.session()?;
-        self.contact_work(move |ports, _| {
-            let now = ports.clock.now();
-            session.store.write(|repos| {
-                // The store before the RNG, the order every other path takes them in.
-                let mut rng = LockedRng(&mut **ports.rng.lock());
-                let record = repos
-                    .contact(contact_id)?
-                    .ok_or(ContactError::UnknownContact)?;
-                let to = NoticeTo::Contact {
-                    record: &record,
-                    keychain: &session.keychain,
-                };
-                send_notice(repos, (network, &mut rng), &notice, to, now)?;
-                Ok(())
+        let queued = self
+            .contact_work(move |ports, _| {
+                let now = ports.clock.now();
+                session.store.write(|repos| {
+                    if let Some(slate_id) = told_once
+                        && notice_waits(repos, contact_id, slate_id)?
+                    {
+                        return Ok(false);
+                    }
+                    // The store before the RNG, the order every other path takes them in.
+                    let mut rng = LockedRng(&mut **ports.rng.lock());
+                    let record = repos
+                        .contact(contact_id)?
+                        .ok_or(ContactError::UnknownContact)?;
+                    let to = NoticeTo::Contact {
+                        record: &record,
+                        keychain: &session.keychain,
+                    };
+                    send_notice(repos, (network, &mut rng), &notice, to, now)?;
+                    Ok(true)
+                })
             })
-        })
-        .await?;
-        tracing::debug!(kind, "notice queued for a contact");
-        Ok(())
+            .await?;
+        if queued {
+            tracing::debug!(kind, "notice queued for a contact");
+        }
+        Ok(queued)
     }
 }

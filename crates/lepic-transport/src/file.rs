@@ -125,6 +125,21 @@ impl FileTransport {
     pub const fn new() -> Self {
         Self { policy: FilePolicy }
     }
+
+    /// Fails where an export to `path` would fail to open the file. A file there keeps its
+    /// contents, and none is left where there was none.
+    pub async fn check_export(&self, path: &Path) -> Result<(), TransportError> {
+        let mut new = tokio::fs::OpenOptions::new();
+        match new.write(true).create_new(true).open(path).await {
+            Ok(_) => tokio::fs::remove_file(path).await,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                open_for_writing(path, false).await.map(drop)
+            }
+            Err(error) => Err(error),
+        }
+        .map_err(io_error(FileOperation::Create))?;
+        Ok(())
+    }
 }
 
 impl Transport for FileTransport {
@@ -189,12 +204,7 @@ fn io_error(operation: FileOperation) -> impl FnOnce(std::io::Error) -> FileErro
 /// file the user is told is written survives a crash. A symbolic link at `path` is refused
 /// rather than followed, so the slate lands in the file the user named and nowhere else.
 async fn write_slate_file(path: &Path, wire: &WireSlate) -> Result<(), FileError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.custom_flags(lepic_primitives::open_flags::O_NOFOLLOW);
-    let mut file = options
-        .open(path)
+    let mut file = open_for_writing(path, true)
         .await
         .map_err(io_error(FileOperation::Create))?;
     file.write_all(wire.as_bytes())
@@ -205,6 +215,14 @@ async fn write_slate_file(path: &Path, wire: &WireSlate) -> Result<(), FileError
         .await
         .map_err(io_error(FileOperation::Sync))?;
     Ok(())
+}
+
+async fn open_for_writing(path: &Path, truncate: bool) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(truncate);
+    #[cfg(unix)]
+    options.custom_flags(lepic_primitives::open_flags::O_NOFOLLOW);
+    options.open(path).await
 }
 
 async fn read_slate_file(path: &Path) -> Result<WireSlate, FileError> {

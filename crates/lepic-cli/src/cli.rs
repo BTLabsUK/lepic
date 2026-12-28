@@ -544,10 +544,9 @@ with exit code 2 for any other destination.")]
     Post(PostArgs),
     /// Cancel a transaction that is not posted
     #[command(after_help = "\
-A transaction filed on an epicbox relay that cancels transactions (epicbox 3.1.0) is cancelled
-there first: the relay refuses further slates of it and tells the other party, whose wallet
-cancels it too. The relay's answer is printed, and the transaction is then cancelled in this
-wallet whatever the relay said. --local-only cancels it in this wallet only.")]
+The transaction is cancelled in this wallet first. Only when that succeeds, an Epicbox 3.1.0
+relay it was filed on is asked to cancel it for the other party too, and the relay's answer is
+printed. It stays cancelled here whatever the relay says. --local-only does not ask the relay.")]
     Cancel(CancelArgs),
     /// Spend the inputs of a send back to this wallet, as a last resort
     #[command(after_help = "\
@@ -1175,6 +1174,11 @@ sender finalizes the answer whose check code both screens show.")]
 Prints the answer's check code once it is posted: show it to the other party, who finalizes the \
 answer whose check code both screens show.")]
     Post(InPersonSlateArg),
+    /// Give the stored answer to a paid or received code again, posting nothing
+    #[command(after_help = "\
+Prints the answer's check code too, for an answer handed over by hand: show it to the other \
+party once they have the answer. With --out the answer is only written to the file.")]
+    Answer(InPersonAnswerArgs),
     /// Take an answer shown back by hand, for a code this wallet showed
     #[command(after_help = "\
 An answer is its sealed bytes as hex, its armoured BEGINEPICTX. text, or its UR parts in any \
@@ -1184,8 +1188,8 @@ order.")]
     Answers(InPersonSlateArg),
     /// Finalize one answer to a code this wallet showed and post the transaction
     #[command(after_help = "\
-Pick the answer whose check code the other screen shows. A later answer with the same check \
-code is flagged by `lepic in-person answers`.")]
+Pick the answer whose check code the other screen shows. When another answer has the same check \
+code, as `lepic in-person answers` flags it, none is finalized: cancel and start again.")]
     Finalize(InPersonFinalizeArgs),
 }
 
@@ -1296,6 +1300,14 @@ pub struct InPersonSlateArg {
     /// Slate id of the code, as `in-person invoice`, `send`, `pay` or `receive` printed it
     #[arg(value_name = "SLATE_ID")]
     pub slate_id: String,
+}
+
+#[derive(Debug, Clone, Args, Serialize, Deserialize)]
+pub struct InPersonAnswerArgs {
+    #[command(flatten)]
+    pub slate: InPersonSlateArg,
+    #[command(flatten)]
+    pub out: OutFileArg,
 }
 
 #[derive(Debug, Clone, Args, Serialize, Deserialize)]

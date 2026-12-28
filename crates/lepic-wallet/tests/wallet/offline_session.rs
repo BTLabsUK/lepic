@@ -274,6 +274,10 @@ fn a_later_online_session_confirms_the_cold_payment_once_its_kernel_is_on_chain(
     refreshed(&cold.sender.harness, &online);
 
     assert_eq!(state(&cold.sender, cold.tx_id), TxState::Confirmed);
+    let marks = cold
+        .sender
+        .read(|repos| repos.settings_with_prefix("tx.given_out."));
+    assert_eq!(marks, []);
 }
 
 fn final_transaction(finished: &WireSlate) -> Transaction {

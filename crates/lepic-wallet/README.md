@@ -121,9 +121,9 @@ What moves a transaction:
 | `Expired` | A refresh finds the TTL passed and no kernel in pool or chain | `refresh.rs` |
 
 A send in `Sent` that failed to deliver can be delivered again with `resend`. A finalized
-transaction whose push failed stays `Finalized`. While the session is online, each refresh
-pushes it again on a growing backoff until it is mined or its cutoff passes; `post` pushes at
-once. `Event::NotPosted` comes on the first failed push and again only when the kind of failure
+transaction whose push failed stays `Finalized`. The wallet does not push it
+again by itself, nor one the node dropped from its pool: `post` does, and a refresh records what
+the node holds. `Event::NotPosted` comes on the first failed push and again only when the kind of failure
 or the node's text changes.
 
 `cancel` works as `epic-wallet`'s `cancel_tx`: unconfirmed outputs are dropped and locked inputs
@@ -224,7 +224,7 @@ install stays, and the setter returns whether this one was installed.
 | Group | Variants |
 |---|---|
 | Session and chain | `Session`, `Balance`, `Sync`, `Transport`, `TransportDisconnected` |
-| Transactions | `Transaction`, `Received`, `SelfSent`, `AnsweredAgain`, `ReplyUndelivered`, `ReceiveSuperseded`, `NotPosted`, `InPersonAnswer`, `RecoveryChanged` |
+| Transactions | `Transaction`, `Received`, `SelfSent`, `AnsweredAgain`, `ReceiveSuperseded`, `NotPosted`, `InPersonAnswer`, `RecoveryChanged` |
 | Notices | `PaymentPosted`, `PaymentCancelled`, `PaymentDeclined`, `UnknownSlate` |
 | Invoices | `InvoiceFinalized`, `InvoiceExpired`, `InvoicePosted`, `InvoiceDeclined`, `InvoiceWithdrawn` |
 | Pairing | `PairingReplied`, `PairingConfirmed`, `PairingFailed` |

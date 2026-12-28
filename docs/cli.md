@@ -8,7 +8,7 @@ slate files, pairs with contacts, and runs as a service with a local REST API. S
 flags, `LEPIC_*` variables and two optional files. Reports go to stdout as text or JSON, with a
 documented exit code.
 
-This page describes `lepic 0.6.6`. Every option is also in `lepic COMMAND --help`. Settings files
+This page describes `lepic 0.6.7`. Every option is also in `lepic COMMAND --help`. Settings files
 are in [Configuration](configuration.md), task-by-task examples with the matching API calls in
 [Recipes](recipes.md).
 
@@ -18,7 +18,7 @@ are in [Configuration](configuration.md), task-by-task examples with the matchin
    later.
 
    ```bash
-   cargo build --release -p lepic-cli      # prints lepic 0.6.6 from ./target/release/lepic --version
+   cargo build --release -p lepic-cli      # prints lepic 0.6.7 from ./target/release/lepic --version
    ```
 
 2. **Set the password source.** Commands that open the wallet read the password from a file, a
@@ -121,7 +121,7 @@ after something went wrong. `lepic GROUP --help` lists a group.
 | tor | | `tor address`, `tor listen` | |
 | node | | `node status` | |
 | contact | `contact invite` | `contact open`, `contact accept`, `contact enter`, `contact collect`, `contact sas`, `contact list`, `contact label`, `contact allow-invoices`, `contact invoice`, `contact invoices`, `contact pay-invoice`, `contact decline`, `contact send-slate`, `contact seal`, `contact open-sealed`, `contact payload post`, `contact payload list`, `contact payload ack`, `contact export`, `contact import` | `contact check`, `contact key-check`, `contact keys`, `contact quarantine`, `contact move`, `contact move-home`, `contact remove` |
-| in-person | | `in-person invoice`, `in-person send`, `in-person read`, `in-person pay`, `in-person receive`, `in-person post`, `in-person answers`, `in-person take`, `in-person finalize` | |
+| in-person | | `in-person invoice`, `in-person send`, `in-person read`, `in-person pay`, `in-person receive`, `in-person post`, `in-person answer`, `in-person answers`, `in-person take`, `in-person finalize` | |
 | epic1 | | `epic1 address`, `epic1 link`, `epic1 read`, `epic1 pay`, `epic1 answers` | `epic1 post-next`, `epic1 restore` |
 | mailbox | | `mailbox list`, `mailbox add`, `mailbox remove`, `mailbox probe` | |
 | epictx | | `epictx open` | |
@@ -576,8 +576,8 @@ Common options:
 | `tx list [-a LABEL] [--refresh]` | Lists an account's transactions |
 | `tx show TX_ID [--refresh]` or `tx show --slate-id UUID` | Shows one transaction |
 | `tx resend TX_ID --to ... \| --to-file ...` | Delivers the first slate again after exit code 11 |
-| `tx finalize FILE [--fluff]` | Finalizes a reply slate file and posts the transaction |
-| `tx post TX_ID [--fluff]` | Posts a finalized transaction again at once; a refresh also pushes it again until it is mined or its cutoff passes |
+| `tx finalize FILE [--fluff]` | Finalizes a reply slate file and posts the transaction. `posted` in the output is `false` unless the node is known to have it |
+| `tx post TX_ID [--fluff]` | Posts a finalized transaction again, or a posted one the node dropped. The wallet never does so by itself |
 | `tx cancel TX_ID [--local-only]` | Cancels a transaction that did not leave the wallet; for a send that did, posted or finalized with a push the node did not refuse, or a payment of an invoice this wallet signed, it is exit code 7 with a hint naming `tx recover` |
 | `tx recover TX_ID [--fluff]` | Spends a send's inputs back to this wallet, as a last resort |
 
@@ -590,33 +590,33 @@ only this way, since the issuer may still post it. It asks the node first and is
 node's pool or chain holds the send. The recovery is an ordinary send to this wallet that spends all
 of the send's inputs into one output, so the send can never be mined once the recovery is. It prints
 the recovery's transaction id and its state: `posted`, `confirming` when the node already holds it,
-or `uncertain` when the node could not be reached. `tx list` shows the recovery's two entries as a
-self-send. `tx show` of the send lists its `recovery`: `uncertain` (each refresh posts it again),
-`posted`, `confirming`, `done` or `failed`, with its confirmations. Once the recovery is `done`, a
-send still open ends cancelled; pay again only after that, since until then the send may still be
-mined. A recovery that ended
-`failed`, because the node refused it or the chain mined the send first, is exit code 7 with the
-stored reason and changes nothing else. A second `tx recover` while a recovery is open, or of a
-transaction that cannot be recovered, is exit code 7 too. A send another wallet on this phrase
-already spent an input of needs no recovery: it is closed as cancelled and `tx recover` says so
-with exit code 0 (`outcome` `spent_elsewhere` in JSON, else `recovering` with the recovery's
-`recovery_tx_id` and `state`).
+or `uncertain` when the node did not confirm that it took it. `tx list` shows the recovery's two entries as a
+self-send. `tx show` of the send lists its `recovery`: `uncertain` (the node did not take it; `tx
+recover` posts it again), `posted`, `confirming`, `done` or `failed`, with its confirmations. Once
+the recovery is `done`, a send still open ends cancelled; pay again only after that, since until
+then the send may still be mined. A recovery that ended `failed`, because the node refused it or the
+chain mined the send first, is exit code 7 with the stored reason and changes nothing else. A second
+`tx recover` while a recovery is open, or of a transaction that cannot be recovered, is exit code 7
+too. A send another wallet on this phrase already spent an input of needs no recovery: it is closed
+as cancelled and `tx recover` says so with exit code 0 (`outcome` `spent_elsewhere` in JSON, else
+`recovering` with the recovery's `recovery_tx_id` and `state`).
 
 The recovery's fee is 0.004 EPIC for 1 input, 0.003 EPIC for 2, 0.002 EPIC for 3 and 0.001 EPIC
 for 4 or more. A send whose inputs total less than the fee cannot be recovered, and the node must
 accept the recovery. `tx show --output json` of the send gives the recovery's `fee` with its `recovery`.
 
-`tx cancel` of a transaction filed on an Epicbox 3.1.0 relay asks the relay to cancel it first,
-so the other party's wallet cancels it too. The relay's answer is printed (`relay` in JSON:
-`cancelled`, `not_found_or_not_participant`, `unsupported`, `no_relay_id`, or `failed` with
-`relay_error`), and the transaction is then cancelled here whatever the relay said. `outcome`
+`tx cancel` cancels the transaction here first. When that succeeds and the transaction is filed on
+an Epicbox 3.1.0 relay, it then asks the relay to cancel it for the other party too. A refused
+cancel, or one of a transaction already cancelled, asks the relay nothing. The relay's answer is
+printed (`relay` in JSON: `cancelled`, `not_found_or_not_participant`, `unsupported`, or `failed`
+with `relay_error`); the transaction stays cancelled here whatever the relay said. `outcome`
 in JSON is `cancelled`, `already_cancelled`, or `spent_elsewhere` when another wallet on this
 phrase spent an input of it, so it can never be mined.
 `--local-only` cancels it here only. A cancellation the relay reports from the other party
 changes nothing here: `epicbox listen` and `epicbox drain` acknowledge it and keep the
 transaction as it is. A send the relay refuses because the other party cancelled it there fails
 with exit code 7 (`rejected`, serve code `cancelled_on_relay`); the transaction stays, its inputs
-locked until `tx cancel` or its expiry.
+locked until `tx cancel` or, for a send never answered, its expiry.
 
 </details>
 
@@ -667,6 +667,8 @@ cancels it with `tx cancel`.
 Once `invoice pay` or `contact pay-invoice` signed an invoice, the payer's `tx cancel` of the
 payment is exit code 7: the issuer may still post it, so only `tx recover` ends it on the payer's
 side. An issued invoice, and a payment not yet signed, are cancelled plainly.
+
+The wallet does not send the signed answer from the invoice's cutoff height (the wallet's own cutoff when the invoice has none). A payment the issuer has not yet posted keeps its coins locked until the issuer's post is mined or `tx recover` takes them back.
 
 Over Epicbox an invoice goes only between paired contacts, in the contact's mailbox; none goes
 to or is taken at a payments address. Invoice a contact with `lepic contact invoice`. The payer
@@ -746,8 +748,9 @@ Lists and names contacts, and asks a paired contact for a payment or pays one.
 | `contact collect` | Fetches pairing and contact messages from the home mailboxes once and sends what waits |
 | `contact sas CONTACT match\|mismatch\|skip` | Records the result of comparing the four SAS words |
 
-`tx send --to-contact ID` pays a contact; `contact collect` posts what is still queued and takes
-the answer. A send the contact cannot take locks nothing. When a mailbox refuses a post,
+`tx send --to-contact ID` pays a contact; `contact collect` takes the answer and posts the messages
+still queued. A payment no mailbox confirmed is not among them: `contact send-slate` sends it again.
+A send the contact cannot take locks nothing. When a mailbox refuses a post,
 `contact collect` lists it under `refused` in JSON, with the `slate_id`, the `mailbox`, its
 `reason`, `retry_after_secs` and `retryable`; `epic1 pay` gives the same object as `refusal` on
 the attempt that was refused.
@@ -770,7 +773,7 @@ Passes slates and the host app's payloads to a contact, through its mailbox or a
 
 | Command | What it does |
 |---|---|
-| `contact send-slate CONTACT TX_ID [--purpose P]` | Sends a transaction's slate sealed through the contact's mailbox |
+| `contact send-slate CONTACT TX_ID [--purpose P]` | Sends a transaction's slate sealed through the contact's mailbox; `action` is `sent` or `not_delivered` |
 | `contact seal CONTACT TX_ID [--out FILE]` | Seals a slate to a contact as text for a file or a paste |
 | `contact open-sealed FILE\|- [--amount A] [--answer-file F] [--yes]` | Opens sealed text and acts on its slate: receives a payment, pays an invoice when `--amount` is given, or finalizes an answer; the answer is sealed back |
 | `contact payload post CONTACT --hex HEX \| --file FILE` | Sends bytes to a contact; prints the payload's id |
@@ -805,7 +808,7 @@ Checks a pairing, settles one whose keys changed, moves one to another mailbox, 
 |---|---|
 | `contact check CONTACT` | Asks a contact to answer with its current card; `contact collect` takes the answer |
 | `contact key-check NEW OLD` | Asks whether a new pairing's contact still holds the keys of an older pairing with the same contact; `contact collect` takes the answer |
-| `contact keys NEW keep-old\|use-new` | For a pairing in `keys-changed`: keeps the old pairing and deletes the new, or uses the new one, not verified, and deletes the old |
+| `contact keys NEW keep-old\|use-new` | For a pairing in `keys-changed`: keeps the old pairing and deletes the new, or uses the new one, not verified, and deletes the old. A pairing with an unanswered payment stays listed until that payment is answered, cancelled or recovered |
 | `contact quarantine` | Lists contact messages kept in quarantine; the host app retries and discards them |
 | `contact move CONTACT --apply HOST` | Moves to the mailbox a contact asked for; `contact list` shows the request |
 | `contact move-home HOST [--drain-days N]` | Moves this wallet's home mailbox for every contact |
@@ -822,14 +825,17 @@ answer goes to the mailbox the code names, or is shown back by hand.
 | Side | Commands |
 |---|---|
 | The one showing the code | `in-person invoice AMOUNT` or `in-person send AMOUNT`, then `answers SLATE_ID`, `take ANSWER`, `finalize SLATE_ID ANSWER` |
-| The one scanning | `in-person read --hex HEX \| --file FILE`, then `pay AMOUNT` or `receive`, then `post SLATE_ID` |
+| The one scanning | `in-person read --hex HEX \| --file FILE`, then `pay AMOUNT` or `receive`, then `post SLATE_ID`; `answer SLATE_ID` gives the answer again |
 
 `read` shows what the code asks and where its answer goes, before anything is paid. `post`
-prints the answer's check code, four digits of the payer's public excess; `pay` does not, so the
-payer's screen shows it only once the answer is posted. The side showing the code finalizes the
-answer whose check code the other screen shows.
+prints the answer's check code, four digits of the answering side's public excess. `pay` and
+`receive` do not, since anyone who sees it before the other side has the answer can make another
+answer with the same code. For an answer handed over by hand, run `answer` without `--out` once the
+other side has it: it prints the check code too. The side showing the code finalizes the answer
+whose check code the other screen shows. When two answers have the same check code, `finalize`
+refuses both: cancel and start again.
 
-`read` takes the code with `--hex` or `--file`. `--ttl-blocks N` (`invoice`, `send`, `read`, `pay`) refuses the slate after N blocks, and `--out FILE` (`invoice`, `send`, `pay`) writes the code or answer to a file.
+`read` takes the code with `--hex` or `--file`. `--ttl-blocks N` (`invoice`, `send`, `read`, `pay`) refuses the slate after N blocks, and `--out FILE` (`invoice`, `send`, `pay`, `receive`, `answer`) writes the code or answer to a file.
 
 ## epic1 links
 
@@ -876,13 +882,13 @@ entries, at most three, goes to its first entry: an `http` host over HTTPS, or a
 reached through the tor of `epicbox_tor_socks` or `epicbox_tor_binary` (see [Tor for the relay
 and the node](#tor-for-the-relay-and-the-node)); it never falls back to the mailbox. A post that was
 not sent or was refused goes to the next entry at once. A post
-that was sent and not answered stays on its entry: `contact collect` and serve post it again
-with the same bytes until a day passes or the payment's cutoff, and `post-next` moves it to the
-next entry. In JSON, `posted` is the index of the entry it went to, `posted_ok` says whether any
-post went through, and `uncertain` is the first entry that did not answer after the payment was
-sent: it may hold the payment. A second `pay` to the same address is posted while the first
-waits for its answer; each has its own id. `--slate-id` works as for `tx send`:
-a repeat to the same address, from the same account and for the same amount posts nothing and
+that was sent and not answered stays on its entry, since that entry may hold the payment. The wallet
+posts nothing again by itself: `post-next` posts the same bytes to the next entry, or to the last
+one again when every entry was tried. In JSON, `posted` is the index of the entry it went to,
+`posted_ok` says whether any post went through, and `uncertain` is the first entry that did not
+answer after the payment was sent: it may hold the payment. A second `pay` to the same address is
+posted while the first waits for its answer; each has its own id. `--slate-id` works as for `tx
+send`: a repeat to the same address, from the same account and for the same amount posts nothing and
 reports the first payment with `"repeated": true`; anything else under that id exits with code 7.
 
 `epic1 restore` reads the slot of each account's address on each mailbox of the list. It reads
@@ -1268,7 +1274,7 @@ lepic serve --http --port 3415                                             # als
 ```
 
 ```json
-{"version":"0.6.6","uptime_s":5,"listeners":{"epicbox":{"state":"connected"}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
+{"version":"0.6.7","uptime_s":5,"listeners":{"epicbox":{"state":"connected"}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
 ```
 
 `refresh` has `"failures":0` and a `last_success_at` when serve reaches the node. If it cannot,
@@ -1555,14 +1561,15 @@ An error about one stored transaction carries its `tx_id`. Exit code 11 also car
 the commands that finish or give up that transaction, in the order to try them: an undelivered
 send lists `lepic tx resend N --to <ADDRESS>` and `lepic tx cancel N`, a finalized transaction the
 node refused lists `lepic tx post N` and `lepic tx cancel N`, one whose push got any other answer
-lists `lepic tx post N` and `lepic tx recover N` (the node may hold it), and an undelivered invoice lists
-only `lepic tx cancel N`. A payment still unanswered lists `lepic tx show --slate-id ID`. A cancel
+lists `lepic tx post N` and `lepic tx recover N` (the node may hold it), and an undelivered invoice payment lists
+`lepic tx resend N --to <ADDRESS>` and `lepic tx recover N`, since the issuer may still post it, and an
+undelivered invoice lists only `lepic tx cancel N`. A payment still unanswered lists `lepic tx show --slate-id ID`. A cancel
 refused with exit code 7 because the send left the wallet lists `lepic tx recover N`. Any other
 error has no list. The serve API's problem document does not carry `recovery`; the payment's
 `actions` tell a client what it may do:
 
 ```json
-{"error":{"kind":"incomplete","exit_code":11,"message":"finalize failed","causes":["transaction 3 is finalized but the node did not accept it"],"tx_id":3,"recovery":["lepic tx post 3","lepic tx cancel 3"]}}
+{"error":{"kind":"incomplete","exit_code":11,"message":"finalize failed","causes":["transaction 3 is stored, but the node did not confirm that it took it"],"tx_id":3,"recovery":["lepic tx post 3","lepic tx cancel 3"]}}
 ```
 
 In human output a failure is a line on stderr, sometimes a hint, and the code:
@@ -1594,7 +1601,7 @@ the fields.
 | 12 | `interrupted` | Stopped before it finished |
 | 13 | `slate_too_large` | The payment needs too many inputs for the mailbox; nothing was stored |
 | 14 | `no_shared_mailbox` | The payer's mailbox list holds none of the shipped mailboxes; nothing was sent |
-| 15 | `not_delivered` | A payment to a paired contact is stored, but no mailbox took it yet |
+| 15 | `not_delivered` | A payment to a paired contact is stored, but no mailbox confirmed it yet |
 | 16 | `earlier_address` | The epic1 address or link was made by a 0.5.x wallet; nothing was sent |
 
 Code 16 means the address or link is in the format of 0.5.x, which has no version byte and is not
@@ -1604,17 +1611,29 @@ updated wallet. The serve API answers it as 400 `earlier_epic1_address`.
 
 Code 11 means the transaction exists: `tx resend` delivers it and `tx post` posts it.
 
-Code 15 comes from `tx send --to-contact` when the post went to no mailbox in this run. The
-payment is stored and its report prints, with `delivered: false` and, when a mailbox refused,
-its `reason` and `next_attempt_at`. The outbox posts it again by itself. `tx show` marks a send
-that no mailbox took for a long time as stuck, and `lepic tx cancel TX_ID` drops it.
+An error raised after a payment was stored names it, whichever command raised it: `tx_id` in the
+JSON error, with `recovery`, the commands that finish or end the payment. A stopped command
+(code 12) that stored nothing it knows of says to read `tx list` before paying again.
+
+`invoice pay`, `in-person pay` and `epictx open` check that they can write the answer file before
+they pay, and `in-person receive` before it receives; when they cannot, nothing is stored. If the
+write fails after that all the same, the error is code 11 and names the transaction, and
+`recovery` names the command that gives the answer again.
+
+Code 15 comes from `tx send --to-contact`, `contact pay-invoice` and `contact send-slate` when the
+post was confirmed by no mailbox in this run. The contact may still have it when the mailbox's
+answer was lost, so send the same payment again and make no new one. The payment is stored and its
+report prints, with `delivered: false` (`contact send-slate`: `action: "not_delivered"`) and, when a
+mailbox refused, its `reason`. The wallet does not send it again by itself: `lepic contact
+send-slate CONTACT TX_ID` sends it again, and `lepic tx cancel TX_ID` drops it. `tx show` says so
+too.
 
 A payment to an epic1 address (`tx send --to`, `epic1 pay`) that no mailbox took exits 0, because
 the payment is stored and its inputs are locked: a non-zero code would invite a script to send
 again. Read the JSON report instead. `posted_ok` is `false`, `posted` is `null`, and each entry of
 `attempts` has the host, its `error` and, when the mailbox refused, a `refusal` with `reason`,
-`retry_after_secs` and `retryable`. The report has no `delivered` key. The outbox posts the payment
-again while `lepic contact collect` or `lepic serve` runs; a one-shot command does not.
+`retry_after_secs` and `retryable`. The report has no `delivered` key. The wallet does not post the
+payment again by itself; `lepic epic1 post-next` does.
 
 Code 13 comes from a send over Epicbox whose slate, or the answer the receiver would send back,
 is longer than the mailbox's 131,071 bytes. The error names the bytes, the limit and the inputs.

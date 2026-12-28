@@ -101,12 +101,18 @@ impl Clock for TestClock {
     }
 }
 
+/// What a test runs after each write a wallet makes, given the wallet's store.
+type AfterWrite = Arc<Mutex<Option<Arc<dyn Fn(&MemoryStore) + Send + Sync>>>>;
+
 /// A memory store that counts the write transactions the engine runs on it, and fails one when
 /// a test asks.
 pub struct CountingStore {
     inner: MemoryStore,
     writes: Arc<AtomicUsize>,
     failing: Arc<Mutex<Option<usize>>>,
+    /// Whether every write after the first failed one fails too.
+    stopped: Arc<AtomicBool>,
+    after_write: AfterWrite,
 }
 
 impl WalletStore for CountingStore {
@@ -129,7 +135,9 @@ impl WalletStore for CountingStore {
             let mut failing = self.failing.lock().unwrap_or_else(PoisonError::into_inner);
             match *failing {
                 Some(0) => {
-                    *failing = None;
+                    if !self.stopped.load(Ordering::SeqCst) {
+                        *failing = None;
+                    }
                     true
                 }
                 Some(left) => {
@@ -142,7 +150,16 @@ impl WalletStore for CountingStore {
         if fail {
             return Err(StoreError::Poisoned.into());
         }
-        self.inner.write(operation)
+        let written = self.inner.write(operation);
+        let after = self
+            .after_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(after) = after {
+            after(&self.inner);
+        }
+        written
     }
 }
 
@@ -151,6 +168,9 @@ pub struct CountingStores {
     stores: Arc<Mutex<BTreeMap<PathBuf, MemoryStore>>>,
     writes: Arc<AtomicUsize>,
     failing: Arc<Mutex<Option<usize>>>,
+    /// Whether every write after the first failed one fails too.
+    stopped: Arc<AtomicBool>,
+    after_write: AfterWrite,
 }
 
 impl StoreOpener for CountingStores {
@@ -170,6 +190,8 @@ impl StoreOpener for CountingStores {
             inner: store.reopen(key),
             writes: Arc::clone(&self.writes),
             failing: Arc::clone(&self.failing),
+            stopped: Arc::clone(&self.stopped),
+            after_write: Arc::clone(&self.after_write),
         })
     }
 
@@ -629,6 +651,32 @@ impl Party {
             .unwrap_or_else(PoisonError::into_inner) = Some(succeeding);
     }
 
+    /// Lets `succeeding` more write transactions through, then fails every one after until
+    /// [`Self::allow_writes`]: what the store holds is what a process that ended there left.
+    pub fn stop_writes_after(&self, succeeding: usize) {
+        self.stores.stopped.store(true, Ordering::SeqCst);
+        self.fail_write_after(succeeding);
+    }
+
+    /// Lets every write through again.
+    pub fn allow_writes(&self) {
+        self.stores.stopped.store(false, Ordering::SeqCst);
+        *self
+            .stores
+            .failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Runs `after` with the wallet's store after each write the wallet makes from here on.
+    pub fn after_each_write(&self, after: impl Fn(&MemoryStore) + Send + Sync + 'static) {
+        *self
+            .stores
+            .after_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(after));
+    }
+
     /// The wallet's keychain, rebuilt from its phrase.
     pub fn keychain(&self) -> Keychain {
         Keychain::from_seed(&self.seed, Network::Floonet).unwrap()
@@ -941,4 +989,33 @@ impl World {
 
 pub fn key(byte: u8) -> SecretKey {
     SecretKey::from_array([byte; 32]).unwrap()
+}
+
+/// Runs `act` once for each write `party` makes in it, each time in a new world of `setup` whose
+/// `party` stops writing there, and once with no stop, and gives the world it left to `check`,
+/// which returns whether the money moved. Both must happen.
+pub fn stopped_at_each_write<S>(
+    setup: impl Fn() -> (World, S),
+    party: impl Fn(&World) -> &Party,
+    act: impl Fn(&World, &S),
+    check: impl Fn(&World, &S, usize) -> bool,
+) {
+    let (world, state) = setup();
+    let before = party(&world).writes();
+    act(&world, &state);
+    let writes = party(&world).writes() - before;
+    let moved: Vec<bool> = (0..=writes)
+        .map(|succeeding| {
+            let (world, state) = setup();
+            party(&world).stop_writes_after(succeeding);
+            act(&world, &state);
+            party(&world).allow_writes();
+            check(&world, &state, succeeding)
+        })
+        .collect();
+    assert!(
+        moved.contains(&false),
+        "the money moved at every stop: {moved:?}"
+    );
+    assert!(moved.contains(&true), "the money never moved: {moved:?}");
 }

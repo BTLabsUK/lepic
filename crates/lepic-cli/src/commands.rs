@@ -40,7 +40,7 @@ use lepic_wallet::invoice::{InvoiceError, InvoiceRequest, PayRequest};
 use lepic_wallet::legacy_history::{ImportWorkDir, LegacyImportStatus, TxOrigin};
 use lepic_wallet::method::{Method, MethodLookup};
 use lepic_wallet::refresh::{
-    BalanceCategory, OutputDetails, RecoverOutcome, RefreshError, RefreshOutcome,
+    BalanceCategory, CancelOutcome, OutputDetails, RecoverOutcome, RefreshError, RefreshOutcome,
 };
 use lepic_wallet::relay_cancel::RelayCancelResult;
 use lepic_wallet::scan::{
@@ -418,14 +418,15 @@ impl<H: Host> Run<'_, H> {
                 // withdrawn.
                 opened.epicbox.attach_wallet(&opened.wallet)?;
                 let tx_id = TxId(args.tx.tx_id);
-                let relay = if args.local_only {
-                    None
-                } else {
-                    relay_cancel(&opened, tx_id).await
-                };
                 let outcome = match opened.wallet.cancel(tx_id).await {
                     Ok(outcome) => outcome,
                     Err(error) => return Err(cancel_error(&opened, error).await),
+                };
+                // Only now: the relay tells the other party that the payment is off.
+                let relay = if args.local_only || outcome == CancelOutcome::AlreadyCancelled {
+                    None
+                } else {
+                    relay_cancel(&opened, tx_id).await
                 };
                 Ok(Report::Cancel(CancelReport {
                     tx_id: tx_id.0,
@@ -1267,7 +1268,16 @@ impl<H: Host> Run<'_, H> {
         let account = opened.wallet.account(&args.account.account)?;
         let file = PathBuf::from(&args.invoice);
         check_payment_file(&file)?;
+        let reply = args
+            .reply
+            .reply_file
+            .unwrap_or_else(|| response_path(&file));
+        refuse_saved_txs(&reply)?;
         let files = FileTransport::new();
+        files
+            .check_export(&reply)
+            .await
+            .map_err(slate_file(&reply))?;
         let wire = files
             .import(&Location::File(file.clone()))
             .await
@@ -1283,15 +1293,14 @@ impl<H: Host> Run<'_, H> {
             .wallet
             .pay_invoice(&opened.file, &wire, request)
             .await?;
-        let reply = args
-            .reply
-            .reply_file
-            .unwrap_or_else(|| response_path(&file));
-        refuse_saved_txs(&reply)?;
         files
             .export(&paid.reply, &Location::File(reply.clone()))
             .await
-            .map_err(slate_file(&reply))?;
+            .map_err(|source| InvoiceError::PaymentUndelivered {
+                tx_id: paid.tx_id,
+                slate_id: paid.slate.id(),
+                source,
+            })?;
         let reply = reply.display().to_string();
         Ok(Report::InvoicePay(InvoicePayReport {
             tx_id: paid.tx_id.0,
@@ -1301,6 +1310,8 @@ impl<H: Host> Run<'_, H> {
             transport: FILE.to_string(),
             destination: reply.clone(),
             reply_file: Some(reply),
+            delivered: None,
+            reason: None,
         }))
     }
 
@@ -1757,7 +1768,6 @@ fn repeated_send(
         repeated: true,
         delivered: !first.undelivered && post.is_none_or(|post| post.delivered),
         reason: post.and_then(|post| post.reason.clone()),
-        next_attempt_at: post.and_then(|post| post.next_at).map(|at| at.to_string()),
         format: None,
         slate_bytes: None,
         slate_limit: None,
@@ -1786,10 +1796,6 @@ fn sent_report(
         repeated: false,
         delivered: undelivered.is_none(),
         reason: undelivered.as_ref().and_then(|post| post.reason.clone()),
-        next_attempt_at: undelivered
-            .as_ref()
-            .and_then(|post| post.next_at)
-            .map(|at| at.to_string()),
         format: Some(sent.format.as_str()),
         slate_bytes: sent.slate_bytes,
         slate_limit: sent.slate_limit,
@@ -1910,7 +1916,7 @@ pub(crate) fn refuse_fluff_without_answer(
 }
 
 /// Finalizes the answer of a direct send, the one the transport kept, and posts it. Returns the
-/// state the send is reported in: `sent` for a transport whose answer comes later.
+/// state the send is in: `sent` for a transport whose answer comes later.
 async fn finalize_direct_reply<N: NodeApi + 'static>(
     opened: &Opened<N>,
     transport: TransportId,
@@ -1930,11 +1936,18 @@ async fn finalize_direct_reply<N: NodeApi + 'static>(
         .methods
         .get(transport)
         .ok_or(FinalizeError::UnknownTransport { transport })?;
-    opened
+    let finalized = opened
         .wallet
         .finalize(method, &reply, propagation(&opened.wallet, fluff))
-        .await?;
-    Ok("posted")
+        .await
+        .map_err(|source| match source.stored_tx() {
+            Some(_) => source.into(),
+            None => CliError::AnswerNotFinalized {
+                tx_id: tx_id.0,
+                source,
+            },
+        })?;
+    Ok(state_name(finalized.state))
 }
 
 /// Detaches and stops the tor a send started.
@@ -2242,7 +2255,28 @@ fn check_payment_file(path: &Path) -> Result<(), CliError> {
     match lepic_wallet_contacts::payment_file(&data) {
         // A prefix of a long JSON slate may end in the middle; only its first byte counts.
         Ok(_) => Ok(()),
-        Err(error) => Err(CliError::Contact(error)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuses `path` before a payment whose answer [`lepic_store::file::write_owner_only_atomic`]
+/// cannot write there.
+fn check_answer_file(path: &Path) -> Result<(), CliError> {
+    refuse_saved_txs(path)?;
+    lepic_store::file::check_replaceable(path).map_err(CliError::io("write the answer file"))
+}
+
+/// The error of a stored transaction whose answer file was not written; `again` is the command
+/// that gives the answer once more. A payment is `signed`, so only a recovery ends it.
+fn answer_unwritten(tx_id: TxId, again: String, signed: bool) -> impl FnOnce(CliError) -> CliError {
+    let end = if signed { "recover" } else { "cancel" };
+    move |error| match error {
+        CliError::Io { source, .. } => CliError::AnswerUnwritten {
+            tx_id: tx_id.0,
+            next: vec![again, format!("lepic tx {end} {tx_id}")],
+            source,
+        },
+        other => other,
     }
 }
 
@@ -2258,7 +2292,7 @@ fn slate_file(path: &Path) -> impl FnOnce(TransportError) -> CliError {
 enum RelayAsk {
     /// The relay answered.
     Answered(RelayCancelResult),
-    /// The ask failed; the message says why. The local cancel runs anyway.
+    /// The ask failed; the message says why. The transaction is cancelled here all the same.
     Failed(String),
 }
 
@@ -2285,26 +2319,18 @@ impl RelayAsk {
     }
 }
 
-/// Asks the Epicbox relay to cancel `tx_id` for both parties, when the transaction was filed
-/// there under a relay id and is still open. `None` when there is nothing to ask: no relay id,
-/// already posted or ended, or a transaction this wallet cannot read, whose error the local
-/// cancel then reports. A failed ask comes back as [`RelayAsk::Failed`] so the local cancel
-/// still runs.
+/// Asks the Epicbox relay to cancel `tx_id`, which this wallet cancelled, for the other party
+/// too. `None` when the transaction was filed there under no relay id.
 async fn relay_cancel<N: NodeApi + 'static>(opened: &Opened<N>, tx_id: TxId) -> Option<RelayAsk> {
-    let details = opened.wallet.transaction_details(tx_id).await.ok()?;
-    if !details.relay_cancellable {
-        return None;
+    match opened
+        .wallet
+        .relay_cancel(&opened.epicbox_method(), tx_id)
+        .await
+    {
+        Ok(RelayCancelResult::NoRelayId) => None,
+        Ok(result) => Some(RelayAsk::Answered(result)),
+        Err(error) => Some(RelayAsk::Failed(display_error_chain(&error).join(": "))),
     }
-    Some(
-        match opened
-            .wallet
-            .relay_cancel(&opened.epicbox_method(), tx_id)
-            .await
-        {
-            Ok(result) => RelayAsk::Answered(result),
-            Err(error) => RelayAsk::Failed(display_error_chain(&error).join(": ")),
-        },
-    )
 }
 
 fn post_report(tx_id: TxId, posted: Posted) -> PostReport {
@@ -2454,7 +2480,7 @@ fn receipt_line(event: &Event) -> Option<String> {
         Event::InvoiceWithdrawn(withdrawn) => Some(match withdrawn.tx_id {
             Some(tx_id) => format!(
                 "invoice {} withdrawn by the issuer after transaction {} paid it; `lepic tx \
-                 cancel {}` gives up on the payment",
+                 recover {}` takes its coins back",
                 withdrawn.slate_id, tx_id.0, tx_id.0
             ),
             None => format!(
@@ -2741,6 +2767,17 @@ async fn receive_slate<N: NodeApi + 'static>(
     Ok(opened.wallet.receive(&opened.file, wire, request).await?)
 }
 
+/// The report on `finalized`: whether the node has it as well as its state, because a posted
+/// transaction the node dropped is still `posted`.
+fn finalize_report(finalized: &lepic_wallet::Finalized) -> FinalizeReport {
+    FinalizeReport {
+        tx_id: finalized.tx_id.0,
+        slate_id: finalized.slate.id().to_string(),
+        state: state_name(finalized.state).to_owned(),
+        posted: finalized.posted,
+    }
+}
+
 /// Finalizes `wire`, a reply slate as a file holds it, to a send or to an invoice, and posts it.
 async fn finalize_slate<N: NodeApi + 'static>(
     opened: &Opened<N>,
@@ -2761,11 +2798,7 @@ async fn finalize_slate<N: NodeApi + 'static>(
             .contact_book()
             .sealed_finalize(text, propagation)
             .await?;
-        return Ok(Report::Finalize(FinalizeReport {
-            tx_id: finalized.tx_id.0,
-            slate_id: finalized.slate.id().to_string(),
-            state: "posted".to_owned(),
-        }));
+        return Ok(Report::Finalize(finalize_report(&finalized)));
     }
     // Which flow the slate answers is known only once it is decoded, which the engine does.
     let finalized = match opened
@@ -2785,11 +2818,7 @@ async fn finalize_slate<N: NodeApi + 'static>(
         }
         other => other?,
     };
-    Ok(Report::Finalize(FinalizeReport {
-        tx_id: finalized.tx_id.0,
-        slate_id: finalized.slate.id().to_string(),
-        state: "posted".to_owned(),
-    }))
+    Ok(Report::Finalize(finalize_report(&finalized)))
 }
 
 /// Taken for the whole of a rekey, so two password changes in one process run one after the

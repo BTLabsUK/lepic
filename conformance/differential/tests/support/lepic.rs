@@ -29,8 +29,9 @@ use lepic_wallet::scan::{ScanCancel, ScanOptions};
 use lepic_wallet::selection::SelectionStrategy;
 use lepic_wallet::send::{Delivery, SendError, SendRequest};
 use lepic_wallet::{
-    Clock, FinalizeError, NodeEndpoint, Password, Ports, ReceiveError, ReceiveRequest, SecretVault,
-    SecretVaultError, SharedRng, StoreOpener, Wallet, WalletConfig, WalletName, WalletPolicy,
+    Clock, FinalizeError, Finalized, NodeEndpoint, Password, Ports, ReceiveError, ReceiveRequest,
+    SecretVault, SecretVaultError, SharedRng, StoreOpener, Wallet, WalletConfig, WalletName,
+    WalletPolicy,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -57,6 +58,9 @@ pub enum Recovery {
     NotStopped,
     /// The retry completed the step on the slate it started.
     Completed,
+    /// The retry posted nothing: the step had stored the payment, and only the user's post
+    /// completed it.
+    Posted,
     /// The retry refused the slate, because the step had stored a reply the file method cannot
     /// write again. The receiver cancelled its transaction; the sender must start over.
     Refused,
@@ -196,11 +200,10 @@ impl LepicParty {
         Ok(received.slate.id().to_string())
     }
 
-    fn try_finalize(&self, input: &Path) -> Result<(), FinalizeError> {
+    fn try_finalize(&self, input: &Path) -> Result<Finalized, FinalizeError> {
         let wire = self.import(input);
         self.runtime
-            .block_on(self.wallet.finalize(&self.file, &wire, Propagation::Fluff))?;
-        Ok(())
+            .block_on(self.wallet.finalize(&self.file, &wire, Propagation::Fluff))
     }
 
     /// Runs `step` with the store armed to stop at `point`. Returns the step's result and
@@ -278,16 +281,39 @@ impl LepicParty {
     }
 
     /// Finalizes and posts, stopped at `point`. After a stop the user finalizes the same file
-    /// again.
-    pub fn finalize_stopped(&mut self, input: &Path, point: CrashPoint) -> Recovery {
+    /// again. That posts only a payment the stopped finalize had not stored; a stored one the
+    /// wallet does not know at the node waits for the user's post. `pool_len` counts the
+    /// transactions in the node's pool.
+    pub fn finalize_stopped(
+        &mut self,
+        input: &Path,
+        point: CrashPoint,
+        pool_len: impl Fn() -> usize,
+    ) -> Recovery {
         let (first, stopped) = self.stopping(point, |party| party.try_finalize(input));
         if !stopped {
             first.unwrap_or_else(|e| panic!("{}: lepic finalize failed: {e:?}", self.name));
             return Recovery::NotStopped;
         }
-        self.try_finalize(input)
+        let stored = point.commits > 0;
+        let before = pool_len();
+        let again = self
+            .try_finalize(input)
             .unwrap_or_else(|e| panic!("{}: lepic finalize again failed: {e:?}", self.name));
-        Recovery::Completed
+        assert_eq!(
+            again.pushed, !stored,
+            "a second finalize posts only what no finalize stored"
+        );
+        if stored {
+            assert_eq!(pool_len(), before, "the second finalize reached the node");
+        }
+        if again.posted {
+            return Recovery::Completed;
+        }
+        self.runtime
+            .block_on(self.wallet.post(again.tx_id, Propagation::Fluff))
+            .unwrap_or_else(|e| panic!("{}: lepic post failed: {e:?}", self.name));
+        Recovery::Posted
     }
 }
 

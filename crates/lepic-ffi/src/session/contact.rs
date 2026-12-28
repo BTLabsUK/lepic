@@ -821,14 +821,15 @@ impl Session {
         tx_id: u32,
         purpose: Option<SlatePurpose>,
         mode: ContactRelayMode,
-    ) -> Result<(), WalletError> {
+    ) -> Result<bool, WalletError> {
         let id = self::contact_id(contact_id)?;
         let relays = self.contact_relays(mode)?;
         Ok(self
             .engine
             .contact_book()
             .contact_post_slate(&relays, id, TxId(tx_id), purpose.map(engine_purpose))
-            .await?)
+            .await?
+            .is_some_and(|post| post.delivered))
     }
 
     /// Pays a contact through its mailbox, as the engine's `contact_send` describes.
@@ -934,7 +935,7 @@ impl Session {
         Ok(FinalizedTx {
             tx_id: finalized.tx_id.0,
             slate_id: finalized.slate.id().to_string(),
-            posted: !self.offline,
+            posted: finalized.posted,
         })
     }
 

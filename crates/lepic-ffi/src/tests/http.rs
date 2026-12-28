@@ -171,12 +171,12 @@ async fn listen(session: &Arc<Session>, events: &Events) -> u16 {
     status.port
 }
 
-fn url(port: u16) -> String {
+pub(super) fn url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
 /// A loopback port nothing listens on.
-fn closed_port() -> u16 {
+pub(super) fn closed_port() -> u16 {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     socket.local_addr().unwrap().port()
 }
@@ -259,6 +259,79 @@ async fn a_listener_with_coinbase_builds_a_block_reward() {
     );
     assert_eq!(candidate.category, None);
     assert_eq!(candidate.height, 30);
+}
+
+/// A loopback port that passes each request to the listener of `session` and changes the amount
+/// in its answer, so the sender's wallet cannot finalize it.
+pub(super) async fn tampering_port(session: &Arc<Session>) -> u16 {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let port = listen(session, &Events::default()).await;
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = proxy.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = proxy.accept().await {
+            let mut stream = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            let mut answer = post_foreign(port, std::str::from_utf8(&body).unwrap()).await;
+            // A send asks for the version first; that answer has no amount.
+            if let Some(amount) = answer.pointer_mut("/result/Ok/amount") {
+                *amount = "1".into();
+            }
+            let answer = answer.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    address.port()
+}
+
+/// The coins of a send are locked once it is stored, so an error after that names the send: an
+/// app that saw none would offer to pay again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_send_whose_answer_cannot_be_finalized_names_its_payment() {
+    let pair = funded_pair().await;
+    let to = url(tampering_port(&pair.bob).await);
+
+    let failed = pair
+        .alice
+        .send_http(EPIC, 1, &to, false, None)
+        .await
+        .unwrap_err();
+
+    let stored = sends(&pair.alice).await;
+    let [sent] = stored.as_slice() else {
+        panic!("{stored:?}");
+    };
+    assert_eq!(sent.status, TxStatus::Sent);
+    assert_eq!(failed.kind, WalletErrorKind::InvalidSlate, "{failed:?}");
+    assert_eq!(failed.tx_id, Some(sent.tx_id), "{failed:?}");
+    let again = pair
+        .alice
+        .resend_http(sent.tx_id, &to, false)
+        .await
+        .unwrap_err();
+    assert_eq!(again.kind, WalletErrorKind::InvalidSlate, "{again:?}");
+    assert_eq!(again.tx_id, Some(sent.tx_id), "{again:?}");
+    assert_eq!(pair.chain.pushed_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

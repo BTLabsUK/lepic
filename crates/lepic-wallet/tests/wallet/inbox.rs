@@ -494,6 +494,49 @@ fn an_answer_from_the_relay_is_pushed_as_the_host_chose() {
     );
 }
 
+/// The recipient's answer is settled once the payment is signed, whether the node took it or not:
+/// a drain, a second copy of the answer and a refresh post nothing, the user's post does, once.
+#[test]
+fn an_answer_whose_post_failed_is_posted_only_when_asked() {
+    let world = World::new();
+    world.block_on(world.send());
+    let node = &world.sender.harness.node;
+    world
+        .block_on(world.receiver_epicbox.drain(&world.receiver_wallet))
+        .unwrap();
+    node.fail_next("push_transaction", MockFailure::Unreachable);
+
+    let finalized = world
+        .block_on(world.sender_epicbox.drain(&world.sender.wallet))
+        .unwrap();
+    assert_eq!((finalized.finalized, finalized.held), (1, 0));
+    assert_eq!(world.relay.pending(&world.sender_address), 0);
+
+    for _ in 0..3 {
+        world
+            .block_on(world.receiver_epicbox.drain(&world.receiver_wallet))
+            .unwrap();
+        world
+            .block_on(world.sender_epicbox.drain(&world.sender.wallet))
+            .unwrap();
+        world.block_on(world.sender.wallet.refresh()).unwrap();
+    }
+    assert!(node.pushed_transactions().is_empty());
+
+    let sent = world
+        .block_on(world.sender.wallet.transactions(AccountIndex(0)))
+        .unwrap();
+    world
+        .block_on(
+            world
+                .sender
+                .wallet
+                .post(sent[0].transaction.id, Propagation::Stem),
+        )
+        .unwrap();
+    assert_eq!(node.pushed_transactions().len(), 1);
+}
+
 /// The S1 the sender posted, read without acknowledging it, so the relay delivers it again.
 fn peek_s1(world: &World) -> String {
     world.block_on(async {

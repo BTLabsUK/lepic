@@ -275,6 +275,30 @@ fn an_invoice_opened_here_waits_for_approval_and_is_paid_on_the_retyped_amount()
 }
 
 #[test]
+fn a_paid_invoice_being_recovered_has_no_handoff() {
+    let (host, wallet) = funded();
+    let issuer = new_wallet(&host, "issuer password");
+    let file = issuer.path("invoice.slate");
+    let to = file.to_str().unwrap();
+    issuer
+        .run(&host, &["invoice", "issue", "3", "--to-file", to])
+        .ok();
+    let invoice = std::fs::read_to_string(&file).unwrap();
+    serving(host, &wallet, |socket, _| {
+        let opened = post(socket, "/api/v1/open", &json!({ "text": invoice })).ok();
+        let path = format!("/api/v1/payments/{}", text(&opened["payment"], "id"));
+        let approve = json!({ "amount": "3" });
+        post(socket, &format!("{path}/approve"), &approve).ok();
+        let handoff = format!("{path}/handoff");
+        http(socket, "GET", &handoff, None).ok();
+
+        let recovered = post(socket, &format!("{path}/recover"), &json!({}));
+        assert_eq!(recovered.status, 202, "{recovered:?}");
+        problem(&http(socket, "GET", &handoff, None), 409, "no_handoff");
+    });
+}
+
+#[test]
 fn a_slate_handed_here_is_received_and_its_answer_handed_back() {
     let host = TestHost::new();
     host.fund(SENDER_MNEMONIC, 0, FUNDING, 1);
@@ -1148,43 +1172,46 @@ fn finalized_past_cutoff(failure: MockFailure) -> (TestHost, Instance, String) {
     (host, wallet, text(&sent, "slate_id").to_owned())
 }
 
+/// The payment `id` once the wallet has confirmed the tip past its cutoff.
+fn synced_past_cutoff(socket: &Path, id: &str) -> Value {
+    // The wallet has no confirmed tip yet, so the first refresh after the jump only holds the new
+    // tip and the next one confirms it. Serve's own refresh at start may be either, so two syncs
+    // in a row confirm it whichever runs first.
+    post(socket, "/api/v1/sync", &json!({})).ok();
+    let synced = post(socket, "/api/v1/sync", &json!({})).ok();
+    assert_eq!(synced["height"], support::TIP + 10_000, "{synced}");
+    http(socket, "GET", &format!("/api/v1/payments/{id}"), None).ok()
+}
+
 #[test]
-fn a_send_the_node_refused_every_time_expires_with_its_reason_and_no_post() {
+fn a_send_the_node_refused_every_time_stays_finalized_past_its_cutoff_with_no_post() {
     let (host, wallet, id) = finalized_past_cutoff(MockFailure::PoolRefused);
 
     serving(host, &wallet, |socket, client| {
-        let path = format!("/api/v1/payments/{id}");
-        wait_until("the refused send expires", || {
-            http(socket, "GET", &path, None).ok()["state"] == "expired"
-        });
-        let payment = http(socket, "GET", &path, None).ok();
+        let payment = synced_past_cutoff(socket, &id);
+        assert_eq!(payment["state"], "finalized", "{payment}");
+        assert!(payment.get("state_reason").is_none(), "{payment}");
+        // No node ever held it, so a plain cancel ends it too.
         assert_eq!(
-            payment["state_reason"], "expired_rejected_by_node",
+            payment["actions"],
+            json!(["cancel", "recover"]),
             "{payment}"
         );
-        // Its signed slate still spends coins the wallet holds, so it can be recovered.
-        assert_eq!(payment["actions"], json!(["recover"]), "{payment}");
         assert!(client.node.pushed_transactions().is_empty());
     });
 }
 
 #[test]
-fn a_send_past_its_cutoff_that_met_an_unreachable_node_expires_without_post() {
+fn a_send_past_its_cutoff_that_met_an_unreachable_node_stays_finalized_without_post() {
     let (host, wallet, id) = finalized_past_cutoff(MockFailure::Unreachable);
 
-    serving(host, &wallet, |socket, _| {
-        // The wallet has no confirmed tip yet, so the first refresh after the jump only holds
-        // the new tip and the next one confirms it. Serve's own refresh at start may be either,
-        // so two syncs in a row confirm it whichever runs first.
-        post(socket, "/api/v1/sync", &json!({})).ok();
-        let synced = post(socket, "/api/v1/sync", &json!({})).ok();
-        assert_eq!(synced["height"], support::TIP + 10_000, "{synced}");
-        // Neither the pool nor the chain holds its kernel, so it expires at its cutoff; the
-        // kernel stays watched, and its signed slate can still be recovered.
-        let payment = http(socket, "GET", &format!("/api/v1/payments/{id}"), None).ok();
-        assert_eq!(payment["state"], "expired", "{payment}");
-        assert_eq!(payment["state_reason"], "expired_not_mined", "{payment}");
+    serving(host, &wallet, |socket, client| {
+        let payment = synced_past_cutoff(socket, &id);
+        // The node may have taken it, so only a recovery ends it.
+        assert_eq!(payment["state"], "finalized", "{payment}");
+        assert!(payment.get("state_reason").is_none(), "{payment}");
         assert_eq!(payment["actions"], json!(["recover"]), "{payment}");
+        assert!(client.node.pushed_transactions().is_empty());
     });
 }
 
@@ -1321,8 +1348,7 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
         );
         assert!(recovery.get("error").is_none(), "{recovering}");
         assert_eq!(actions(&recovering), Vec::<&str>::new(), "{recovering}");
-        // The recovery went to the node; the send itself was never pushed again. The
-        // maintenance refresh may push the recovery again, so only the send is counted.
+        // The recovery went to the node; the send itself was never pushed again.
         let send = pushed[0].kernels()[0].excess;
         let pushes_of = |excess| {
             client
@@ -1332,7 +1358,7 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
                 .filter(|tx| tx.kernels()[0].excess == excess)
                 .count()
         };
-        assert!(client.node.pushed_transactions().len() >= 2);
+        assert_eq!(client.node.pushed_transactions().len(), 2);
         assert_eq!(pushes_of(send), 1);
 
         // The recovery is a send to this wallet, listed as a payment of its own.
@@ -1350,7 +1376,14 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
             "action_not_available",
         );
 
-        problem(&http(socket, "POST", &recover, None), 409, "recovery_open");
+        // Another recover posts the same recovery once more.
+        let pushes = client.node.pushed_transactions().len();
+        let again = http(socket, "POST", &recover, None);
+        assert_eq!(again.status, 202, "{again:?}");
+        let again = again.json();
+        assert_eq!(again["recovery"]["tx_id"], recovery["tx_id"], "{again}");
+        assert_eq!(client.node.pushed_transactions().len(), pushes + 1);
+        assert_eq!(pushes_of(send), 1);
         problem(
             &http(socket, "POST", &format!("{path}/post"), None),
             409,
@@ -1371,10 +1404,13 @@ fn a_posted_send_the_node_no_longer_holds_is_recovered_once() {
         )
         .ok();
         let items = listed["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "{listed}");
-        let object = &items[0]["data"]["object"];
-        assert_eq!(object["id"], id.as_str(), "{listed}");
-        assert_eq!(object["recovery"]["state"], "posted", "{listed}");
+        // One for each recover: both posted, and each says so.
+        assert_eq!(items.len(), 2, "{listed}");
+        for item in items {
+            let object = &item["data"]["object"];
+            assert_eq!(object["id"], id.as_str(), "{listed}");
+            assert_eq!(object["recovery"]["state"], "posted", "{listed}");
+        }
     });
 }
 
@@ -1505,11 +1541,24 @@ fn a_recovery_that_meets_an_unreachable_node_is_uncertain() {
         assert_eq!(payment["state"], "posted", "{payment}");
         assert_eq!(payment["recovery"]["state"], "uncertain", "{payment}");
         assert!(payment["recovery"].get("error").is_none(), "{payment}");
-        problem(
-            &http(socket, "POST", &format!("{path}/recover"), None),
-            409,
-            "recovery_open",
+        assert_eq!(actions(&payment), ["recover"], "{payment}");
+
+        // The node is back: the recovery waits for the next call, which posts the same one.
+        client.node.stop_failing("push_transaction");
+        let pushes = client.node.pushed_transactions().len();
+        for _ in 0..3 {
+            post(socket, "/api/v1/sync", &json!({})).ok();
+        }
+        assert_eq!(client.node.pushed_transactions().len(), pushes);
+        let again = http(socket, "POST", &format!("{path}/recover"), None);
+        assert_eq!(again.status, 202, "{again:?}");
+        let again = again.json();
+        assert_eq!(again["recovery"]["state"], "posted", "{again}");
+        assert_eq!(
+            again["recovery"]["tx_id"], payment["recovery"]["tx_id"],
+            "{again}"
         );
+        assert_eq!(client.node.pushed_transactions().len(), pushes + 1);
     });
 }
 
@@ -1619,8 +1668,6 @@ fn a_send_whose_recovery_confirmed_is_cancelled_as_recovered() {
 
     serving(host, &wallet, |socket, client| {
         let path = format!("/api/v1/payments/{id}");
-        // Serve's refresh at start pushes what is due; one still running when the recovery
-        // is mined would push a transaction whose inputs the block spent.
         wait_for_the_refresh_at_start(socket);
         let sent = client.node.pushed_transactions();
         let recovering = http(socket, "POST", &format!("{path}/recover"), None);
@@ -1661,12 +1708,15 @@ fn events_of(socket: &Path, kind: &str, id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Moves the node's tip to the height the payment at `path` is pushed again, and syncs.
-fn push_again(socket: &Path, node: &MockNode, path: &str) {
-    let payment = http(socket, "GET", path, None).ok();
-    let next = payment["post"]["next_attempt_height"].as_u64().unwrap();
-    node.update_chain(|chain| chain.tip.height = Height::new(next));
+/// Posts the payment at `path` again, whatever the node answers. A sync twenty blocks later
+/// before it posts nothing.
+fn post_again(socket: &Path, node: &MockNode, path: &str) {
+    let attempts = |socket| http(socket, "GET", path, None).ok()["post"]["attempts"].clone();
+    let before = attempts(socket);
+    node.update_chain(|chain| chain.tip.height = Height::new(chain.tip.height.value() + 20));
     post(socket, "/api/v1/sync", &json!({})).ok();
+    assert_eq!(attempts(socket), before, "a sync posts nothing");
+    post(socket, &format!("{path}/post"), &json!({}));
 }
 
 #[test]
@@ -1730,7 +1780,7 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
         client
             .node
             .fail_every("push_transaction", MockFailure::Internal(noisy));
-        push_again(socket, &client.node, &path);
+        post_again(socket, &client.node, &path);
         wait_until("the new refusal is told", || {
             events_of(socket, "payment.post_failed", &id).len() == 1
         });
@@ -1752,7 +1802,7 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
         assert_eq!(shown["post"]["attempts"], 2, "{shown}");
 
         // The same refusal again changes nothing a client is told.
-        push_again(socket, &client.node, &path);
+        post_again(socket, &client.node, &path);
         wait_until("the same refusal is pushed", || {
             http(socket, "GET", &path, None).ok()["post"]["attempts"] == 3
         });
@@ -1762,7 +1812,7 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
         client
             .node
             .fail_every("push_transaction", MockFailure::Unreachable);
-        push_again(socket, &client.node, &path);
+        post_again(socket, &client.node, &path);
         wait_until("the unreachable node is told", || {
             events_of(socket, "payment.post_failed", &id).len() == 2
         });
@@ -1773,9 +1823,10 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
             unreachable["post"]["last_error"]
         );
 
-        // The node takes it: posted, and the last failure's text stays with accepted_once.
+        // A sync that finds the unanswered push neither in the pool nor on the chain says so
+        // once. Then the node takes it: posted, and that text stays with accepted_once.
         client.node.stop_failing("push_transaction");
-        push_again(socket, &client.node, &path);
+        post_again(socket, &client.node, &path);
         wait_until("the send is posted", || {
             http(socket, "GET", &path, None).ok()["state"] == "posted"
         });
@@ -1784,12 +1835,12 @@ fn a_failed_push_is_shown_in_post_and_told_once_per_change() {
         assert_eq!(post_object["attempts"], 5, "{posted}");
         assert_eq!(post_object["last_outcome"], "accepted", "{posted}");
         assert_eq!(post_object["accepted_once"], true, "{posted}");
-        assert_eq!(
-            post_object["last_error"], unreachable["post"]["last_error"],
-            "{posted}"
-        );
-        assert!(post_object["next_attempt_height"].is_u64(), "{posted}");
-        assert_eq!(events_of(socket, "payment.post_failed", &id).len(), 2);
+        let not_held = "the node does not hold the transaction";
+        assert_eq!(post_object["last_error"], not_held, "{posted}");
+        assert_eq!(client.node.pushed_transactions().len(), 1);
+        let told = events_of(socket, "payment.post_failed", &id);
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert_eq!(told[2]["error"], not_held);
         // Only the move to posted is a state change.
         let changes = events_of(socket, "payment.state_changed", &id);
         assert_eq!(changes.len(), 1, "{changes:?}");
@@ -1859,7 +1910,7 @@ fn unchanged_part(payment: &Value) -> Value {
     if let Some(delivery) = part["delivery"].as_object_mut() {
         delivery.remove("updated_at");
         delivery.remove("attempts");
-        delivery.remove("next_attempt_at");
+        delivery.remove("stuck_at");
     }
     part
 }
@@ -1889,8 +1940,10 @@ fn an_uncertain_epic1_payment_is_told_once_and_offers_deliver() {
         assert_eq!(payment["delivery"]["state"], "uncertain", "{payment}");
         assert_eq!(payment["actions"][0], "deliver", "{payment}");
         assert_eq!(delivery_told(socket, &id), [json!("uncertain")]);
-        // A later sync tells nothing new: its retry of the post goes unanswered as well.
+        // A later sync tells nothing new: it posts nothing.
+        let posts = relay.received("PostSlate");
         post(socket, "/api/v1/sync", &json!({})).ok();
+        assert_eq!(relay.received("PostSlate"), posts);
         assert_eq!(delivery_told(socket, &id), [json!("uncertain")]);
     });
 }
@@ -1958,13 +2011,11 @@ fn a_payment_one_relay_of_two_takes_is_sent_and_tells_no_change() {
     });
 }
 
-/// A deliver of a payment with no route left is refused and changes nothing: the payer lists
-/// no relay past its own, so the link has one route. The relay stays silent, so the payment
-/// stays uncertain; a retry of its post may still run beside the call, so the delivery's
-/// `updated_at`, `attempts` and `next_attempt_at` are left out of the comparison, and the relay's count of posts
-/// is not compared either: the retry posts on the one route there is.
+/// A deliver of a payment that tried every route posts it again, once, on the route it has: the
+/// payer lists no relay past its own, so the link has one. The relay stays silent, so the
+/// payment stays uncertain and no change is told.
 #[test]
-fn a_deliver_with_no_route_left_is_refused_and_changes_nothing() {
+fn a_deliver_with_no_route_left_posts_once_more_on_the_last_one() {
     let (host, wallet) = funded();
     offer_own_relay_only(&wallet);
     let relay = host.relay.clone();
@@ -1975,9 +2026,9 @@ fn a_deliver_with_no_route_left_is_refused_and_changes_nothing() {
         let before = http(socket, "GET", &path, None).ok();
         assert!(actions(&before).contains(&"deliver"), "{before}");
 
-        let refused = post(socket, &format!("{path}/deliver"), &json!({}));
-        let refused = problem(&refused, 409, "no_more_routes");
-        assert_eq!(refused["payment_id"], id.as_str(), "{refused}");
+        let posts = relay.received("PostSlate");
+        post(socket, &format!("{path}/deliver"), &json!({})).ok();
+        assert_eq!(relay.received("PostSlate"), posts + 1);
 
         let after = http(socket, "GET", &path, None).ok();
         assert_eq!(unchanged_part(&after), unchanged_part(&before), "{after}");
@@ -2190,6 +2241,17 @@ fn in_flight(socket: &Path) -> u64 {
         .unwrap()
 }
 
+/// [`post_unread`], once its create runs. Repeats start only after serve took the caller, as the
+/// first to arrive is the one that waits for the payment.
+fn post_running(socket: &Path, body: &Value) -> UnixStream {
+    let caller = post_unread(socket, body);
+    wait_until("serve took the caller", || in_flight(socket) == 2);
+    wait_until("the create runs", || {
+        post_within(socket, body).status == 409
+    });
+    caller
+}
+
 /// Waits until serve has let go of every connection but the one that asks.
 fn callers_gone(socket: &Path) {
     wait_until("serve saw the callers leave", || in_flight(socket) == 1);
@@ -2202,10 +2264,7 @@ fn a_send_whose_caller_left_is_made_once_and_its_repeat_gets_the_handoff() {
         let id = "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a";
         let body = json!({ "id": id, "amount": "1", "via": "file" });
         client.tip_gate.close();
-        let caller = post_unread(socket, &body);
-        wait_until("the create runs", || {
-            post_within(socket, &body).status == 409
-        });
+        let caller = post_running(socket, &body);
         drop(caller);
         callers_gone(socket);
         let waiting = post_within(socket, &body);
@@ -2238,10 +2297,7 @@ fn a_create_running_when_serve_stops_is_made_by_its_repeat() {
     let body = json!({ "id": id, "amount": "1", "via": "file" });
     serving(host, &wallet, |socket, client| {
         client.tip_gate.close();
-        let caller = post_unread(socket, &body);
-        wait_until("the create runs", || {
-            post_within(socket, &body).status == 409
-        });
+        let caller = post_running(socket, &body);
         drop(caller);
         callers_gone(socket);
     });
@@ -2299,6 +2355,8 @@ fn a_send_by_hand_that_ended_with_its_note_gone_has_no_handoff() {
         let cancel = format!("/api/v1/payments/{id}/cancel");
         let cancelled = post(socket, &cancel, &json!({})).ok();
         assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+        let path = format!("/api/v1/payments/{id}/handoff");
+        problem(&http(socket, "GET", &path, None), 409, "no_handoff");
     });
     with_settings(&wallet, SENDER_MNEMONIC, |repos| {
         repos.delete_setting(&format!("api.payment.{id}"))
@@ -2338,10 +2396,7 @@ fn a_create_over_the_connection_bound_is_busy_and_keeps_nothing() {
             "6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e",
             "7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
         ] {
-            let caller = post_unread(socket, &invoice(id, "2"));
-            wait_until("the create runs", || {
-                post_within(socket, &invoice(id, "2")).status == 409
-            });
+            let caller = post_running(socket, &invoice(id, "2"));
             drop(caller);
             callers_gone(socket);
         }

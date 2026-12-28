@@ -75,7 +75,8 @@ and so are outputs or kernels in blocks above the tip it knows.
 4. Confirm open transactions without a change output by `get_kernel` on their excess; an invoice
    payer takes the excess from its I2. The reference wallet also builds a confirmed coinbase entry
    for an unconfirmed coinbase output found on chain.
-5. Expire transactions at or past their TTL cutoff. A finalized or posted transaction is never
+5. Expire unanswered sends, received payments and issued invoices at or past their TTL cutoff. A
+   payment of this wallet that is signed (a finalized or posted send, a paid invoice) is never
    expired.
 6. Store the confirmed height. When the tip is below the stored confirmed height, the whole
    refresh is skipped, nothing is stored and the node is reported as behind (`NodeBehind`).

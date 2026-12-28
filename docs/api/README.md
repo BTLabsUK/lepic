@@ -3,7 +3,7 @@
 Interactive version: [docs.btlabs.uk/developers/lepic/api/v1](https://docs.btlabs.uk/developers/lepic/api/v1/).
 
 `lepic serve` holds one wallet open and answers an HTTP API under `/api/v1` on a Unix socket, and
-on an owner TLS listener when that is on. This guide covers lepic 0.6.6. `lepic serve` runs on Unix only; on Windows the rest of the CLI runs but the API does not. The contract is
+on an owner TLS listener when that is on. This guide covers lepic 0.6.7. `lepic serve` runs on Unix only; on Windows the rest of the CLI runs but the API does not. The contract is
 [openapi.json](openapi.json), document version 2.0.0 (the path stays `/api/v1`); `GET /api/v1/openapi.json` returns the same
 document from a running serve. The
 [explorer](https://docs.btlabs.uk/developers/lepic/api/v1/explorer/) has every endpoint with its
@@ -24,7 +24,7 @@ curl --unix-socket ./w.sock http://lepic/api/v1/status
 ```
 
 ```json
-{"version":"0.6.6","uptime_s":5,"listeners":{"epicbox":{"state":"connected","relays":[{"host":"relay.example:443","group":"wallet","state":"attached","push":true,"connected_since":"2026-11-11T02:55:09.512041201Z"}]}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
+{"version":"0.6.7","uptime_s":5,"listeners":{"epicbox":{"state":"connected","relays":[{"host":"relay.example:443","group":"wallet","state":"attached","push":true,"connected_since":"2026-11-11T02:55:09.512041201Z"}]}},"node":{"tip_height":3412790,"tip_changed_at":"2026-11-11T02:54:31.226402118Z"},"payments":{"open":{"needs_approval":0,"awaiting_answer":0,"finalized":0,"posted":0}},"refresh":{"failures":0,"last_success_at":"2026-11-11T02:55:09.797663717Z"},"collect":{"failures":0,"last_success_at":"2026-11-11T02:55:09.816610725Z"},"requests":{"served":0,"in_flight":1,"refused":0}}
 ```
 
 Read the accounts and their balances.
@@ -94,7 +94,7 @@ lepic tx send 1.5 --to KEY@HOST --slate-id "$SLATE"
 
 After a crash or a lost reply, run the same command again: it sends nothing new and reports the
 first send with `repeated: true`. `lepic tx show --slate-id "$SLATE"` reads it. To give up,
-`lepic tx cancel TX_ID` it, then send again under a new slate id. A `tx send` without
+`lepic tx cancel TX_ID` it, then send again under a new slate id. When the cancel is refused with exit code 7 because the send left the wallet, run `lepic tx recover TX_ID` and send again only after `lepic tx show TX_ID --refresh` shows the send `cancelled` and its `recovery` `done` (`state_reason` `recovered` in the serve API). When another wallet on the phrase spent the send's inputs, `tx recover` exits 0 with `outcome` `spent_elsewhere`: the send is `cancelled` with no recovery, it can never be mined. A `tx send` without
 `--slate-id` makes a new payment on every run. See [Send](../cli.md#send).
 
 ## Payment lifecycle
@@ -118,7 +118,7 @@ stateDiagram-v2
     finalized --> confirmed: mined
     finalized --> cancelled: cancel
     finalized --> cancelled: recovered
-    finalized --> expired: issued invoice or refused send, expiry height passes
+    finalized --> expired: issued invoice, expiry height passes
     posted --> confirmed: mined
     posted --> cancelled: recovered
     posted --> expired: issued invoice, expiry height passes
@@ -134,30 +134,27 @@ stateDiagram-v2
 | Status | Meaning | Calls in actions |
 |---|---|---|
 | `needs_approval` | An invoice someone handed you, held until you approve or decline it. Nothing is spent. Past its expiry height it drops out of the list. | `approve`, `decline` |
-| `awaiting_answer` | The slate went out and the other side has not answered. A send you made, an invoice you issued, a payment you received or an invoice you approved. | `deliver` before its cutoff height for an outgoing payment not yet delivered or an epic1 payment whose post is `uncertain` or `failed`, `cancel` |
+| `awaiting_answer` | The slate went out and the other side has not answered. A send you made, an invoice you issued, a payment you received or an invoice you approved. | `deliver` before its cutoff height for an outgoing payment not yet delivered or an epic1 payment whose post is `uncertain` or `failed`, `cancel` (an invoice you approved has `recover` instead) |
 | `finalized` | The answer arrived and the transaction is built. Serve posts it to the node by itself. | `post` until its expiry height, `cancel` until a push the node did not refuse, `recover` for a send |
 | `posted` | The node took the transaction. | `post` until its expiry height, `recover` for a send |
 | `confirmed` | The transaction is on the chain. Within 1,440 blocks of its confirmation, a reorg that takes it off the chain reopens it: serve moves it back to `posted` (`received` for a payment you received, `sent` for a send not yet posted) and raises `payment.state_changed`. | none |
 | `cancelled` | Ended without a transaction. `state_reason` is `by_us`, `by_them`, `recovered` once a recovery is done, or `spent_elsewhere` when another wallet on the same phrase spent the inputs of a send still open (both entries of a send to the wallet itself). A send you cancelled stays `by_us` when its freed inputs are spent later. | `recover` for a send whose inputs are still held for it |
 | `declined` | One side refused the invoice. `state_reason` says which. A send this wallet made that its receiver declines is erased instead: no payment is left, `GET /payments/{id}` answers 404 `payment_declined` with `declined_at` and, when the receiver gave one, `declined_note`, and `payment.declined` is raised with the same two fields. | none |
-| `expired` | Ended at its expiry height. `state_reason` is `expired_no_answer` when the answer to a payment or invoice you started never came, `expired_not_mined` when it was answered but not mined, `expired_rejected_by_node` for a send whose every push the node's pool refused, `expired_orphaned` for a block reward whose block a reorganisation replaced (see [Coinbase outputs](#coinbase-outputs)), and `expired_inputs_reorged` for a send whose inputs a reorganisation took and that were still gone 60 blocks later (ADR 0071). | `recover` for a send whose inputs are still held for it |
+| `expired` | Ended at its expiry height. A payment you made that is signed (a `finalized` or `posted` send, an invoice you approved) does not end there: see below. `state_reason` is `expired_no_answer` when the answer to a payment or invoice you started never came, `expired_not_mined` when it was answered but not mined, `expired_rejected_by_node` for a send that ended after the node's pool refused its every push, `expired_orphaned` for a block reward whose block a reorganisation replaced (see [Coinbase outputs](#coinbase-outputs)), and `expired_inputs_reorged` for a send whose inputs a reorganisation took and that were still gone 60 blocks later (ADR 0071). | `recover` for a send whose inputs are still held for it |
 
-While serve is online, its refresh pushes a `finalized` payment to the node again until it is
-mined or its expiry height passes: 1 block after the first push, 2 after the second, then 4, 8
-and 16, then every 30 blocks. A `posted` payment whose transaction neither the node's pool nor
-its chain holds is pushed again 10 blocks after the node last took it. A refresh that finds the
-node unreachable stops pushing until the next one.
+Serve posts a payment you made once. When the node refuses it or does not answer, or drops it from
+its pool later, `post` shows that and `POST /payments/{id}/post` posts it again; serve does not do
+it by itself. An incoming payment that you finalize (an invoice or a checkout) and that the node
+does not hold is posted again after serve's refresh, until it is mined or ends.
 
-A `finalized` or `posted` send otherwise stays as it is past its expiry height, since another
-node may still mine it. The exception is a send the node's own pool refused at every push, with
-no push the node took and none that failed in another way, such as a timeout or a proxy's error
-answer: once its expiry height passes and neither the node's pool nor its chain holds the
-transaction, it ends `expired` with `state_reason` `expired_rejected_by_node` and its inputs are
-spendable again. The wallet keeps watching its kernel, and a payment mined later after all
-becomes `confirmed` with no reason. On a stem push a node can keep the transaction in its
-stempool and still answer a pool error, and the pool check reads only the node's txpool; the
-watch covers that outcome. `post` leaves `actions` once the wallet's last known height reaches
-the expiry height, since the wallet no longer posts the payment from there.
+A `finalized` or `posted` send stays as it is past its expiry height, since another node may
+still mine it, whatever your own node answered. So does an invoice you approved, which stays
+`awaiting_answer`: its issuer can still post it. The inputs stay locked. The payment ends when it
+is mined, when the `recover` action has moved its coins back to this wallet on chain, for a fee,
+when another wallet on the phrase spent its inputs, or, for a send, when a reorganisation took its
+inputs and they were still gone 60 blocks later (`expired_inputs_reorged`). `post` leaves `actions` once the wallet's
+last known height reaches the expiry height, since the wallet no longer posts the payment from
+there.
 
 A service that credits a customer back when a send ends can go by this table, for a payment of
 `kind` `send` and `direction` `out`:
@@ -166,7 +163,7 @@ A service that credits a customer back when a send ends can go by this table, fo
 |---|---|---|---|
 | `expired` | `expired_no_answer` | No: the answer never arrived, and only your wallet can finalize the send | Yes |
 | `expired` | `expired_rejected_by_node` | Only by a node other than yours; it then becomes `confirmed` | Recover first, then credit: only once the `recover` action has ended it as `cancelled` with `recovered` (row below) |
-| `expired` | `expired_not_mined` | Yes: the send was answered, and another node may still mine it | No |
+| `expired` | `expired_not_mined` | Yes: the send was answered, and another node may still mine it | No, until the `recover` action has ended it as `cancelled` with `recovered` |
 | `cancelled` | `by_us`, while it was `awaiting_answer` | No | Yes |
 | `cancelled` | `recovered` | No: the recovery spent its inputs | Yes |
 | `cancelled` | `spent_elsewhere` | No: another wallet on the phrase spent its inputs | Yes |
@@ -180,7 +177,9 @@ The wallet decides the reason from what it stored. The side that started the pay
 of a send, the issuer of an invoice) holds the answer once it stored the answer's slate, knows the
 final kernel, or pushed the transaction to the node. Without any of these the payment ends
 `expired_no_answer`. Every other expiry, including each one on the side that answered, ends
-`expired_not_mined`, unless `expired_rejected_by_node` applies. A block reward (`kind`
+`expired_not_mined`, unless `expired_rejected_by_node` applies. A send to
+another wallet with one of these two reasons was ended by an earlier version. A send to the wallet
+itself that was never signed still ends `expired_not_mined` at its expiry height. A block reward (`kind`
 `coinbase`) expires only when a reorganisation replaced its block, with `expired_orphaned`.
 
 ### Post to the node
@@ -191,10 +190,9 @@ or by a refresh. A payment that waits for its answer has none.
 | Field | Meaning |
 |---|---|
 | `post.attempts` | Pushes so far. |
-| `post.last_outcome` | `accepted` (the node's pool took it), `refused` (the node answered an error) or `unreachable` (no answer). |
+| `post.last_outcome` | `accepted` (the node's pool took it), `refused` (the node answered an error) or `unreachable` (no answer, or the node no longer holds it). |
 | `post.last_attempt_at` | When the last push was made. |
 | `post.last_error` | The node's text for the last push that failed. |
-| `post.next_attempt_height` | The height from which a refresh pushes it again; only while the payment is `finalized` or `posted`. |
 | `post.accepted_once` | Whether the node's pool took any push of it. |
 
 `last_error` stays after a later push is accepted. Read it with the other two fields: with
@@ -213,11 +211,11 @@ error is one line; the cap keeps every event and webhook that carries it small.
 
 The wallet pushes a transaction by Stem, through the stem phase, unless told to push by Fluff, to
 all peers at once. The `fluff` setting serve starts with (`LEPIC_FLUFF`, `lepic.toml`) sets the
-wallet's choice for the session. Serve's own pushes follow it: the pushes again at refresh, the
-answers and payments it finalizes as they arrive, and the in-person requests with `finalize:
-first`. Each call that pushes takes `fluff: true` in its body, which pushes that call's
-transaction by Fluff whatever the setting: `POST /payments` (an answer that comes back at once),
-`POST /payments/{id}/deliver`, `POST /payments/{id}/post`, `POST /payments/{id}/recover`,
+wallet's choice for the session. Serve's own pushes follow it: the incoming payments posted again
+after a refresh, the answers and payments it finalizes as they arrive, and the in-person requests
+with `finalize: first`. Each call that pushes takes `fluff: true` in its body, which pushes that
+call's transaction by Fluff whatever the setting: `POST /payments` (an answer that comes back at
+once), `POST /payments/{id}/deliver`, `POST /payments/{id}/post`, `POST /payments/{id}/recover`,
 `POST /open` and `POST /outputs/consolidate`. The choice is never stored, and no call changes it
 while serve runs.
 
@@ -249,11 +247,10 @@ A payment shows four sets of values, each with its own event:
 and on the entries after it while each is refused or out of reach. A next route exists only for a
 link with `http` or `tor` entries. Each entry waits at most the mailbox's connect and response limits,
 15 s each by default, and a link holds at most three entries, the first already tried, so the call
-can take up to 60 s; its outcome also arrives as `payment.delivery_changed`. It answers 409
-`no_more_routes` when every entry was tried, and leaves the payment unchanged. A payment that went
-to the payee's mailbox was posted to the mailboxes of its list on its first post, so the call
-answers 409 `no_more_routes` for it, though its `actions` can list `deliver`. A payment past its
-cutoff height has expired and offers no `deliver`.
+can take up to 60 s; its outcome also arrives as `payment.delivery_changed`. When every route was
+tried, the call posts the payment once more, with the same bytes, on the route tried last. A payment
+that a route took offers no `deliver`; a call that meets one answers 409 `no_more_routes` and
+changes nothing. A payment past its cutoff height has expired and offers no `deliver`.
 
 The payer of an invoice and the receiver of a send never pass `finalized`: the other side posts, and
 the payment goes from `awaiting_answer` to `confirmed`. Cancel on a `posted` send (`direction`
@@ -283,7 +280,7 @@ node first and refuses while the node's pool or chain holds the send.
 
 `recover` is in `actions` for a send that is `finalized`, `posted`, `cancelled` or `expired`, or
 a payment of an invoice this wallet signed, whose inputs are still held for it and that has no
-recovery open. A call can still answer 409
+recovery open, or one whose recovery is `uncertain`. A call can still answer 409
 when the node holds the send. The call is not checked against `actions`: on a payment the list
 does not name, it answers `not_recoverable` or `recovery_open` from the table below, never
 `action_not_available`.
@@ -291,9 +288,9 @@ does not name, it answers `not_recoverable` or `recovery_open` from the table be
 A wallet that serve runs without a node still lists `recover` on such a send. The call then
 answers the node error, as any call that needs the node does, and stores nothing.
 
-A recover call can answer an error after the recovery was stored. A retry then answers
-`recovery_open`: read `recovery` on the payment to see where the recovery stands, and do not
-recover again.
+A recover call can answer an error after the recovery was stored. `recovery` on the payment shows
+where it stands. Serve does not post a recovery again by itself: another recover call posts the
+same one again, never a second one, and answers `recovery_open` once a block holds it.
 
 The recovery is an ordinary self-send transaction: a payment with `direction` `self` and `via`
 `chain`. The send's `recovery` object names it:
@@ -301,7 +298,7 @@ The recovery is an ordinary self-send transaction: a payment with `direction` `s
 | Field | Values |
 |---|---|
 | `recovery.tx_id` | The id of the recovery's self payment, the one the wallet sent. |
-| `recovery.state` | `uncertain` (the node could not be reached; each refresh posts it again), `posted`, `confirming`, `done` or `failed`. |
+| `recovery.state` | `uncertain` (the node did not confirm that it took it; `recover` posts it again), `posted`, `confirming`, `done` or `failed`. |
 | `recovery.confirmations`, `recovery.needed` | Confirmations so far, and the account's minimum confirmations at which it is `done`. |
 | `recovery.fee` | The recovery's fee. |
 | `recovery.error` | The node's answer to the last failed push, or why the recovery failed. |
@@ -321,7 +318,7 @@ the recovery.
 |---|---|
 | `in_pool` | The node's pool holds the send. |
 | `on_chain` | The chain holds the send. |
-| `recovery_open` | The send has a recovery that is not `done` or `failed`. |
+| `recovery_open` | The send has a recovery a block holds that is not `done` yet, or, for `post` and `cancel`, any open one. |
 | `not_recoverable` | Any other payment: not a send, already mined, or its inputs are spent. |
 
 ## Endpoints by group
@@ -882,7 +879,7 @@ The codes most clients meet:
 | `not_found` | 404 | No object has that id. |
 | `action_not_available` | 409 | The payment's `actions` do not list the call. |
 | `idempotency_mismatch` | 409 | The `id` was used before with another body. |
-| `no_more_routes` | 409 | `deliver` on an epic1 payment whose every route was tried. |
+| `no_more_routes` | 409 | `deliver` on an epic1 payment that a route took. |
 | `in_progress` | 409 | A create with this `id` is still being made; `Retry-After` says when to ask again. |
 | `insufficient_funds` | 422 | The account cannot pay the amount and the fee. |
 | `node_unreachable` | 502 | The node did not answer. |

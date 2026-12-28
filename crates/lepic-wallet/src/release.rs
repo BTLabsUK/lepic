@@ -5,8 +5,9 @@
 //!
 //! For [`RELEASED_WATCH_BLOCKS`] after a send ended (a day of blocks for a receive), each
 //! refresh looks the kernel up; a kernel found confirms the transaction and stores its outputs
-//! as unspent again. After that window, each refresh asks the node for those outputs, with no
-//! end, so a transaction mined later still confirms and its outputs still return.
+//! again, unspent when the chain holds them and spent when it no longer does. After that
+//! window, each refresh asks the node for those outputs, with no end, so a transaction mined
+//! later still confirms and its outputs still return.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,12 +29,13 @@ use crate::chain;
 use crate::codecs;
 use crate::error::WalletError;
 use crate::lifecycle::Session;
+use crate::origin::{own_spender, spent_inputs};
 use crate::other_wallet;
 use crate::ports::{SecretVault, StoreOpener};
 use crate::recover::end_for_mined_payment;
-use crate::refresh::{RefreshError, Skips, balance_height, stored_slate, ttl_cutoff};
+use crate::refresh::{RefreshError, Skips, balance_height, ttl_cutoff};
 use crate::self_send::SELF;
-use crate::state::{StateChange, confirm_released};
+use crate::state::{StateChange, confirm_released, is_final};
 use crate::wallet::Wallet;
 
 /// Blocks after a release during which a refresh still looks for the send's kernel: a week of
@@ -66,6 +68,16 @@ struct ReleasedChange {
     commitment: Commitment,
     key_id: KeyId,
     amount: Amount,
+}
+
+impl ReleasedChange {
+    fn of(output: &OutputRecord) -> Self {
+        Self {
+            commitment: output.id.commitment,
+            key_id: output.key_id,
+            amount: output.amount,
+        }
+    }
 }
 
 impl ReleasedSend {
@@ -161,11 +173,7 @@ pub(crate) fn record_watch(
         .outputs_of_transaction(tx_id)?
         .into_iter()
         .filter(|output| output.status == OutputStatus::Unconfirmed)
-        .map(|output| ReleasedChange {
-            commitment: output.id.commitment,
-            key_id: output.key_id,
-            amount: output.amount,
-        })
+        .map(|output| ReleasedChange::of(&output))
         .collect();
     let released = ReleasedSend {
         excess,
@@ -174,6 +182,27 @@ pub(crate) fn record_watch(
         change,
     };
     repos.put_tx_watch(tx_id, &released.to_watch(StoredPhase::Kernel))
+}
+
+/// Adds `output`, which the ended transaction `tx_id` made and a later payment had taken, to the
+/// watch of `tx_id` before the output is deleted: [`record_watch`] finds only the outputs still
+/// linked to the transaction. Nothing for a transaction not watched.
+pub(crate) fn watch_dropped(
+    repos: &mut dyn Repositories,
+    tx_id: TxId,
+    output: &OutputRecord,
+) -> Result<(), StoreError> {
+    let Some(watch) = repos.tx_watch(tx_id)? else {
+        debug!(tx_id = %tx_id, "output dropped of a transaction no longer watched");
+        return Ok(());
+    };
+    let mut released = ReleasedSend::from_watch(&watch)?;
+    let dropped = ReleasedChange::of(output);
+    if released.change.contains(&dropped) {
+        return Ok(());
+    }
+    released.change.push(dropped);
+    repos.put_tx_watch(tx_id, &released.to_watch(watch.phase))
 }
 
 /// Whether the incoming payment `tx_id` ended at its sender's TTL with nothing posted: a
@@ -276,7 +305,9 @@ pub(crate) struct MinedRelease {
 
 /// Confirms a watched transaction found mined at `height`, by its kernel or its output, and
 /// stores the outputs it dropped as unspent from there, or takes over those a scan already
-/// stored. An open recovery of it ends failed in the same write. A transaction no longer
+/// stored. One a payment of this wallet spends is stored as that payment's, locked while it is
+/// open. The others in `gone`, which the chain at `tip` no longer holds, are stored as spent by
+/// another wallet. An open recovery of it ends failed in the same write. A transaction no longer
 /// cancelled or expired, or no longer watched in `phase`, is left as it is.
 #[allow(clippy::too_many_arguments)] // The watched send and where the chain mined it.
 fn confirm_mined_release(
@@ -287,6 +318,7 @@ fn confirm_mined_release(
     released: &ReleasedSend,
     phase: StoredPhase,
     height: Height,
+    (gone, tip): (&BTreeSet<Commitment>, Height),
     now: Timestamp,
 ) -> Result<MinedRelease, WalletError> {
     let still_ended = repos
@@ -301,15 +333,37 @@ fn confirm_mined_release(
     // The inputs first: an entry of another wallet's spend they leave may hold the change a
     // scan credited to it, and becomes the entry the change is then taken from.
     claim_inputs(repos, codecs, tx_id)?;
+    let mut elsewhere = Vec::new();
     for change in &released.change {
         match repos.output(change.commitment.as_bytes())? {
-            None => repos.put_output(&released.change_record(change, account, tx_id, height))?,
+            None => {
+                let mut output = released.change_record(change, account, tx_id, height);
+                if let Some((spender, state)) =
+                    own_spender(repos, codecs, &change.commitment, height)?
+                {
+                    output.tx = Some(spender);
+                    output.status = if is_final(state) {
+                        OutputStatus::Spent
+                    } else {
+                        OutputStatus::Locked
+                    };
+                } else if gone.contains(&change.commitment) {
+                    output.status = OutputStatus::Spent;
+                    elsewhere.push(output.clone());
+                }
+                repos.put_output(&output)?;
+            }
             Some(restored) => adopt_restored_change(repos, tx_id, &restored)?,
         }
     }
     let mut changes: Vec<StateChange> = confirm_released(repos, tx_id, now)?.into_iter().collect();
     repos.set_confirmed_height(tx_id, height)?;
     repos.delete_tx_watch(tx_id)?;
+    if !elsewhere.is_empty() && !crate::lifecycle::restore_scan_pending(repos)? {
+        // Made in the transaction's block, they were spent in that block or above.
+        let made = Height::new(height.value().saturating_sub(1));
+        changes.extend(other_wallet::record(repos, &elsewhere, made, tip, now)?);
+    }
     let recovery = match end_for_mined_payment(repos, codecs, tx_id, height, now)? {
         Some((recovery, pair)) => {
             changes.extend(pair);
@@ -349,6 +403,8 @@ pub(crate) fn confirm_found_output(
             &watched.send,
             watched.phase.stored(),
             height,
+            // The scan saw this output unspent; a refresh asks for the others.
+            (&BTreeSet::new(), height),
             now,
         );
     }
@@ -367,29 +423,11 @@ fn claim_inputs(
     let Some(entry) = repos.transaction(tx_id)? else {
         return Ok(());
     };
-    let Some(slate_id) = entry.slate_id else {
-        return Ok(());
-    };
     // The incoming entry of a send to the wallet itself shares the slate; the outgoing one
     // spent the inputs.
     let spender = entry.direction == TxDirection::Outgoing;
-    let stages = [
-        SlateStage::Standard3,
-        SlateStage::Standard1,
-        SlateStage::Invoice2,
-    ];
-    let mut slate = None;
-    for stage in stages {
-        slate = stored_slate(repos, codecs, tx_id, slate_id, stage)?;
-        if slate.is_some() {
-            break;
-        }
-    }
-    let Some(slate) = slate else {
-        return Ok(());
-    };
-    for input in slate.inputs() {
-        if let Some(output) = repos.output(input.commitment.as_bytes())? {
+    for input in spent_inputs(repos, codecs, tx_id, &entry)? {
+        if let Some(output) = repos.output(input.as_bytes())? {
             other_wallet::revived(repos, &output)?;
             if spender {
                 repos.put_output(&OutputRecord {
@@ -463,9 +501,10 @@ where
     /// Looks for every cancelled or expired transaction still watched. One in its kernel window
     /// has its kernel looked up, to the highest confirmed tip but not past the window; one past
     /// it has its outputs asked for, all in one request. A kernel or output found confirms the
-    /// transaction at that height and stores its outputs as unspent. One whose kernel window
-    /// ended unseen is then looked for by its outputs, or, with none, no longer watched.
-    /// Returns the state changes stored.
+    /// transaction at that height and stores its outputs as the node holds them; without an
+    /// answer for them it waits for the next refresh. One whose kernel window ended unseen is
+    /// then looked for by its outputs, or, with none, no longer watched. Returns the state
+    /// changes stored.
     pub(crate) async fn watch_released(
         &self,
         session: &Arc<Session<S::Store>>,
@@ -524,6 +563,7 @@ where
             }
         }
         mined.extend(self.find_late(session, late, height, skips).await?);
+        let gone = self.change_gone(&mut mined, skips).await?;
         let session = Arc::clone(session);
         let (changes, recoveries) = self
             .blocking(move |_, config| {
@@ -534,7 +574,9 @@ where
                     }
                     let mut changes = Vec::new();
                     let mut recoveries = Vec::new();
-                    for (watched, at) in &mined {
+                    // The newest first among those found by their kernels, and among those found
+                    // by their outputs: a payment that spends what another one made comes after it.
+                    for (watched, at) in mined.iter().rev() {
                         let confirmed = confirm_mined_release(
                             repos,
                             &codecs,
@@ -543,6 +585,7 @@ where
                             &watched.send,
                             watched.phase.stored(),
                             *at,
+                            (&gone, tip),
                             now,
                         )?;
                         changes.extend(confirmed.changes);
@@ -557,6 +600,29 @@ where
             self.emit_recovery(recovery);
         }
         Ok(changes)
+    }
+
+    /// The outputs of the `mined` transactions the node no longer holds. Without an answer for
+    /// them `mined` is emptied: nothing is confirmed until the next refresh.
+    async fn change_gone(
+        &self,
+        mined: &mut Vec<(Watched, Height)>,
+        skips: &mut Skips,
+    ) -> Result<BTreeSet<Commitment>, RefreshError> {
+        let made: Vec<Commitment> = mined
+            .iter()
+            .flat_map(|(watched, _)| watched.send.change.iter().map(|change| change.commitment))
+            .collect();
+        if made.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let ids: Vec<TxId> = mined.iter().map(|(watched, _)| watched.tx_id).collect();
+        let missing = self.missing_twice(&made).await;
+        let gone = skips.answer(ids, "outputs", missing)?;
+        if gone.is_none() {
+            mined.clear();
+        }
+        Ok(gone.unwrap_or_default())
     }
 
     /// The transactions watched by their outputs that are mined, with the height each was

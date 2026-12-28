@@ -17,6 +17,7 @@ use crate::epicbox_world as world;
 
 use lepic_crypto::Commitment;
 use lepic_node::Propagation;
+use lepic_node::mock::MockFailure;
 use lepic_primitives::amount::Amount;
 use lepic_primitives::tx::Transaction;
 use lepic_store::{OutputStatus, TxId, TxState};
@@ -304,4 +305,22 @@ fn a_stop_after_the_node_took_an_invoice_payment_keeps_the_payer_inputs_locked()
         stopped_after_push > 0,
         "a write after the push failed the finalize"
     );
+}
+
+/// A finished payment is given out only once the store holds that it was.
+#[test]
+fn a_finished_payment_whose_mark_is_not_stored_is_not_given_out() {
+    let world = World::new();
+    world
+        .node
+        .fail_every("push_transaction", MockFailure::PoolRefused);
+    let stop = send_and_finalize(&world, |_| {});
+    let wallet = &world.payer.wallet;
+
+    world.payer.fail_write_after(0);
+    world
+        .block_on(wallet.finished_payment(stop.tx_id))
+        .unwrap_err();
+
+    world.block_on(wallet.cancel(stop.tx_id)).unwrap();
 }

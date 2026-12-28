@@ -318,14 +318,15 @@ pub enum SlateWire {
     Native,
 }
 
-/// A send or issued invoice that was finalized and, unless the session is offline, accepted by
-/// the node.
+/// A send or issued invoice that was finalized.
 #[derive(Debug, Clone)]
 pub struct FinalizedTx {
     pub tx_id: u32,
     pub slate_id: String,
-    /// `false` in an offline session: the transaction is stored `finalized` and nothing went to
-    /// the node. `EpicWallet::finished_payment` gives its final slate to post elsewhere.
+    /// The node has the transaction. `false` while it is stored `finalized`: in an offline
+    /// session, and for an answer finalized before whose post failed. Also `false` for an answer
+    /// finalized before whose transaction the node dropped. `EpicWallet::repost_transaction`
+    /// posts it; `EpicWallet::finished_payment` gives its final slate to post elsewhere.
     pub posted: bool,
 }
 
@@ -501,6 +502,10 @@ pub struct TransactionDetails {
     pub receive_listing: Option<ListingRef>,
     /// The height from which the slate may no longer be completed. `None` when it sets none.
     pub ttl_cutoff_height: Option<u64>,
+    /// For a `Finalized` or `Posted` transaction this wallet posts, the height from which
+    /// `EpicWallet::repost_transaction` no longer posts it: for a send the earlier of its slate's
+    /// cutoff and the wallet's own limit. `None` in any other state and when no limit applies.
+    pub post_cutoff_height: Option<u64>,
     /// A send waiting for its answer whose slate no delivery attempt got to the other party
     /// yet: every attempt failed, or none finished, as when the app was killed before the
     /// first. Show it as not delivered and offer
@@ -539,9 +544,9 @@ pub struct TransactionDetails {
     /// For a received payment this wallet answered and that is not confirmed: when its sender
     /// reported that it cancelled the payment (`PaymentCancelled`). Kept after the payment
     /// ended here; cleared once the chain confirms it. Advisory: nothing was released on the
-    /// report; a cancel here still runs its own checks. Also, for the payment of an invoice:
-    /// when its issuer cancelled the invoice on the Epicbox relay, which cancelled the payment
-    /// here too. `None` for every other transaction.
+    /// report; a cancel here still runs its own checks. An older version also set it for the
+    /// payment of an invoice its issuer cancelled on the Epicbox relay; such a report sets
+    /// nothing now. `None` for every other transaction.
     pub sender_reported_cancelled_at_ms: Option<i64>,
     /// For a send this wallet made: when its receiver refused it unanswered, as a wallet set to
     /// refuse payments nobody asked for does (ADR 0045). A send declined now is erased with its
@@ -589,14 +594,16 @@ pub struct TransactionDetails {
     /// Whether `EpicWallet::recover_transaction` takes the transaction by what the wallet
     /// stores: a send that is finalized, posted, cancelled or expired, or a signed invoice
     /// payment, with no open recovery,
-    /// whose inputs are all held for it and pay the recovery's fee. The node may still refuse
-    /// it: the call then fails with `InPool` or `OnChain`. A send pushed to the node, which
-    /// `EpicWallet::cancel_transaction` refuses with `NeedsSpendBack`, ends only this way.
+    /// whose inputs are all held for it and pay the recovery's fee; or one whose open recovery
+    /// is `Uncertain`, which the call posts again. The node may still refuse
+    /// it: the call then fails with `InPool` or `OnChain`. A send pushed to the node or given out,
+    /// which `EpicWallet::cancel_transaction` refuses with `NeedsSpendBack`, ends only this way.
     pub recoverable: bool,
     /// Whether `EpicWallet::cancel_transaction` refuses the transaction with `NeedsSpendBack`: it,
-    /// or the other entry of its send to the wallet itself, was pushed to the node or is a signed
-    /// invoice payment, and may still be mined. Only `EpicWallet::recover_transaction` then spends
-    /// its inputs again, at the cost of a fee: say so before the user taps Cancel.
+    /// or the other entry of its send to the wallet itself, was pushed to the node, given out by
+    /// `EpicWallet::finished_payment` or is a signed invoice payment, and may still be mined. Only
+    /// `EpicWallet::recover_transaction` then spends its inputs again, at the cost of a fee: say so
+    /// before the user taps Cancel.
     pub needs_spend_back: bool,
     /// Where the post of the payment's slate stands, when the wallet posted it to a route of
     /// an epic1 link or a contact's mailbox. `None` before the first post and for any other
@@ -619,9 +626,9 @@ pub struct TransactionDetails {
 /// Values are only added, at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainReplaced {
-    /// A send whose inputs a reorganisation took. It goes through once the transaction that
-    /// made them is mined again, and ends `Expired` with `InputsReorged` if that takes more
-    /// than 60 blocks.
+    /// A send whose inputs a reorganisation took. It can be mined once the transaction that
+    /// made them is mined again; if the node dropped it, `repost_transaction` posts it then. It
+    /// ends `Expired` with `InputsReorged` if that takes more than 60 blocks.
     InputsReplaced,
     /// A transaction that was `Confirmed` until a reorganisation replaced its block. It
     /// confirms again when a block of the new chain includes it.
@@ -634,11 +641,15 @@ pub enum ChainReplaced {
 /// Where the post of a payment's slate stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryState {
-    /// Waiting to be posted.
+    /// Stored, and not posted yet. The wallet posts an outgoing payment only in the call that
+    /// made it: one still `Queued` after that call, as when the app was closed during it, goes
+    /// out with `EpicWallet::contact_outbox_resend`, or `EpicWallet::epic1_post_next` for a
+    /// payment to an epic1 link.
     Queued,
     /// A route took it.
     Sent,
-    /// The post went unanswered and is posted again on the same route; it may have arrived.
+    /// The post went unanswered; it may have arrived. An outgoing payment is not posted again
+    /// by the wallet: the calls named at `Queued` post it.
     /// For a send over stock Epicbox, the receiver has not answered for a day
     /// (`TransactionDetails.unanswered_at_ms`); nothing is posted again.
     Uncertain,
@@ -675,15 +686,18 @@ pub enum NodePostAnswer {
     /// The node refused it and the transaction is `Cancelled`: inputs of it were spent
     /// elsewhere.
     SpentInputs,
-    /// The pool is full; a refresh pushes the transaction again.
+    /// The pool is full.
     OverCapacity,
-    /// The node could not read its own chain; a refresh pushes the transaction again.
+    /// The node could not read its own chain.
     ChainUnread,
     /// The pool refused the transaction.
     Refused,
     /// No answer from the node itself: a connection, a timeout, a proxy, a Dandelion refusal
-    /// or a text the wallet does not know. A refresh pushes the transaction again.
+    /// or a text the wallet does not know. The node may have the transaction.
     Unreachable,
+    /// The transaction was posted, and a refresh found it neither in the node's pool nor on
+    /// chain. `EpicWallet::repost_transaction` posts it again.
+    Dropped,
 }
 
 /// The pushes of a finalized transaction to the node, from `TransactionDetails.post`.
@@ -697,9 +711,6 @@ pub struct NodePostView {
     /// The node's text for the latest push, when it refused it or could not be reached.
     pub last_error: Option<String>,
     pub last_attempt_at_ms: i64,
-    /// The height from which a refresh pushes the transaction again, while it is `Finalized`
-    /// or `Posted`; `None` in any other state.
-    pub next_attempt_height: Option<u64>,
     /// The node accepted one of the pushes.
     pub accepted_once: bool,
 }
@@ -707,13 +718,16 @@ pub struct NodePostView {
 /// Why the wallet ended a transaction `Expired`. Values are only added, at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpiredReason {
-    /// A send whose every push the node's pool refused until its cutoff passed. Its inputs are
-    /// spendable again. If another node mines it after all, it becomes `Confirmed`.
+    /// A send an earlier version ended at its cutoff after the node's pool refused its every
+    /// push. Its inputs are spendable again. If another node mines it after all, it becomes
+    /// `Confirmed`. A send that is signed no longer ends at its cutoff: it keeps its state and
+    /// its inputs until it is mined or `EpicWallet::recover_transaction` takes them back.
     RejectedByNode,
     /// A payment or invoice this wallet started whose answer never reached it before its
     /// cutoff. No kernel of it can be mined.
     NoAnswer,
-    /// A transaction that was answered but not mined before its cutoff. Its kernel may still be
+    /// A payment received or an invoice this wallet issued that was answered but not mined
+    /// before its cutoff, or a payment an earlier version ended there. Its kernel may still be
     /// mined.
     NotMined,
     /// A block reward whose block a reorganisation replaced after it was confirmed. Its output
@@ -741,7 +755,8 @@ pub enum CancelledReason {
 /// Where a recovery stands. Values are only added, at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryState {
-    /// Stored, and no push has reached the node yet. A refresh pushes it again.
+    /// Stored, and the node does not hold it: no push reached it, or it dropped the transaction.
+    /// `EpicWallet::recover_transaction` pushes it again.
     Uncertain,
     /// The node took it; its kernel is not on chain yet.
     Posted,
@@ -1046,6 +1061,10 @@ pub struct SelfSendRequest {
     /// The base units of each output `Amounts` makes, 1 to 10 of them, each at least 1; empty
     /// for `Count`.
     pub amounts: Vec<u64>,
+    /// As [`SendOptions::slate_id`].
+    pub slate_id: Option<String>,
+    /// As [`SendOptions::max_fee`].
+    pub max_fee: Option<u64>,
 }
 
 /// How `node_tip` reaches the node. The host states it every time; there is no default.
@@ -1070,8 +1089,8 @@ pub enum SelectionStrategy {
     All,
 }
 
-/// How a send chooses its inputs and change. A call given `None` uses `Smallest` with one
-/// change output.
+/// How a send chooses its inputs and change, and what the user approved of it. A call given
+/// `None` uses `Smallest` with one change output, an id of its own and any fee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOptions {
     pub strategy: SelectionStrategy,
@@ -1083,6 +1102,18 @@ pub struct SendOptions {
     /// for example ones another wallet on the same phrase is spending. At most 500; an
     /// output this wallet does not hold is ignored.
     pub exclude_outputs: Vec<String>,
+    /// The slate id the send is made under: a UUID, best a random one, drawn once for
+    /// each payment the user approves and given again when the same payment is tried again. A
+    /// wallet that already stores the id refuses with `SlateIdTaken`, storing nothing, so one
+    /// approval never pays twice. `None` draws one. Unused by an estimate and by the payment
+    /// of an invoice, whose issuer chose the id: a second payment of one invoice is refused
+    /// without it.
+    pub slate_id: Option<String>,
+    /// The highest fee the payment may cost, in base units, such as the fee of the estimate
+    /// the user approved. A payment that needs more fails with `FeeAboveMaximum`, which names
+    /// the needed fee, before anything is stored or locked. `None` sets no limit. Unused by an
+    /// estimate.
+    pub max_fee: Option<u64>,
 }
 
 /// How far a slate has progressed: `S` stages are a send, `I` stages an invoice.
@@ -1281,7 +1312,7 @@ pub struct RefreshProgress {
 pub struct InboxReport {
     /// Payments signed and answered.
     pub received: u32,
-    /// Answers to our sends that were finalized and posted.
+    /// Answers to our sends that were finalized and stored; the node may not have taken them.
     pub finalized: u32,
     /// Messages already handled before.
     pub repeated: u32,
@@ -1342,7 +1373,8 @@ pub struct InvoiceSweep {
     /// Invoices this wallet issued that were cancelled unpaid; a late payment is refused.
     pub cancelled: Vec<u32>,
     /// Payments of invoices whose time to live passed with the transaction neither on chain
-    /// nor in the node's pool. Nothing was changed: offer the user `cancel_transaction`.
+    /// nor in the node's pool. Nothing was changed and their inputs stay locked, since the
+    /// issuer can still post them: offer the user `recover_transaction`.
     pub cancellable: Vec<u32>,
 }
 
@@ -1820,7 +1852,8 @@ pub struct ContactInvoiceView {
 pub enum OutboxState {
     Queued,
     Delivered,
-    /// Undelivered for a day; retrying stopped. Offer "Send again".
+    /// Undelivered, and not tried again: a payment at once, any other message after a day.
+    /// Offer "Send again".
     Stuck,
 }
 
@@ -1926,7 +1959,7 @@ pub enum ListenerEventKind {
     /// A payment signed before arrived again and was answered with the reply stored then.
     /// Nothing changed; it is not a second payment.
     Repeated,
-    /// Finalized and posted one of our sends.
+    /// Finalized and stored one of our sends; the node may not have taken it.
     Finalized,
     /// The listener failed; `message` says why. `Stopped` follows.
     Error,
@@ -2005,8 +2038,9 @@ pub enum WalletEventKind {
     /// Nothing changed; cancel the invoice with `cancel_transaction` to free its output.
     InvoiceDeclined,
     /// The issuer withdrew an invoice: `slate_id` is set. A waiting one was deleted. For one
-    /// this wallet already paid, `tx_id` names the payment: offer the user
-    /// `cancel_transaction`; nothing was cancelled.
+    /// this wallet already paid, `tx_id` names the payment: nothing was cancelled, and the
+    /// issuer can still post it. `recover_transaction` ends it for a fee; `cancel_transaction`
+    /// is refused.
     InvoiceWithdrawn,
     /// A split or consolidation was stored and finalized: `tx_id` names its outgoing
     /// transaction, `account` and `amount` are set. Nothing was received from anyone, so
@@ -2019,10 +2053,13 @@ pub enum WalletEventKind {
     /// have made that send or issued that invoice. The answer is left on the relay and
     /// requeued for that install for up to a day, so tell the user to open it there to finish
     /// the payment. Nothing changed here. Raised once per answer; treat a repeat for the same
-    /// `slate_id` as one. Nothing
-    /// verifies `slate_id` or `sender`: anyone who knows the payments address can raise this
-    /// with any id. Only inform the user; never act on it or show the sender as trusted.
+    /// `slate_id` as one. Nothing verifies `slate_id` or `sender`: anyone who knows the payments
+    /// address can raise this with any id. Only inform the user; never act on it or show the
+    /// sender as trusted.
     UnknownSlate,
+    /// As `UnknownSlate`, but the answer was refused and is not kept for the other install, as
+    /// too many others wait: its sender must send it again once the others are settled.
+    UnknownSlateRefused,
     /// A received payment that waited for its sender can never complete and was ended as a
     /// cancel ends it: `tx_id` and `slate_id` are set, after the `Transaction` event that
     /// moved it to `Cancelled`. The sender's inputs were spent by another transaction, most
@@ -2074,8 +2111,8 @@ pub enum WalletEventKind {
     SealedUnopenable,
     /// A message reached the contact's relay: `contact_id` and `slate_id` are set.
     OutboxDelivered,
-    /// A message could not be delivered for a day and stopped retrying: `contact_id` and
-    /// `slate_id` are set. Offer "Send again".
+    /// A message could not be delivered and is not tried again, a payment at once, any other
+    /// message after a day: `contact_id` and `slate_id` are set. Offer "Send again".
     OutboxStuck,
     /// The contact answered a payment this wallet sent through its mailbox and the payment
     /// was finalized: `contact_id`, `tx_id`, `slate_id` and `amount` are set. Its posting
@@ -2096,11 +2133,11 @@ pub enum WalletEventKind {
     /// app's choice, and `EpicWallet::cancel` keeps its own checks.
     PaymentCancelled,
     /// The node did not take a finalized transaction: `tx_id`, `slate_id` and `message` (why)
-    /// are set. The transaction stays finalized, its inputs locked. While the session is
-    /// online, the wallet's refresh pushes it again until it is mined or its cutoff passes;
-    /// `EpicWallet::repost_transaction` pushes it at once, and cancelling it gives it up. The
-    /// event comes once per distinct failure: again only when the kind of failure or the node's
-    /// text changes.
+    /// are set. The transaction stays finalized, its inputs locked, and only
+    /// `EpicWallet::repost_transaction` pushes it again. Also raised when a refresh finds that
+    /// the node no longer holds a posted one. Past its cutoff a payment stays
+    /// locked until it is mined, cancelled or recovered. The event comes once per
+    /// distinct failure: again only when the kind of failure or the node's text changes.
     NotPosted,
     /// The contact `contact_id` sent newer details that name its mailbox on another relay,
     /// `relay` (`domain:port`). The details were stored, with a `ContactUpdated`, and messages
@@ -2129,9 +2166,11 @@ pub enum WalletEventKind {
     /// are set. Raised once per change; read `TransactionDetails.recovery` for the rest.
     RecoveryChanged,
     /// The post of a payment's slate changed: `slate_id`, `relay` and `delivery_state` are set.
-    /// It went `Uncertain` (unanswered, and posted again on the same route), `Failed` (no route
+    /// It went `Uncertain` (unanswered: it may have arrived), `Failed` (no route
     /// took it, or its time or cutoff ran out), or from `Uncertain` to `Sent` (the same route
-    /// took it later). Raised once per change.
+    /// took it later). An outgoing payment changes only while a call posts it. A payment
+    /// received over Epicbox goes `Failed` when this wallet's answer could not be delivered,
+    /// and `Sent` when the sender sent it again and was answered. Raised once per change.
     DeliveryChanged,
     /// A new payment nobody asked for was refused at an open receipt cap, the sender's or the
     /// wallet's in all: `slate_id`, `transport`, `receipt_cap` and, when the transport names
@@ -2182,10 +2221,10 @@ pub struct WalletEvent {
     pub amount: Option<u64>,
     /// Hex of the kernel excess, for `InvoicePosted` and `PaymentPosted`.
     pub kernel_excess: Option<String>,
-    /// The Epicbox address a message came from, for `UnknownSlate`; for `PaymentRefused`, the
-    /// sender's key as the transport names it.
+    /// The Epicbox address a message came from, for the `UnknownSlate` kinds; for
+    /// `PaymentRefused`, the sender's key as the transport names it.
     pub sender: Option<String>,
-    /// The slate's stage, `S2` or `I2`, for `UnknownSlate`.
+    /// The slate's stage, `S2` or `I2`, for the `UnknownSlate` kinds.
     pub slate_stage: Option<String>,
     /// The contact or pairing a contact event is about.
     pub contact_id: Option<String>,
@@ -2409,6 +2448,10 @@ pub struct InPersonReply {
     pub envelope: Vec<u8>,
     /// `envelope` as `BEGINEPICTX.` text.
     pub armored: String,
+    /// The check code of the answer in `envelope`: four digits the other screen shows too. Show
+    /// them only once the other party has the answer, posted or taken from this screen: anyone
+    /// who sees them before can make another answer with the same digits.
+    pub check_code: String,
     pub mailbox: Option<InPersonHost>,
     /// How the answer is written: always `Native`, a sealed `lepic.v1` slate.
     pub format: SlateWire,
@@ -2613,9 +2656,24 @@ pub struct Epic1Attempt {
     /// The post failed after the payment was sent: the relay may hold it, and the payee may
     /// still take it from there.
     pub uncertain: bool,
+    /// The mailbox's refusal, when it gave one.
+    pub refusal: Option<MailboxRefusal>,
 }
 
-/// A payment made to an epic1 link, from `EpicWallet::epic1_pay`.
+/// Why a mailbox refused a post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxRefusal {
+    /// The mailbox's own words, to show and never to parse; `None` when it gave none.
+    pub reason: Option<String>,
+    /// The wait the mailbox asked for before the next post, in seconds.
+    pub retry_after_secs: Option<u64>,
+    /// The refusal passes: a post after the wait can succeed. Any other refusal is final at
+    /// this mailbox.
+    pub retryable: bool,
+}
+
+/// A payment made to an epic1 link, from `EpicWallet::epic1_pay` or
+/// `EpicWallet::epic1_post_next`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epic1Paid {
     pub tx_id: u32,
@@ -2623,10 +2681,12 @@ pub struct Epic1Paid {
     pub address: String,
     /// The posts made, in order; the last went through when `posted` is set.
     pub attempts: Vec<Epic1Attempt>,
-    /// The route, from 0, the payment was posted on.
+    /// The route, from 0, the payment was posted on. `None` when no post is known to have gone
+    /// through; the payment is stored all the same and is never to be made again.
     pub posted: Option<u32>,
     /// The first route, from 0, that may hold the payment though its post failed. Show that
-    /// the payment may still arrive and do not offer to pay again.
+    /// the payment may still arrive and do not offer to pay again;
+    /// `EpicWallet::epic1_post_next` posts the same payment.
     pub uncertain: Option<u32>,
     /// How the payment is written: always `Native`, a sealed `lepic.v1` slate.
     pub format: SlateWire,

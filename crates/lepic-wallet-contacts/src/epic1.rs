@@ -64,7 +64,7 @@ use uuid::Uuid;
 
 use super::collect::{CollectReport, CollectTrigger, Job, Told, all_watched, passes};
 use super::delivery::epicbox::usable_relays;
-use super::delivery::outbox::{self, NextRouteError, Owed, Sender, Tried, link_carrier};
+use super::delivery::outbox::{self, Cause, NextRouteError, Owed, Sender, Tried, link_carrier};
 use super::delivery::reconcile::Mailboxes;
 use super::delivery::router::{Handler, Hold, Pushed, Stored};
 use super::delivery::transport::Reach;
@@ -78,7 +78,7 @@ use super::notice_out::{NoticeTo, send_notice};
 use super::outbox::MailboxRefusal;
 use super::relay::{check_online, endpoint_for, host_text, mailbox_host};
 use super::{ContactError, ContactRelays, LockedRng};
-use crate::{ContactBook, file_method, hex};
+use crate::{ContactBook, file_method, hex, send_error};
 
 /// The TTL of a payment to an epic1 link, in blocks past the chain tip, when the caller gives
 /// none.
@@ -291,7 +291,8 @@ pub struct Epic1Paid {
     pub address: String,
     /// The posts made, in order; the last went through when [`Epic1Paid::posted`] is set.
     pub attempts: Vec<Epic1Attempt>,
-    /// The transport, from 0, the payment was posted to.
+    /// The transport, from 0, the payment was posted to. `None` when no post is known to have
+    /// gone through; the payment is stored all the same and is never to be made again.
     pub posted: Option<usize>,
     /// The first transport, from 0, whose relay may hold the payment though its post failed
     /// ([`Epic1Attempt::uncertain`]). The payment may arrive from there; it is the same
@@ -710,7 +711,7 @@ fn restore_rows(
 /// `address_relays`, and of the reply mailboxes of the payments waiting for their answer. The
 /// payee answers a payment on the
 /// relay it read it from: a payment to the delivery mailbox has a reply row on each relay it
-/// went to when it was paid and on each of `address_relays`, where the outbox posts it again;
+/// went to when it was paid and on each of `address_relays`, where a repeated post goes;
 /// one stored by an earlier release has one on the relay of each `<key>@<relay>` route, and
 /// one on each of `address_relays` when it holds no route. A payment
 /// posted by `http` or `tor` only is answered in the post's reply and has none. A payment's rows
@@ -1646,9 +1647,9 @@ where
     /// mailbox, which the payee answers on the relay it read the payment from. The payment is
     /// stored with its post to the link's first route, then posted, and posted to the next
     /// route while a post reaches nothing. A link without `http` or `tor` entries has one route,
-    /// the address's delivery mailbox, posted to every usable relay of the list at once. A post
-    /// sent and not answered is posted again on the same route later; only
-    /// [`ContactBook::epic1_post_next`] moves on from it. Collecting watches the reply mailbox
+    /// the address's delivery mailbox, posted to every usable relay of the list at once. A payment
+    /// no route took, or whose post was not answered, is not posted later by itself:
+    /// [`ContactBook::epic1_post_next`] posts it again. Collecting watches the reply mailbox
     /// on each relay of the list until the TTL and finalizes the S2 that answers; an `http` or
     /// `tor` route answers with the S2 at once. A second payment to the same address is taken
     /// while the first waits: each is its own transaction. The send's amount and message are
@@ -1665,7 +1666,9 @@ where
     /// [`ContactError::Encode`] with
     /// [`lepic_seal::EncodeError::BodyTooLarge`] for a slate too large to seal. The payment is
     /// stored with its send in one write: a send that could not be sealed or stored leaves
-    /// nothing, and one whose slate file could not be written is cancelled.
+    /// nothing, and one whose slate file could not be written is cancelled. Once the
+    /// payment is stored the call returns it, posted or not: a post still owed goes out with the
+    /// next collecting pass.
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
     #[allow(clippy::too_many_lines)] // One payment from link to sealed post, in order.
     pub async fn epic1_pay(
@@ -1751,33 +1754,34 @@ where
             Err(error @ SendError::Undelivered { tx_id, .. }) => {
                 return Err(self.give_up_send(tx_id, ContactError::Send(error)).await);
             }
-            Err(SendError::Carried(error)) => {
-                return Err(match error.downcast::<ContactError>() {
-                    Ok(error) => *error,
-                    Err(error) => ContactError::Send(SendError::Carried(error)),
-                });
-            }
-            Err(error) => return Err(ContactError::Send(error)),
+            Err(error) => return Err(send_error(error)),
         };
-        let id = stored
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .ok_or(ContactError::UnknownTransaction)?;
-        let tried = {
+        // The payment is stored: from here on nothing may fail the call, or the owner would pay
+        // again.
+        let id = stored.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let tried = if let Some(id) = id {
             let _turn = self.wallet.contact_turn().await;
             let carrier = link_carrier(relays);
             // Stored in this call, from the tip the send stage just checked.
-            match self.outbox_deliver(&carrier, id, true).await {
+            match self.outbox_deliver(&carrier, id, Cause::Made).await {
                 Ok((tried, _)) => tried,
                 Err(error) => {
-                    // Stored as owed: the next collecting pass posts it.
+                    // Stored and not delivered: the user sends it again.
                     warn!(error = %ErrorChain(&error), "epic1 payment stored and not posted");
                     Vec::new()
                 }
             }
+        } else {
+            warn!(slate_id = %sent.slate_id, "epic1 payment stored without its outbox row");
+            Vec::new()
         };
-        let (posted, uncertain) = self.posts_of(sent.slate_id, account, &routes).await?;
+        let (posted, uncertain) = match self.posts_of(sent.slate_id, account, &routes).await {
+            Ok(posts) => posts,
+            Err(error) => {
+                warn!(error = %ErrorChain(&error), "posts of a stored epic1 payment not read");
+                posts_tried(&tried, &routes)
+            }
+        };
         info!(slate_id = %sent.slate_id, posted = ?posted, "epic1 payment stored");
         Ok(Epic1Paid {
             tx_id: sent.tx_id,
@@ -1900,12 +1904,12 @@ where
     }
 
     /// Posts the stored payment `slate_id` again, the same bytes, to the route of its link that
-    /// follows the routes it was posted to.
+    /// follows the routes it was posted to, or to the last route again once every route was
+    /// tried and the payment is marked stuck.
     ///
     /// Fails with [`ContactError::Epic1`] when no payment is stored or it does not wait for a
-    /// post
-    /// ([`Epic1Refusal::NoPayment`]), it was finalized, or every route was tried or the chain
-    /// reached the payment's cutoff ([`Epic1Refusal::NoMoreEntries`]).
+    /// post ([`Epic1Refusal::NoPayment`]), when it was finalized, and when a route took it with
+    /// none left to try or the chain reached its cutoff ([`Epic1Refusal::NoMoreEntries`]).
     #[instrument(skip_all, fields(wallet = %self.wallet.config().name))]
     pub async fn epic1_post_next(
         &self,
@@ -2126,7 +2130,10 @@ where
         }
         // A payment finalized before its record said so, by a pass that stopped between the
         // two writes, is only marked: finalizing it again would post it twice.
-        if self.mark_if_finalized(slate_id, TxId(state.tx_id)).await? {
+        if self
+            .mark_if_finalized(slate_id, TxId(state.tx_id), None)
+            .await?
+        {
             return Ok(false);
         }
         self.finish_epic1_answer(
@@ -2170,7 +2177,10 @@ where
         if signed {
             return Err(refused(Epic1Refusal::Signed));
         }
-        if self.mark_if_finalized(slate_id, TxId(state.tx_id)).await? {
+        if self
+            .mark_if_finalized(slate_id, TxId(state.tx_id), None)
+            .await?
+        {
             return Ok(None);
         }
         self.finish_epic1_answer(&state, &slate, body, receipt, propagation)
@@ -2237,19 +2247,15 @@ where
                 &WireSlate::binary(MediaType::JSON, v3),
                 propagation,
             )
-            .await
-            .map_err(ContactError::Finalize)?;
-        let session = self.wallet.session()?;
+            .await;
+        // A first post that fails leaves the payment finalized, and its answer is not read
+        // again: the receipt is kept then too.
         let receipt = receipt.map(|receipt| receipt.to_text());
-        self.contact_work(move |_, _| {
-            session.store.write(|repos| {
-                if let Some(receipt) = &receipt {
-                    repos.put_setting(&receipt_key(slate_id), receipt)?;
-                }
-                mark_finalized(repos, slate_id)
-            })
-        })
-        .await?;
+        let kept = self
+            .mark_if_finalized(slate_id, TxId(state.tx_id), receipt)
+            .await;
+        let finalized = finalized.map_err(ContactError::Finalize)?;
+        kept?;
         info!(tx_id = %finalized.tx_id, "epic1 payment finalized");
         Ok(finalized)
     }
@@ -2314,11 +2320,12 @@ where
     }
 
     /// Marks the payment `slate_id` finalized when its transaction `tx_id` is past finalizing,
-    /// as [`mark_finalized`] does. Returns whether it was.
+    /// as [`mark_finalized`] does, and keeps its `receipt`. Returns whether it was.
     async fn mark_if_finalized(
         &self,
         slate_id: SlateId,
         tx_id: TxId,
+        receipt: Option<String>,
     ) -> Result<bool, ContactError> {
         let session = self.wallet.session()?;
         self.contact_work(move |_, _| {
@@ -2331,6 +2338,9 @@ where
                 });
                 if !past {
                     return Ok::<_, ContactError>(false);
+                }
+                if let Some(receipt) = &receipt {
+                    repos.put_setting(&receipt_key(slate_id), receipt)?;
                 }
                 mark_finalized(repos, slate_id)?;
                 Ok(true)
@@ -2582,6 +2592,23 @@ where
     }
 }
 
+/// The route, from 0, the last post of `tried` went out on, and the first whose relay may hold
+/// a post that failed.
+fn posts_tried(tried: &[Tried], routes: &[RouteEntry]) -> (Option<usize>, Option<usize>) {
+    let index = |tried: &Tried| routes.iter().position(|route| *route == tried.route);
+    let posted = tried
+        .iter()
+        .rev()
+        .find(|tried| tried.state == OutboxState::Posted)
+        .and_then(index);
+    let uncertain = tried
+        .iter()
+        .filter(|tried| tried.state == OutboxState::Uncertain)
+        .filter_map(index)
+        .min();
+    (posted, uncertain)
+}
+
 /// The posts the outbox made, as a payment's attempts: one per relay that took a post to a
 /// delivery mailbox, else one per post, named by its route's value.
 fn attempts_of(tried: &[Tried]) -> Vec<Epic1Attempt> {
@@ -2811,5 +2838,54 @@ where
                 Ok(Stored)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(method: MethodId, value: &str) -> RouteEntry {
+        RouteEntry {
+            method,
+            value: value.to_owned(),
+        }
+    }
+
+    fn tried(route: &RouteEntry, state: OutboxState) -> Tried {
+        Tried {
+            route: route.clone(),
+            state,
+            reason: None,
+            ended: false,
+            marked: false,
+            relays: Vec::new(),
+            mail: false,
+            slate_id: SlateId::from_random_bytes([7; 16]),
+            refusal: None,
+        }
+    }
+
+    #[test]
+    fn the_posts_just_made_name_the_route_that_took_the_payment_and_the_one_that_may_hold_it() {
+        let routes = [
+            route(MethodId::Http, "first.test"),
+            route(MethodId::Tor, "second.test"),
+            route(MethodId::Epicbox, "third.test"),
+        ];
+        let [first, second, third] = &routes;
+
+        assert_eq!(posts_tried(&[], &routes), (None, None));
+        assert_eq!(
+            posts_tried(
+                &[
+                    tried(first, OutboxState::Failed),
+                    tried(second, OutboxState::Uncertain),
+                    tried(third, OutboxState::Posted),
+                ],
+                &routes
+            ),
+            (Some(2), Some(1))
+        );
     }
 }

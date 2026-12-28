@@ -17,6 +17,8 @@ pub(super) fn split(count: u32) -> SelfSendRequest {
         outputs: SelfOutputs::Count,
         count,
         amounts: Vec::new(),
+        slate_id: None,
+        max_fee: None,
     }
 }
 
@@ -88,6 +90,8 @@ async fn named_outputs_are_paid_out_in_the_amounts_asked_for_and_the_rest() {
         outputs: SelfOutputs::Amounts,
         count: 0,
         amounts: vec![EPIC, 2 * EPIC],
+        slate_id: None,
+        max_fee: None,
     };
     let estimate = alice
         .estimate_send_to_self(request.clone(), 1)
@@ -119,6 +123,8 @@ async fn a_send_to_self_refuses_what_its_kinds_do_not_use_or_allow() {
         outputs: SelfOutputs::Amounts,
         count: 0,
         amounts,
+        slate_id: None,
+        max_fee: None,
     };
     let invalid = [
         split(0),

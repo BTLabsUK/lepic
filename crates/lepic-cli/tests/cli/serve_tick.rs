@@ -23,6 +23,7 @@ use support::{
 };
 
 use super::api_wallet::{serving_public, serving_public_with};
+use super::contacts;
 
 /// How often serve ticks here when no test says otherwise: several ticks a second.
 const TICK: Duration = Duration::from_millis(200);
@@ -143,7 +144,7 @@ fn an_epic1_payment_between_two_serves_completes_by_push_alone() {
 }
 
 #[test]
-fn a_tick_posts_again_an_unanswered_payment_once_it_falls_due() {
+fn a_tick_never_posts_an_unanswered_payment_again() {
     let mut host = TestHost::new();
     host.fund(SENDER_MNEMONIC, 0, FUNDING, 1);
     let wallet = Instance::new("serving password");
@@ -153,8 +154,6 @@ fn a_tick_posts_again_an_unanswered_payment_once_it_falls_due() {
     let link = stranger_link(&host, &[]);
     let (relay, clock) = (host.relay.clone(), std::sync::Arc::clone(&host.clock));
     serving_public(host, &wallet, |socket| {
-        // The first tick, at start, posts every queued row: wait until later ticks post only
-        // the due ones.
         wait_until("the first tick ends", || last_tick(socket).is_string());
         wait_ticks(socket, 1);
         relay.set_domain_unanswered(PUBLIC_RELAY);
@@ -168,21 +167,18 @@ fn a_tick_posts_again_an_unanswered_payment_once_it_falls_due() {
         assert_eq!(paid.status, 201, "{paid:?}");
         // The call that made the row posts it once.
         assert_eq!(relay.received("PostSlate"), before + 1);
-        let posts = relay.received("PostSlate");
-        // The first retry falls due 30 s after the post went unanswered.
-        wait_ticks(socket, 3);
-        assert_eq!(relay.received("PostSlate"), posts);
-        clock.advance(Duration::from_secs(31));
-        wait_until("a tick posts the payment again", || {
-            relay.received("PostSlate") > posts
-        });
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(60 * 60));
+            wait_ticks(socket, 2);
+        }
+        assert_eq!(relay.received("PostSlate"), before + 1);
     });
 }
 
-/// A classic send whose post failed stays in the outbox. Serve's tick posts it again once the
-/// back-off of its one failed attempt (60 s) has passed, as a call of `deliver` does by hand.
+/// A classic send whose post failed stays in the outbox. No tick of serve posts it again: a call
+/// of `deliver` does, once.
 #[test]
-fn a_tick_posts_again_an_undelivered_classic_send_once_it_falls_due() {
+fn only_deliver_posts_an_undelivered_classic_send_again() {
     let mut host = TestHost::new();
     host.fund(SENDER_MNEMONIC, 0, FUNDING, 1);
     let wallet = Instance::new("serving password");
@@ -203,17 +199,123 @@ fn a_tick_posts_again_an_undelivered_classic_send_once_it_falls_due() {
             listed["items"][0]["delivery"]["attempts"].clone()
         };
         assert_eq!(attempts(socket), 1, "the refused first post counts once");
-        // The send failed 0 s ago on the clock: its first repost is not due.
-        wait_ticks(socket, 3);
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(60 * 60));
+            wait_ticks(socket, 2);
+        }
         assert_eq!(relay.received("PostSlate"), 0);
-        clock.advance(Duration::from_secs(61));
-        wait_until("a tick posts the send again", || {
-            relay.received("PostSlate") == 1
-        });
+        assert_eq!(attempts(socket), 1);
+        let listed = http(socket, "GET", "/api/v1/payments", None).ok();
+        let id = text(&listed["items"][0], "id").to_owned();
+        let path = format!("/api/v1/payments/{id}/deliver");
+        http(socket, "POST", &path, Some("{}")).ok();
+        assert_eq!(relay.received("PostSlate"), 1);
         // Delivered, the row is done: later ticks post nothing more.
         wait_ticks(socket, 3);
         assert_eq!(relay.received("PostSlate"), 1);
         assert_eq!(attempts(socket), 2, "the repost counts as a second attempt");
+    });
+}
+
+/// A payment to a contact that no mailbox took: no tick sends it again, a call of `deliver` does,
+/// once.
+#[test]
+fn only_deliver_sends_an_undelivered_contact_payment_again() {
+    let mut host = TestHost::new();
+    host.fund(SENDER_MNEMONIC, 0, FUNDING, 1);
+    let shop = new_wallet(&host, "shop password");
+    let buyer = Instance::new("serving password");
+    buyer.restore(&host, SENDER_MNEMONIC);
+    let (_, shop_at_buyer) = contacts::pair(&host, &shop, &buyer);
+    host.relay
+        .set_post_refusal(Some(("InvalidRequest", "Rate limit exceeded.")));
+    let sent = buyer.run(&host, &["tx", "send", "2", "--to-contact", &shop_at_buyer]);
+    assert_eq!(sent.code, 15, "{sent:?}");
+    host.relay.set_post_refusal(None);
+    host.collect = Some(TICK);
+    let clock = std::sync::Arc::clone(&host.clock);
+    serving(host, &buyer, |socket, _| {
+        // Counted on the payment: the ticks post what the contacts tell each other too.
+        let delivery = |socket| {
+            let listed = http(socket, "GET", "/api/v1/payments", None).ok();
+            listed["items"][0]["delivery"].clone()
+        };
+        wait_until("the first tick ends", || last_tick(socket).is_string());
+        let refused = delivery(socket);
+        assert_eq!(refused["undelivered"], true, "{refused}");
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(60 * 60));
+            wait_ticks(socket, 2);
+        }
+        assert_eq!(delivery(socket), refused);
+        let listed = http(socket, "GET", "/api/v1/payments", None).ok();
+        let id = text(&listed["items"][0], "id").to_owned();
+        let path = format!("/api/v1/payments/{id}/deliver");
+        http(socket, "POST", &path, Some("{}")).ok();
+        let sent = delivery(socket);
+        assert_eq!(sent["undelivered"], false, "{sent}");
+        wait_ticks(socket, 3);
+        assert_eq!(delivery(socket), sent);
+    });
+}
+
+/// A contact's invoice paid while no mailbox takes the answer: the payment shows it was not
+/// delivered, no tick sends it, a call of `deliver` does.
+#[test]
+fn only_deliver_sends_the_undelivered_answer_to_a_contacts_invoice() {
+    let mut host = TestHost::new();
+    host.fund(SENDER_MNEMONIC, 0, FUNDING, 1);
+    let shop = new_wallet(&host, "shop password");
+    let buyer = Instance::new("serving password");
+    buyer.restore(&host, SENDER_MNEMONIC);
+    let (buyer_at_shop, shop_at_buyer) = contacts::pair(&host, &shop, &buyer);
+    shop.run(&host, &["contact", "sas", &buyer_at_shop, "match"])
+        .ok();
+    buyer
+        .run(&host, &["contact", "sas", &shop_at_buyer, "match"])
+        .ok();
+    buyer
+        .run(&host, &["contact", "allow-invoices", &shop_at_buyer, "on"])
+        .ok();
+    shop.run(&host, &["contact", "collect"]).ok();
+    shop.run(&host, &["contact", "invoice", &buyer_at_shop, "1.5"])
+        .ok();
+    buyer.run(&host, &["contact", "collect"]).ok();
+    let held = buyer.run(&host, &["contact", "invoices"]).ok().json();
+    let slate_id = text(&held["invoices"][0], "slate_id").to_owned();
+    host.relay
+        .set_post_refusal(Some(("InvalidRequest", "Rate limit exceeded.")));
+    let paid = buyer.run(&host, &["contact", "pay-invoice", &slate_id, "1.5"]);
+    assert_eq!(paid.code, 15, "{paid:?}");
+    let paid = paid.json();
+    assert_eq!(paid["delivered"], false, "{paid}");
+    assert!(
+        text(&paid, "reason").contains("Rate limit exceeded"),
+        "{paid}"
+    );
+    host.relay.set_post_refusal(None);
+    host.collect = Some(TICK);
+    let clock = std::sync::Arc::clone(&host.clock);
+    serving(host, &buyer, |socket, _| {
+        let payment = |socket| {
+            let listed = http(socket, "GET", "/api/v1/payments", None).ok();
+            listed["items"][0].clone()
+        };
+        wait_until("the first tick ends", || last_tick(socket).is_string());
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(60 * 60));
+            wait_ticks(socket, 2);
+        }
+        let waiting = payment(socket);
+        assert_eq!(waiting["delivery"]["undelivered"], true, "{waiting}");
+        assert!(
+            waiting["actions"].to_string().contains("deliver"),
+            "{waiting}"
+        );
+        let path = format!("/api/v1/payments/{}/deliver", text(&waiting, "id"));
+        http(socket, "POST", &path, Some("{}")).ok();
+        let sent = payment(socket);
+        assert_eq!(sent["delivery"]["undelivered"], false, "{sent}");
     });
 }
 

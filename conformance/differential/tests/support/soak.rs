@@ -198,8 +198,7 @@ pub fn run(scenario: &Scenario, kind: SubjectKind, sabotage: Sabotage) -> Run {
 
     match (scenario.flow, stop_at(scenario, kind, Step::Finalize)) {
         (Flow::Standard, Some(point)) => {
-            let lepic = world.lepic().unwrap();
-            recovery = Some(lepic.finalize_stopped(&second, point));
+            recovery = Some(world.finalize_stopped(&second, point));
         }
         (Flow::Standard, None) => world.party(initiator).finalize_and_post(&second),
         (Flow::Invoice, _) => world.party(initiator).finalize_invoice_and_post(&second),

@@ -812,13 +812,13 @@ The relay list is the wallet's own relay and its meeting relays. A collect has a
 
 | Trigger | What it does |
 |---|---|
-| Open (open, resume, unlock) | Sessions waiting to reconnect connect at once, mailboxes another socket took over are claimed again, each relay is asked what waits, and every queued outbox entry is sent |
+| Open (open, resume, unlock) | Sessions waiting to reconnect connect at once, mailboxes another socket took over are claimed again, each relay is asked what waits, and every queued outbox entry that does not pay is sent |
 | Pull (pull to refresh, the CLI's collect) | As Open |
 | Foreground (the host's tick) | Each relay is asked what waits; reconnect delays and outbox retry times are kept |
 | Push (a session received a message) | What the sessions queued is read and the relays are asked nothing; outbox retry times are kept |
 
 - The outbox posts pairing mail as 8.1 says and every other message to the home relay (8.3), and
-  posts again on its schedule (12.4).
+  posts again on its schedule (12.4), except a post that pays.
 - A home relay that does not answer shows on the contact as "Exchange X's relay isn't answering".
 - Collecting, entering a link by hand and outbox delivery take one lock, so they never interleave.
 - The relay keeps messages 7 days, so nothing is lost while the app is closed for less than that.
@@ -965,7 +965,7 @@ contacts on this device?"; the first device should then be removed.
 - `outbox` (12.4): one row per post a message owes: the armored payload, the destination mailbox,
   the state (queued, posted, uncertain or failed), the attempt count and the next try. A failed
   post is tried again after 30 s, 2 min, 10 min, then every 30 min; a row not posted after 24
-  hours is stuck.
+  hours is stuck. A post that pays (S1, I2) is not tried again by itself and is stuck at once.
 
 #### 10.2 Pairing state machine
 
@@ -1052,8 +1052,9 @@ in the old mailbox expire on the relay after 7 days.
 
 A send delivered to the old mailbox is lost, and a send to a restored side that has no pairing
 reaches nothing. After `ContactKeysRestored` the core redirects undelivered outbox entries to the
-new mailbox. A host MAY post a waiting send again with `contact_post_slate`; a receiver that holds
-the S1 sends its stored S2 again, and the slate id keeps the repost harmless.
+new mailbox; a payment among them goes out only when the user sends it again. A host MAY post a
+waiting send again with `contact_post_slate`; a receiver that holds the S1 sends its stored S2
+again, and the slate id keeps the repost harmless.
 
 ### 11 Invoice trust on contacts
 
@@ -1163,15 +1164,17 @@ contact's mailbox on the home relay), the attempt count and the next try.
 - A post succeeds when the home relay answers `Ok`; the relay then holds it 7 days. Until then the
   outbox tries at once, then after 30 s, 2 min, 10 min and every 30 min, and on every app open,
   network regain and collect.
+- A post that pays (the S1 of a send, the I2 of a paid invoice) is tried only when the user sends
+  it or sends it again. It is never posted later by itself.
 - It lives in the store, so it survives the app being killed. It posts to the home relay, so the
   user's own relay switch does not matter. A home relay move (8.5) changes the destination of
   entries not yet delivered.
 - Delivered but not finalized after 2 hours: the transaction shows "Exchange X has not posted yet"
   with "Send again", which posts the same stored I2 again. The kit treats a repeated slate id as a
   duplicate.
-- Undelivered after 24 hours: `OutboxStuck`, and "Couldn't reach Exchange X yet. Your funds are
-  safe; they unlock if it doesn't post." The payment then ends as any unfinished one does: at its
-  TTL, after the unfinalized-receive limit, or on a signed `withdrawn`.
+- Not delivered when the user pays: `OutboxStuck`, and "Couldn't reach Exchange X yet. Your funds
+  are safe; they unlock if it doesn't post." The payment then ends as any unfinished one does: at
+  its TTL, after the unfinalized-receive limit, or on a signed `withdrawn`.
 
 #### 12.5 Withdrawal
 
@@ -1189,9 +1192,9 @@ contact's mailbox on the home relay), the attempt count and the next try.
 | Situation | What happens | The user sees |
 |---|---|---|
 | Exchange down when the user pays | The I2 waits on the home relay (7 days). The kit finalizes when it is back, while the slate's TTL has not passed | "Paid — waiting for Exchange X to post", then confirmations |
-| Home relay down | The outbox retries with backoff; after 24 hours `OutboxStuck` | "Exchange X's relay isn't answering", then "Couldn't reach Exchange X yet" with Send again |
+| Home relay down | The I2 is not delivered: `OutboxStuck` at once, and the wallet does not send it again by itself | "Couldn't reach Exchange X yet" with Send again |
 | User's own relay down or switched | Nothing in this flow uses it | Nothing changes |
-| User offline after paying | A post that succeeded needs nothing more; otherwise the outbox posts on the next open | Same states, later |
+| User offline after paying | A post that succeeded needs nothing more; otherwise the payment stays undelivered until the user sends it again | "Couldn't reach Exchange X yet" with Send again |
 | App closed when the request is sent | It waits in the mailbox and appears on the next open | The request, later |
 | Double click on Deposit | The kit returns the open invoice for the same account, amount and idempotency key. Two that arrive are grouped (11.2) | One request, or a question before the second payment |
 | Invoice expires after payment | The kit finalizes a valid I2 until the TTL height; past it, it sends a signed `withdrawn` and the wallet cancels and releases its inputs | "Exchange X withdrew the request; your funds are unlocked" |

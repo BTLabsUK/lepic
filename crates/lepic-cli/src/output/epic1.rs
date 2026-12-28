@@ -141,8 +141,8 @@ fn write_repeated(out: &mut Vec<u8>, r: &Epic1PaidReport) -> std::io::Result<()>
         ),
         None => writeln!(
             out,
-            "Payment {} was made before as transaction {} and is not posted; `lepic epic1 \
-             post-next` tries the next relay.",
+            "Payment {} was made before as transaction {} and goes out later. Do not pay again; \
+             `lepic epic1 post-next` posts it to the next relay.",
             r.slate_id, r.tx_id
         ),
     }
@@ -200,8 +200,9 @@ pub(super) fn write_epic1_human(out: &mut Vec<u8>, report: &Report) -> std::io::
                     ),
                     None => writeln!(
                         out,
-                        "Payment {} not posted; `lepic epic1 post-next` tries the next relay.",
-                        r.slate_id
+                        "Payment {} is stored as transaction {} and goes out later. Do not pay \
+                         again; `lepic epic1 post-next` posts it to the next relay.",
+                        r.slate_id, r.tx_id
                     ),
                 },
             }

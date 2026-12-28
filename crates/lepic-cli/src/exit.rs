@@ -131,7 +131,7 @@ Exit codes:
   12  interrupted: stopped before it finished
   13  slate_too_large: the slate holds more inputs and outputs than the mailbox takes; nothing was stored
   14  no_shared_mailbox: the wallet's mailboxes hold none the payee reads; nothing was sent
-  15  not_delivered: the payment is stored, but no mailbox took it yet; the outbox keeps trying
+  15  not_delivered: the payment is stored, but no mailbox confirmed it; only `contact send-slate` sends it again
   16  earlier_address: an epic1 address or link of an earlier release, which this version cannot read";
 
 #[derive(Debug, Error)]
@@ -280,7 +280,7 @@ pub enum CliError {
         mailbox: Option<String>,
     },
     /// The running `lepic serve` took a command and gave no answer, or one that is not the API's.
-    #[error("lepic serve on {} did not answer the command", socket.display())]
+    #[error("lepic serve on {} did not answer the command; it may have been carried out", socket.display())]
     ServeUnanswered {
         socket: std::path::PathBuf,
         #[source]
@@ -327,6 +327,20 @@ pub enum CliError {
     HttpListen(#[from] lepic_methods::http::ListenError),
     #[error("the answer of transaction {tx_id} was not kept")]
     HttpReplyLost { tx_id: u32 },
+    /// The other wallet answered a direct send at once and the finalize of its answer failed.
+    #[error("transaction {tx_id} is stored, but its answer was not finalized")]
+    AnswerNotFinalized {
+        tx_id: u32,
+        #[source]
+        source: FinalizeError,
+    },
+    /// `next`: the commands that write the answer again or end the transaction.
+    #[error("transaction {tx_id} is stored, but its answer was not written")]
+    AnswerUnwritten {
+        tx_id: u32,
+        next: Vec<String>,
+        source: std::io::Error,
+    },
     #[error("onion address rejected")]
     OnionAddress(#[source] lepic_methods::tor::OnionError),
     /// The command needs a connection and the connection mode allows none.
@@ -343,7 +357,7 @@ pub enum CliError {
     #[error("tor is not working")]
     Tor(#[from] lepic_methods::tor::TorFailure),
     #[error("contact failed")]
-    Contact(#[from] ContactError),
+    Contact(#[source] ContactError),
     #[error("a pairing's sas is not in the sas table")]
     SasTable,
     #[error("contact id is not 32 hex digits")]
@@ -425,6 +439,18 @@ pub enum CliError {
     SavedTxsDir { path: std::path::PathBuf },
 }
 
+/// A contact call fails as the send, finalize or invoice inside it does.
+impl From<ContactError> for CliError {
+    fn from(error: ContactError) -> Self {
+        match error {
+            ContactError::Send(error) => Self::Send(error),
+            ContactError::Finalize(error) => Self::Finalize(error),
+            ContactError::Invoice(error) => Self::Invoice(error),
+            other => Self::Contact(other),
+        }
+    }
+}
+
 impl From<SelfSendError> for CliError {
     fn from(error: SelfSendError) -> Self {
         match error {
@@ -447,6 +473,7 @@ impl CliError {
             | Self::Telemetry(_)
             | Self::SharedDataDir
             | Self::OwnerTlsNotConfigured
+            | Self::ServeVersion { .. }
             | Self::ApiClientsInvalid { .. }
             | Self::ApiClientsDuplicate { .. }
             | Self::ApiClientsTooLarge { .. }
@@ -493,22 +520,21 @@ impl CliError {
             Self::Tor(failure) if failure.kind == lepic_methods::tor::FailureKind::Missing => {
                 ErrorKind::Config
             }
-            Self::Tor(_) => ErrorKind::Transport,
-            Self::MailboxChange(error) => mailbox_change_kind(error),
-            Self::MailboxUntested { .. } => ErrorKind::Transport,
             Self::HttpListen(_) | Self::OwnerTlsListen { .. } => ErrorKind::Transport,
+            Self::MailboxChange(error) => mailbox_change_kind(error),
+            Self::MailboxUntested { .. } | Self::ServeUnanswered { .. } => ErrorKind::Transport,
             Self::ApiClientNotFound { .. } | Self::NoPaymentProof { .. } => ErrorKind::NotFound,
-            Self::HttpReplyLost { .. } | Self::PaymentUnanswered { .. } => ErrorKind::Incomplete,
+            Self::HttpReplyLost { .. }
+            | Self::AnswerNotFinalized { .. }
+            | Self::AnswerUnwritten { .. }
+            | Self::PaymentUnanswered { .. } => ErrorKind::Incomplete,
             Self::Wallet(error) => wallet_kind(error),
             Self::SignIn(error) => sign_in_kind(error),
-            Self::Store(StoreError::SchemaTooNew { .. } | StoreError::DamagedKept { .. }) => {
-                ErrorKind::WalletState
-            }
+            Self::Store(StoreError::SchemaTooNew { .. } | StoreError::DamagedKept { .. })
+            | Self::DataDirInUse
+            | Self::ServeHoldsWallet { .. } => ErrorKind::WalletState,
             Self::Store(_) => ErrorKind::Internal,
-            Self::DataDirInUse | Self::ServeHoldsWallet { .. } => ErrorKind::WalletState,
             Self::Served { kind, .. } => *kind,
-            Self::ServeUnanswered { .. } => ErrorKind::Transport,
-            Self::ServeVersion { .. } => ErrorKind::Config,
             Self::Offline { .. } | Self::TorExpected { .. } => ErrorKind::Config,
             Self::SlateIdReused { .. }
             | Self::ReviewChanged { .. }
@@ -532,7 +558,7 @@ impl CliError {
             | Self::Interrupted
             | Self::SendInterrupted { .. }
             | Self::InvoicePayDeclined => ErrorKind::Interrupted,
-            Self::Transport(_) | Self::SlateFile { .. } => ErrorKind::Transport,
+            Self::Tor(_) | Self::Transport(_) | Self::SlateFile { .. } => ErrorKind::Transport,
             Self::Refresh(_)
             | Self::Scan(_)
             | Self::Registry(_)
@@ -619,36 +645,19 @@ impl CliError {
     }
 
     /// The stored transaction the error is about, for a script to resend, cancel or show.
-    pub const fn tx_id(&self) -> Option<u32> {
+    pub fn tx_id(&self) -> Option<u32> {
         match self {
             Self::SendInterrupted { tx_id }
             | Self::SlateIdReused { tx_id }
             | Self::RecoveryFailed { tx_id, .. }
             | Self::PostedSend { tx_id }
-            | Self::HttpReplyLost { tx_id } => Some(*tx_id),
-            Self::Send(SendError::Undelivered { tx_id, .. })
-            | Self::Finalize(
-                FinalizeError::NotPosted { tx_id, .. } | FinalizeError::InputsReorged { tx_id, .. },
-            )
-            | Self::Invoice(
-                InvoiceError::Undelivered { tx_id, .. }
-                | InvoiceError::PaymentUndelivered { tx_id, .. }
-                | InvoiceError::NotPosted { tx_id, .. }
-                | InvoiceError::InputsReorged { tx_id, .. },
-            )
-            | Self::Contact(
-                ContactError::Send(SendError::Undelivered { tx_id, .. })
-                | ContactError::Finalize(
-                    FinalizeError::NotPosted { tx_id, .. }
-                    | FinalizeError::InputsReorged { tx_id, .. },
-                )
-                | ContactError::Invoice(
-                    InvoiceError::Undelivered { tx_id, .. }
-                    | InvoiceError::PaymentUndelivered { tx_id, .. }
-                    | InvoiceError::NotPosted { tx_id, .. }
-                    | InvoiceError::InputsReorged { tx_id, .. },
-                ),
-            ) => Some(tx_id.0),
+            | Self::HttpReplyLost { tx_id }
+            | Self::AnswerUnwritten { tx_id, .. }
+            | Self::AnswerNotFinalized { tx_id, .. } => Some(*tx_id),
+            Self::Send(error) => error.stored_tx().map(|tx_id| tx_id.0),
+            Self::Finalize(error) => error.stored_tx().map(|tx_id| tx_id.0),
+            Self::Invoice(error) => error.stored_tx().map(|tx_id| tx_id.0),
+            Self::Contact(ContactError::NotCancelled { tx_id, .. }) => Some(tx_id.0),
             Self::Served { tx_id, .. } => *tx_id,
             _ => None,
         }
@@ -737,7 +746,7 @@ fn send_kind(error: &SendError) -> ErrorKind {
         SendError::UnknownTransport { .. }
         | SendError::CannotDeliver { .. }
         | SendError::CannotExport { .. } => ErrorKind::Transport,
-        SendError::Undelivered { .. } => ErrorKind::Incomplete,
+        SendError::Undelivered { .. } | SendError::Interrupted { .. } => ErrorKind::Incomplete,
         SendError::SlateTooLarge { .. } => ErrorKind::SlateTooLarge,
         _ => ErrorKind::Internal,
     }
@@ -810,6 +819,7 @@ fn contact_kind(error: &ContactError) -> ErrorKind {
         ContactError::Epic1(Epic1Refusal::NoPayment) => ErrorKind::NotFound,
         ContactError::Epic1(_) => ErrorKind::Rejected,
         ContactError::NotCancelled { cause, .. } => contact_kind(cause),
+        ContactError::NotWritten(_) => ErrorKind::Transport,
         ContactError::Encode(error) => contact_encode_kind(*error),
         _ => ErrorKind::Internal,
     }
@@ -901,7 +911,9 @@ fn invoice_kind(error: &InvoiceError) -> ErrorKind {
         | InvoiceError::NotPosted { .. }
         | InvoiceError::InputsReorged { .. } => ErrorKind::Incomplete,
         InvoiceError::UnknownSlate { .. } | InvoiceError::NotParked { .. } => ErrorKind::NotFound,
-        InvoiceError::SlateIdTaken { .. } => ErrorKind::Rejected,
+        InvoiceError::SlateIdTaken { .. } | InvoiceError::FeeAboveMaximum { .. } => {
+            ErrorKind::Rejected
+        }
         InvoiceError::Decode(_)
         | InvoiceError::WrongStage { .. }
         | InvoiceError::Selection(_)
@@ -1039,6 +1051,7 @@ mod tests {
             (
                 FinalizeError::InputsReorged {
                     tx_id: lepic_store::TxId(3),
+                    needs_spend_back: false,
                     source: NodeError::Timeout,
                 }
                 .into(),
@@ -1047,6 +1060,7 @@ mod tests {
             (
                 InvoiceError::InputsReorged {
                     tx_id: lepic_store::TxId(3),
+                    needs_spend_back: false,
                     source: NodeError::Timeout,
                 }
                 .into(),
@@ -1218,7 +1232,7 @@ mod tests {
             error.chain(),
             [
                 "finalize failed",
-                "transaction 3 is finalized but the node did not accept it",
+                "transaction 3 is stored, but the node did not confirm that it took it",
                 "node did not answer within the request timeout",
             ]
         );
@@ -1254,6 +1268,7 @@ mod tests {
         "Wallet(Balance(",
         "Wallet(NoValidKey)",
         "Wallet(Task(",
+        "Wallet(SignIn(Signing)",
         "Send(CodecNotRegistered",
         "Send(InputKeyMismatch)",
         "Send(KeyIdentifier(",
@@ -1290,6 +1305,8 @@ mod tests {
         "Invoice(StoredSlate(",
         "Invoice(MissingContext",
         "Invoice(MalformedContext)",
+        "Finalize(Carried(",
+        "Invoice(Carried(",
         "Inbox(Identity(",
         "Contact(Keys(",
         "Contact(StoredData(",

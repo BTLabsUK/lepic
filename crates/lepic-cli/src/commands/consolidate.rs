@@ -44,7 +44,7 @@ impl<H: Host> Run<'_, H> {
         let propagation = super::propagation(&opened.wallet, args.fluff.fluff);
         let sent = opened
             .wallet
-            .send_to_self_as(options, request, propagation, slate_id)
+            .send_to_self_as(options, request, propagation, slate_id, None)
             .await;
         let sent = match sent.map_err(CliError::from) {
             // A consolidation of the account under the same slate id ran before, or at the

@@ -13,9 +13,8 @@
 //!
 //! [`crate::Wallet::finalize`] runs it against the stored S1 and private context, stores the S3
 //! and drops the context in one store transaction, then posts. A post that fails leaves the
-//! transaction `finalized`, from where each refresh pushes it again until it is mined or its
-//! cutoff passes, and [`crate::Wallet::post`] pushes it at once. Finalizing the same
-//! S2 again, or posting again, changes nothing that is stored.
+//! transaction `finalized`: nothing pushes it again until the host calls
+//! [`crate::Wallet::post`]. Finalizing the same S2 again, or posting again, changes nothing that is stored.
 
 use std::sync::Arc;
 
@@ -60,7 +59,9 @@ use crate::error::WalletError;
 use crate::invoice::{complete_answer, earliest_cutoff};
 use crate::lifecycle::Session;
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::{PushRecord, record_push, stamp_push, stored_error, tells_something_new};
+use crate::post_record::{
+    PushRecord, node_has, record_push, stamp_push, stored_error, tells_something_new,
+};
 use crate::recover::open_recovery;
 use crate::refresh::{KernelAt, RefreshError, final_kernel, stored_slate};
 use crate::release::record_finalized;
@@ -169,9 +170,8 @@ pub enum FinalizeError {
     UnexpectedAnswerer { tx_id: TxId },
     #[error("transaction {tx_id} is {} and has nothing to post", state_name(*state))]
     NotPostable { tx_id: TxId, state: TxState },
-    /// The transaction is finalized and stored. A refresh pushes it again until it is mined or
-    /// its cutoff passes; [`crate::Wallet::post`] pushes it at once.
-    #[error("transaction {tx_id} is finalized but the node did not accept it")]
+    /// The transaction is finalized and stored. Only [`crate::Wallet::post`] pushes it again.
+    #[error("transaction {tx_id} is stored, but the node did not confirm that it took it")]
     NotPosted {
         tx_id: TxId,
         /// [`crate::details::TransactionDetails::needs_spend_back`] after this push: a cancel
@@ -213,14 +213,42 @@ pub enum FinalizeError {
     },
     /// The node refused the transaction and no longer holds inputs of it that this wallet
     /// held, because a reorganisation took the blocks of the transactions that made them
-    /// (ADR 0071). The transaction stays finalized: a refresh pushes it again, and it is mined
-    /// once its inputs are back on chain.
+    /// (ADR 0071). The transaction stays finalized; the node takes it again once its
+    /// inputs are back on chain, when the host posts it.
     #[error("inputs of transaction {tx_id} left the chain in a reorganisation")]
     InputsReorged {
         tx_id: TxId,
+        /// As in [`FinalizeError::NotPosted`].
+        needs_spend_back: bool,
         #[source]
         source: NodeError,
     },
+    /// The caller's own check of a finalize ([`FinalizeCarried`]) refused it, or its records
+    /// could not be stored. Nothing was stored or posted.
+    #[error("the caller refused the finalize")]
+    Carried(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// What a caller checks and stores with a finalize, in the store transaction that finalizes the
+/// slate. A failure rolls the finalize back.
+pub type FinalizeCarried = Box<
+    dyn FnOnce(&mut dyn Repositories) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send,
+>;
+
+impl FinalizeError {
+    /// The finalized transaction this error leaves in the store.
+    #[must_use]
+    pub const fn stored_tx(&self) -> Option<TxId> {
+        match self {
+            Self::NotPosted { tx_id, .. }
+            | Self::InputsReorged { tx_id, .. }
+            | Self::InputsSpentElsewhere { tx_id, .. }
+            | Self::InputsSpentByOwnTransaction { tx_id, .. }
+            | Self::PeerInputsSpent { tx_id, .. } => Some(*tx_id),
+            _ => None,
+        }
+    }
 }
 
 impl From<StoreError> for FinalizeError {
@@ -245,6 +273,16 @@ pub enum Posted {
     AlreadyOnChain { height: Height },
 }
 
+impl Posted {
+    /// The state the post left the transaction in.
+    pub(crate) const fn state(self) -> TxState {
+        match self {
+            Self::Accepted => TxState::Posted,
+            Self::AlreadyOnChain { .. } => TxState::Confirmed,
+        }
+    }
+}
+
 /// What the node did with a push it did not refuse outright.
 enum Pushed {
     /// It accepted the transaction, or its pool already held it.
@@ -266,9 +304,16 @@ pub struct Finalized {
     pub tx_id: TxId,
     pub slate: Slate,
     pub transaction: Transaction,
-    /// This call pushed the transaction to the node; `false` when it was posted before, and in
-    /// an offline session ([`crate::WalletConfig::offline`]), which leaves it `finalized`.
+    /// This call pushed the transaction to the node. `false` for a slate that was finalized
+    /// before, and in an offline session ([`crate::WalletConfig::offline`]); only
+    /// [`Wallet::post`] pushes those.
     pub pushed: bool,
+    /// The state of the transaction after the call.
+    pub state: TxState,
+    /// Whether the node has the transaction, as far as the wallet knows: `false` while it is
+    /// `finalized`, and for a `posted` one a refresh found neither in the node's pool nor on
+    /// chain. Only [`Wallet::post`] pushes those.
+    pub posted: bool,
 }
 
 /// S2 to S3 for the sender of `s1`, on a network whose base fee is `base_fee`, as `complete_tx`
@@ -589,6 +634,7 @@ struct StoredS3 {
     finalized: FinalizedSlate,
     change: Option<StateChange>,
     state: TxState,
+    posted: bool,
 }
 
 fn uuid(slate_id: SlateId) -> Uuid {
@@ -672,21 +718,16 @@ fn finalize_stored(
             return match stored_s3(repos, base_fee, slate_uuid)? {
                 // Returned as the first finalize returned it: with the wire origin of the S2,
                 // which a reply policy echoes, not that of the stored copy.
-                Some(finalized) if finalized_from(&finalized.slate, s2) => {
-                    // A finalized transaction is pushed again, which its cutoff forbids.
-                    if state == TxState::Finalized {
-                        check_cutoff(repos, tx_id, &finalized.slate, env.tip)?;
-                    }
-                    Ok(StoredS3 {
-                        tx_id,
-                        finalized: FinalizedSlate {
-                            slate: finalized.slate.with_origin(s2.origin().copied()),
-                            transaction: finalized.transaction,
-                        },
-                        change: None,
-                        state,
-                    })
-                }
+                Some(finalized) if finalized_from(&finalized.slate, s2) => Ok(StoredS3 {
+                    tx_id,
+                    finalized: FinalizedSlate {
+                        slate: finalized.slate.with_origin(s2.origin().copied()),
+                        transaction: finalized.transaction,
+                    },
+                    change: None,
+                    state,
+                    posted: node_has(repos, tx_id, state)?,
+                }),
                 _ => Err(FinalizeError::AlreadyFinalized { slate_id, tx_id }),
             };
         }
@@ -724,6 +765,7 @@ fn finalize_stored(
         finalized,
         change,
         state: TxState::Finalized,
+        posted: false,
     })
 }
 
@@ -924,13 +966,6 @@ fn log_push(tx_id: TxId, outcome: &'static str, attempt: u32) {
     info!(tx_id = %tx_id, outcome, attempt, "transaction pushed");
 }
 
-/// Logs the height from which a refresh pushes `tx_id` again, after its push number `attempt`
-/// ended `outcome` at `height`, while neither pool nor chain holds it.
-fn log_pending(tx_id: TxId, outcome: NodeOutcome, attempt: u32, height: Height) {
-    let next = crate::post_retry::retry_height(outcome, attempt, height);
-    info!(tx_id = %tx_id, height = %next, "transaction pending");
-}
-
 /// Logs who spent the inputs of a send the node refused.
 fn log_spent(spent: &SpentInputs) {
     match spent {
@@ -993,8 +1028,9 @@ impl PushAnswer {
 }
 
 /// Whether the node refused the push that failed with `error`. A send the node refused at
-/// every push never left the wallet, so a cancel ends it; after any other answer the node may
-/// hold it, and only a recovery spends its inputs again ([`crate::cancel::left_the_wallet`]).
+/// every push, and that was not given out, never left the wallet, so a cancel ends it; after any
+/// other answer the node may hold it, and only a recovery spends its inputs again
+/// ([`crate::cancel::left_the_wallet`]).
 #[must_use]
 pub fn push_refused(error: &NodeError) -> bool {
     push_outcome(error) == NodeOutcome::Refused
@@ -1003,7 +1039,7 @@ pub fn push_refused(error: &NodeError) -> bool {
 /// How the record of a push classes the node's failed answer `error`. Only a pool refusal of
 /// a transaction the pool does not hold, for a reason other than being full, is
 /// [`NodeOutcome::Refused`]; any other answer is [`NodeOutcome::Unreachable`], so it never
-/// counts as the node's own no and the push is tried again later.
+/// counts as the node's own no.
 pub(crate) fn push_outcome(error: &NodeError) -> NodeOutcome {
     match PushAnswer::of(error) {
         PushAnswer::Refused => NodeOutcome::Refused,
@@ -1115,9 +1151,8 @@ where
     /// Asks the node for its tip, and refuses with [`FinalizeError::Expired`] once it reaches the
     /// transaction's cutoff: the earlier of the slate's TTL cutoff and the local cutoff of
     /// [`crate::send::SendRequest::local_ttl_blocks`]. Finalizing an S2 a second time, also once
-    /// its transaction is confirmed, returns the stored result and posts only if the first post
-    /// did not succeed, which the cutoff refuses as well; another S2 under the same slate id
-    /// fails with [`FinalizeError::AlreadyFinalized`]. Fails with
+    /// its transaction is confirmed, returns the stored result and posts nothing, also when the
+    /// first post failed; another S2 under the same slate id fails with [`FinalizeError::AlreadyFinalized`]. Fails with
     /// [`FinalizeError::NotPosted`] when the slate was finalized and stored but the node refused or
     /// could not be reached; the transaction then waits in state `finalized` for [`Wallet::post`].
     /// A node whose pool or chain already holds the transaction counts as having accepted it. Every other
@@ -1152,13 +1187,14 @@ where
         let s2 = method
             .decode(self.config().network, wire)
             .map_err(FinalizeError::Decode)?;
-        self.finalize_slate(Some(Arc::clone(method)), s2, propagation, answerer, false)
+        self.finalize_slate(Some(Arc::clone(method)), s2, propagation, answerer, None)
             .await
     }
 
     /// As [`Wallet::finalize`], for an S2 the caller decoded from a compact format such as
     /// `lepic.v1`, which leaves out this wallet's own inputs, change and message: they are
-    /// taken from the stored S1.
+    /// taken from the stored S1. `carried` runs in the finalize's own store transaction, also
+    /// when the same S2 was finalized before; its failure is [`FinalizeError::Carried`].
     #[instrument(skip_all, fields(
         wallet = %self.config().name,
         slate_id = Empty,
@@ -1169,8 +1205,9 @@ where
         &self,
         s2: Slate,
         propagation: Propagation,
+        carried: FinalizeCarried,
     ) -> Result<Finalized, FinalizeError> {
-        self.finalize_slate(None, s2, propagation, Answerer::Imported, true)
+        self.finalize_slate(None, s2, propagation, Answerer::Imported, Some(carried))
             .await
     }
 
@@ -1206,7 +1243,7 @@ where
         s2: Slate,
         propagation: Propagation,
         answerer: Answerer,
-        compact: bool,
+        carried: Option<FinalizeCarried>,
     ) -> Result<Finalized, FinalizeError> {
         let session = self.session()?;
         let network = self.config().network;
@@ -1217,7 +1254,6 @@ where
             return Err(FinalizeError::WrongStage { stage: s2.stage() });
         }
         let (tip, _) = self.stage_tip(&session, FinalizeError::Node).await?;
-        let _finalizing = self.finalizing(s2.id());
         let stored = self
             .blocking(move |ports, _| {
                 let env = FinalizeEnvironment {
@@ -1226,12 +1262,22 @@ where
                     tip,
                     now: ports.clock.now(),
                 };
+                // Only a caller that decoded a compact answer carries records.
+                let compact = carried.is_some();
                 Ok(session.store.write(|repos| {
-                    finalize_stored(repos, &session.keychain, &env, &s2, &answerer, compact)
+                    let stored =
+                        finalize_stored(repos, &session.keychain, &env, &s2, &answerer, compact)?;
+                    if let Some(carried) = carried {
+                        carried(repos).map_err(FinalizeError::Carried)?;
+                    }
+                    Ok::<_, FinalizeError>(stored)
                 }))
             })
             .await??;
         span.record("tx_id", stored.tx_id.0);
+        // Only the finalize that stores the transaction posts it, once. After a failed post, and
+        // in an offline session, it stays `finalized` until the host posts it.
+        let pushed = stored.change.is_some() && !self.config().offline;
         match stored.change {
             Some(change) => {
                 info!("slate finalized");
@@ -1239,17 +1285,20 @@ where
             }
             None => debug!("slate already finalized"),
         }
-        // An offline session keeps the transaction `finalized`, for the app to post.
-        let pushed = stored.state == TxState::Finalized && !self.config().offline;
+        let mut state = stored.state;
         if pushed {
-            self.push_at(stored.tx_id, &stored.finalized, propagation, Some(tip))
-                .await?;
+            state = self
+                .push_at(stored.tx_id, &stored.finalized, propagation, tip)
+                .await?
+                .state();
         }
         Ok(Finalized {
             tx_id: stored.tx_id,
             slate: stored.finalized.slate,
             transaction: stored.finalized.transaction,
             pushed,
+            state,
+            posted: stored.posted || pushed && state != TxState::Finalized,
         })
     }
 
@@ -1269,11 +1318,10 @@ where
     /// instead, and when only inputs the other party added are gone, once the node's tip is
     /// above the slate's height, with [`FinalizeError::PeerInputsSpent`]. In all three the
     /// transaction is cancelled, its kernel stays watched, and a refresh runs. The push is
-    /// recorded at the node's tip, read for the post. A send with a cutoff, the earlier of its
-    /// slate's TTL cutoff and the local cutoff of
-    /// [`crate::send::SendRequest::local_ttl_blocks`], has the node's tip asked for, and is
-    /// refused with [`FinalizeError::Expired`] once the tip reaches it, also when it was posted
-    /// before. So is an invoice this wallet issued, at the earlier of its I3's TTL cutoff and
+    /// recorded at the node's tip, read for the post; a tip that cannot be read fails the post
+    /// with [`FinalizeError::Node`]. A send with a cutoff, the earlier of its slate's TTL cutoff
+    /// and the local cutoff of [`crate::send::SendRequest::local_ttl_blocks`], is refused with
+    /// [`FinalizeError::Expired`] once the tip reaches it, also when it was posted before. So is an invoice this wallet issued, at the earlier of its I3's TTL cutoff and
     /// the one it was issued with. A node whose pool already holds the transaction counts as
     /// having accepted it. When the node refuses the push, the kernel is looked up; one already
     /// on chain gives [`Posted::AlreadyOnChain`]: the refusal is recorded and the transaction
@@ -1290,7 +1338,7 @@ where
             self.blocking(move |_, config| {
                 let base_fee = config.network.params().default_base_fee();
                 Ok(session.store.read(|repos| {
-                    // Only the recovery's own pushes may send the payment or its pair.
+                    // Only a recovery pushes the payment's pair ([`Wallet::recover`]).
                     if let Some(recovery) = open_recovery(repos, tx_id)? {
                         return Err(WalletError::RecoveryOpen(recovery.tx_id).into());
                     }
@@ -1300,29 +1348,30 @@ where
             .await??
         };
         // The push is recorded at the tip read now: recorded at the last refresh, which can be
-        // many blocks behind, the next refresh would take it for an old push and push the
-        // transaction again. Without a cutoff a tip that cannot be read or is not plausible
-        // does not stop the post: it is recorded at the last refresh then.
-        let read = self.ports().node.get_tip().await.map(|tip| tip.height);
-        let height = match cutoff {
-            Some(cutoff) => {
-                let tip = read.map_err(FinalizeError::Node)?;
-                self.check_plausible_tip(&session, tip).await?;
-                if tip >= cutoff {
-                    return Err(FinalizeError::Expired { cutoff, tip });
-                }
-                Some(tip)
-            }
-            None => match read {
-                Ok(tip) => self
-                    .check_plausible_tip(&session, tip)
-                    .await
-                    .ok()
-                    .map(|_| tip),
-                Err(_) => None,
-            },
-        };
-        self.push_at(tx_id, &finalized, propagation, height).await
+        // many blocks behind, the next refresh would take it for an old push, past the stem
+        // window, and call the transaction dropped.
+        let node = &self.ports().node;
+        let tip = node.get_tip().await.map_err(FinalizeError::Node)?.height;
+        self.check_plausible_tip(&session, tip).await?;
+        if let Some(cutoff) = cutoff
+            && tip >= cutoff
+        {
+            return Err(FinalizeError::Expired { cutoff, tip });
+        }
+        self.push_at(tx_id, &finalized, propagation, tip).await
+    }
+
+    /// [`Self::push_final_at`] at the tip `height`, with its failures as [`FinalizeError`].
+    async fn push_at(
+        &self,
+        tx_id: TxId,
+        finalized: &FinalizedSlate,
+        propagation: Propagation,
+        height: Height,
+    ) -> Result<Posted, FinalizeError> {
+        let posting = self.posting_turn().await;
+        self.push_in_turn(posting, tx_id, finalized, propagation, height)
+            .await
     }
 
     /// [`Self::push_final_in_turn`] at the tip `height` the caller read, for a caller that holds
@@ -1334,32 +1383,6 @@ where
         finalized: &FinalizedSlate,
         propagation: Propagation,
         height: Height,
-    ) -> Result<Posted, FinalizeError> {
-        self.push_turn_at(posting, tx_id, finalized, propagation, Some(height))
-            .await
-    }
-
-    /// [`Self::push_final_at`] at the tip `height`, when the caller read one, with its failures
-    /// as [`FinalizeError`].
-    async fn push_at(
-        &self,
-        tx_id: TxId,
-        finalized: &FinalizedSlate,
-        propagation: Propagation,
-        height: Option<Height>,
-    ) -> Result<Posted, FinalizeError> {
-        let posting = self.posting_turn().await;
-        self.push_turn_at(posting, tx_id, finalized, propagation, height)
-            .await
-    }
-
-    async fn push_turn_at(
-        &self,
-        posting: tokio::sync::MutexGuard<'_, ()>,
-        tx_id: TxId,
-        finalized: &FinalizedSlate,
-        propagation: Propagation,
-        height: Option<Height>,
     ) -> Result<Posted, FinalizeError> {
         match self
             .push_final_in_turn(posting, finalized, tx_id, propagation, height)
@@ -1375,9 +1398,11 @@ where
                 self.end_unminable(tx_id).await;
                 Err(spent.finalize_error(tx_id, source))
             }
-            Err(PushFailure::Reorged(source)) => {
-                Err(FinalizeError::InputsReorged { tx_id, source })
-            }
+            Err(PushFailure::Reorged(source)) => Err(FinalizeError::InputsReorged {
+                tx_id,
+                needs_spend_back: self.needs_spend_back_after(tx_id, &source).await,
+                source,
+            }),
             Err(PushFailure::Wallet(error)) => Err(FinalizeError::Wallet(error)),
         }
     }
@@ -1518,19 +1543,18 @@ where
         Ok(None)
     }
 
-    /// Tells the host that the node did not take `tx_id`. A refresh pushes it again while it may
-    /// still be mined; the host may push it sooner.
-    fn raise_not_posted(&self, tx_id: TxId, finalized: &FinalizedSlate, source: &NodeError) {
+    /// Tells the host that the node did not take `tx_id`, or holds it no more. Only the host
+    /// posts it again.
+    pub(crate) fn raise_not_posted(&self, tx_id: TxId, finalized: &FinalizedSlate, reason: String) {
         self.emit(crate::Event::NotPosted(crate::event::NotPosted {
             tx_id,
             slate_id: finalized.slate.id(),
-            reason: lepic_primitives::error_chain::ErrorChain(source).to_string(),
+            reason,
         }));
     }
 
     /// Hands the transaction to the node, adds the push to the transaction's record of pushes
-    /// at the tip `height`, or the height the wallet last refreshed at, then records the
-    /// transaction as posted. A node whose pool already holds it counts as having accepted it;
+    /// at the tip `height` the caller read, then records the transaction as posted. A node whose pool already holds it counts as having accepted it;
     /// when the node refuses the push, the kernel is looked up, and one already on chain counts
     /// as posted too. [`crate::Event::NotPosted`] is raised for the first failed push of a
     /// transaction, and again only when the class of the failure or its text changes.
@@ -1539,7 +1563,7 @@ where
         finalized: &FinalizedSlate,
         tx_id: TxId,
         propagation: Propagation,
-        height: Option<Height>,
+        height: Height,
     ) -> Result<Posted, PushFailure> {
         let posting = self.posting_turn().await;
         self.push_final_in_turn(posting, finalized, tx_id, propagation, height)
@@ -1574,30 +1598,24 @@ where
         }
     }
 
-    /// The height to record a push of `tx_id` at (`height`, else the balance height), once
-    /// the transaction may still be posted. A cancel or release that ended it since it was
+    /// Fails unless `tx_id` may still be posted. A cancel or release that ended it since it was
     /// finalized wins, and so does an open recovery of it: [`PushFailure::Wallet`] otherwise.
     async fn check_pushable(
         &self,
         session: &Arc<Session<S::Store>>,
         tx_id: TxId,
-        height: Option<Height>,
-    ) -> Result<Height, PushFailure> {
+    ) -> Result<(), PushFailure> {
         // A cancel or release that ended the transaction since it was finalized wins: its
         // inputs may already be spendable again, so the node must not get it now.
-        let (state, height, recovering) = {
+        let (state, recovering) = {
             let session = Arc::clone(session);
             self.blocking(move |_, _| {
                 Ok(session.store.read(|repos| {
                     let state = repos.transaction(tx_id)?.map(|entry| entry.state);
-                    let height = match height {
-                        Some(height) => height,
-                        None => crate::refresh::balance_height(repos)?,
-                    };
                     let recovering = repos
                         .recovery(tx_id)?
                         .is_some_and(|recovery| recovery.state.is_open());
-                    Ok::<_, StoreError>((state, height, recovering))
+                    Ok::<_, StoreError>((state, recovering))
                 })?)
             })
             .await
@@ -1611,7 +1629,7 @@ where
             check_transition(tx_id, state, TxState::Posted)
                 .map_err(|invalid| PushFailure::Wallet(invalid.into()))?;
         }
-        Ok(height)
+        Ok(())
     }
 
     /// [`Self::push_final_at`] for a caller that already holds the posting turn `posting`.
@@ -1621,12 +1639,12 @@ where
         finalized: &FinalizedSlate,
         tx_id: TxId,
         propagation: Propagation,
-        height: Option<Height>,
+        height: Height,
     ) -> Result<Posted, PushFailure> {
         let session = self.session().map_err(PushFailure::Wallet)?;
-        let height = self.check_pushable(&session, tx_id, height).await?;
-        // A node that says it is still syncing does not get the transaction: nothing is
-        // recorded, and the next refresh pushes it. A node that does not say gets it.
+        self.check_pushable(&session, tx_id).await?;
+        // A node that says it is still syncing does not get the transaction, and
+        // nothing is recorded. A node that does not say gets it.
         if matches!(self.ports().node.ready_for_txs().await, Ok(Some(false))) {
             info!(tx_id = %tx_id, outcome = "not_ready", "transaction not pushed");
             return Err(PushFailure::NotPosted(NodeError::NotReady));
@@ -1658,7 +1676,6 @@ where
         match answer {
             Ok(Pushed::Taken) => {
                 log_push(tx_id, "accepted", attempt);
-                log_pending(tx_id, outcome, attempt, height);
             }
             Ok(Pushed::OnChain { height, .. }) => {
                 log_push(tx_id, "already_on_chain", attempt);
@@ -1683,9 +1700,9 @@ where
                     return Err(PushFailure::Unminable { source, spent });
                 }
                 log_push(tx_id, PushAnswer::of(&source).class(), attempt);
-                log_pending(tx_id, outcome, attempt, height);
                 if tells_something_new(previous.as_ref(), outcome, text.as_deref()) {
-                    self.raise_not_posted(tx_id, finalized, &source);
+                    let reason = lepic_primitives::error_chain::ErrorChain(&source).to_string();
+                    self.raise_not_posted(tx_id, finalized, reason);
                 }
                 return Err(match refusal {
                     Some(Refusal::Reorged { tip }) => {
@@ -1742,9 +1759,6 @@ where
         }
     }
 
-    /// Adds `push` to the record of its transaction, at the clock's time, and returns the record
-    /// as it was before. `None` when the store failed; that is logged, and the push's own
-    /// result stands.
     /// Stamps the record of `tx_id` with a push about to go out at `height` ([`stamp_push`])
     /// and returns the record as it was before. A store that cannot keep the stamp gets no
     /// push: the node must not take a transaction the wallet has no trace of.

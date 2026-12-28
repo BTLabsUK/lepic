@@ -307,14 +307,20 @@ pub(crate) fn report_error(
     error.kind().exit_code()
 }
 
-/// The exit code of a command that produced a report. Only `mailbox probe` and a send no
-/// mailbox took can end non-zero with one: the report says which step failed or what the
-/// outbox does next, and the exit code lets a script branch on it. `lepic serve` answers the
+/// The exit code of a command that produced a report. Only `mailbox probe` and a slate no
+/// mailbox took can end non-zero with one: the report says which step failed or why it
+/// was not taken, and the exit code lets a script branch on it. `lepic serve` answers the
 /// probe with 200 and `passed: false`, and a payment with `delivery.undelivered`.
 fn exit_of(report: &output::Report) -> u8 {
     match report {
         output::Report::MailboxProbe(probe) if !probe.passed => ErrorKind::Transport.exit_code(),
         output::Report::Send(send) if !send.delivered && !send.repeated => {
+            ErrorKind::NotDelivered.exit_code()
+        }
+        output::Report::InvoicePay(paid) if paid.delivered == Some(false) => {
+            ErrorKind::NotDelivered.exit_code()
+        }
+        output::Report::ContactSlate(slate) if slate.action == "not_delivered" => {
             ErrorKind::NotDelivered.exit_code()
         }
         _ => 0,

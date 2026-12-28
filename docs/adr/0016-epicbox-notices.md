@@ -136,7 +136,8 @@ known slate is therefore not refused at once:
   (24 hours) ago, when `MAX_TWIN_ANSWERS` (4) other answers are cycling (one not seen for an
   hour no longer counts), when the node no longer holds one of its inputs unspent, or when the
   requeue post still fails three minutes after the message arrived.
-- Each such answer raises `UnknownSlate` once, with the slate id, stage and sender address.
+- Each such answer raises `UnknownSlate` once, with the slate id, stage and sender address;
+  one refused because `MAX_TWIN_ANSWERS` others are cycling raises it with `refused` set.
 - A refresh ends the other install's receive, raising `ReceiveSuperseded`, once an input of its
   slate is no longer unspent while neither its kernel nor its output is on chain, and only for a
   receive whose inputs an earlier refresh found all unspent and only once the tip is above the

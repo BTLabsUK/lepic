@@ -344,7 +344,12 @@ fn only_a_few_unknown_answers_cycle_at_once_and_the_rest_are_refused() {
             ..InboxSummary::default()
         }
     );
-    assert_eq!(unknown_slates(&mut twin_events).len(), sends);
+    let refused: Vec<bool> = unknown_slates(&mut twin_events)
+        .iter()
+        .map(|unknown| unknown.refused)
+        .collect();
+    assert_eq!(refused.len(), sends);
+    assert_eq!(refused.iter().filter(|refused| **refused).count(), 1);
     let finalized = drain(&world, &world.payer);
     assert_eq!(
         finalized.finalized,

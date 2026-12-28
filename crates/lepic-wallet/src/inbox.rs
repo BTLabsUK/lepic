@@ -15,7 +15,7 @@
 //! time, and the relay discards everything queued for the address when one message stays
 //! unacknowledged for long. So holds are bounded by [`MAX_HOLD_ATTEMPTS`] and [`HOLD_PATIENCE`]:
 //! a reply the method refuses, or one still undelivered at the bound, leaves the payment
-//! received and settles the message with [`Event::ReplyUndelivered`]; a slate still expired by
+//! received and settles the message with [`Event::DeliveryChanged`]; a slate still expired by
 //! the tip alone after one refresh and at the bound is refused.
 //!
 //! An S2 or I2 for a slate this store does not know may belong to another install on the same
@@ -35,7 +35,7 @@
 //!
 //! [`MAX_HOLD_ATTEMPTS`]: ledger::MAX_HOLD_ATTEMPTS
 //! [`HOLD_PATIENCE`]: ledger::HOLD_PATIENCE
-//! [`Event::ReplyUndelivered`]: crate::Event::ReplyUndelivered
+//! [`Event::DeliveryChanged`]: crate::Event::DeliveryChanged
 //! [`Event::AnsweredAgain`]: crate::Event::AnsweredAgain
 
 mod ledger;
@@ -300,6 +300,7 @@ pub fn finalize_is_permanent(error: &FinalizeError) -> bool {
         | FinalizeError::UnknownTransport { .. }
         | FinalizeError::Node(_)
         | FinalizeError::Codecs(_)
+        | FinalizeError::Carried(_)
         | FinalizeError::NotPosted { .. }
         | FinalizeError::InputsReorged { .. } => false,
         // The send was cancelled: the same answer finds nothing to finalize.
@@ -343,6 +344,8 @@ pub fn invoice_finalize_is_permanent(error: &InvoiceError) -> bool {
         | InvoiceError::CannotExport { .. }
         | InvoiceError::Codecs(_)
         | InvoiceError::Selection(_)
+        | InvoiceError::FeeAboveMaximum { .. }
+        | InvoiceError::Carried(_)
         | InvoiceError::NotPosted { .. }
         | InvoiceError::InputsReorged { .. }
         | InvoiceError::Undelivered { .. }

@@ -6,10 +6,10 @@
 //! Cancelling a transaction that is not confirmed, as `epic-wallet`'s `cancel_tx` does: its
 //! unconfirmed outputs are dropped, the inputs it locked become spendable again, and its private
 //! context and pending deliveries are dropped with it. A send that left the wallet, posted, pushed
-//! to the node or a paid invoice, is not cancelled, nor is one the peer may complete without this
-//! wallet whose kernel the node's chain or pool already holds. Such a transaction stays watched
-//! after the cancel, so a refresh confirms it and restores its outputs if the peer still completes
-//! it.
+//! to the node, given out as a finished payment or a paid invoice, is not cancelled, nor is one the
+//! peer may complete without this wallet whose kernel the node's chain or pool already holds. Such
+//! a transaction stays watched after the cancel, so a refresh confirms it and restores its outputs
+//! if the peer still completes it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,8 +28,9 @@ use tracing::{debug, info, instrument};
 
 use crate::codecs;
 use crate::error::WalletError;
+use crate::finished::{forget_given_out, given_out};
 use crate::ports::{SecretVault, StoreOpener};
-use crate::post_retry::refused_every_time;
+use crate::post_record::refused_every_time;
 use crate::recover::{check_no_recovery, open_recovery};
 use crate::refresh::{CancelOutcome, Resolved, forget_receive_seen, pending_kernel, wallet_error};
 use crate::release::record_watch;
@@ -66,14 +67,14 @@ where
     /// kernel neither the node's pool nor its chain holds, is closed and the cancel returns
     /// [`CancelOutcome::SpentElsewhere`]; one whose kernel the pool holds fails with
     /// [`WalletError::InPool`]. A send that left the wallet ([`left_the_wallet`]), posted,
-    /// finalized with a push the node did not refuse, or a payment of an invoice this wallet
+    /// finalized with a push the node did not refuse or given out by
+    /// [`Wallet::finished_payment`], or a payment of an invoice this wallet
     /// signed (its I2 stored), is not cancelled, since it may still be mined: the cancel fails
-    /// with [`WalletError::NeedsSpendBack`], and [`Wallet::recover`] spends its inputs back. A
-    /// finalized send never pushed, or refused at every push, is cancelled, its kernel
-    /// watched. An invoice payment not yet signed, and an invoice this wallet issued, are
-    /// cancelled. The two entries of a send to the wallet itself are one
-    /// payment here: a cancel of either fails with [`WalletError::NeedsSpendBack`], naming the
-    /// outgoing entry, when that one left the wallet.
+    /// with [`WalletError::NeedsSpendBack`], and [`Wallet::recover`] spends its inputs back. Any
+    /// other finalized send is cancelled, its kernel watched. An invoice payment not yet signed,
+    /// and an invoice this wallet issued, are cancelled. The two entries of a send to the wallet
+    /// itself are one payment here: a cancel of either fails with [`WalletError::NeedsSpendBack`],
+    /// naming the outgoing entry, when that one left the wallet.
     ///
     /// The peer may complete a transaction without this wallet once it holds this wallet's
     /// signature: a finalized one, whose post may have reached the node even though it failed,
@@ -278,11 +279,13 @@ pub(crate) fn self_send_partner(
 
 /// Whether the send left the wallet: posted, finalized with a push the node may have taken,
 /// one the node accepted, left unanswered, or that has a stamp and no outcome yet
-/// ([`crate::post_retry::stamp_push`]), or a payment of an invoice this wallet signed
-/// ([`signed_invoice_payment`]). The node, or the invoice's issuer, may still complete it, so
-/// the chain may still spend its inputs: only a spend back ([`Wallet::recover`]) ends it, never
-/// a cancel. A finalized send never pushed, or refused by the node at every push
-/// ([`refused_every_time`]), is held by this wallet alone.
+/// ([`crate::post_record::stamp_push`]), finalized and given out as a finished payment
+/// ([`Wallet::finished_payment`]), or a payment of an invoice this wallet signed
+/// ([`signed_invoice_payment`]). The node, the holder of the finished payment or the invoice's
+/// issuer may still complete it, so the chain may still spend its inputs: only a spend back
+/// ([`Wallet::recover`]) ends it, never a cancel. A finalized send never given out and never
+/// pushed, or refused by the node at every push ([`refused_every_time`]), is held by this
+/// wallet alone.
 pub(crate) fn left_the_wallet(
     repos: &dyn Repositories,
     tx_id: TxId,
@@ -290,9 +293,12 @@ pub(crate) fn left_the_wallet(
 ) -> Result<bool, StoreError> {
     Ok(match entry.state {
         TxState::Posted => true,
-        TxState::Finalized if entry.direction == TxDirection::Outgoing => repos
-            .node_post(tx_id)?
-            .is_some_and(|post| !refused_every_time(&post)),
+        TxState::Finalized if entry.direction == TxDirection::Outgoing => {
+            given_out(repos, tx_id)?
+                || repos
+                    .node_post(tx_id)?
+                    .is_some_and(|post| !refused_every_time(&post))
+        }
         TxState::Sent => signed_invoice_payment(repos, entry)?,
         _ => false,
     })
@@ -390,6 +396,7 @@ pub(crate) fn drop_holdings(
         }
     }
     forget_receive_seen(repos, tx_id)?;
+    forget_given_out(repos, tx_id)?;
     if let Some(slate_id) = entry.slate_id {
         let participant = match entry.direction {
             TxDirection::Outgoing => SENDER_CONTEXT,

@@ -1886,7 +1886,16 @@ fn a_cancelled_notice_read_before_its_payment_leaves_the_payment_alone() {
 
     world.confirm_tips();
     world.payer.clock.advance(LATER);
-    assert_eq!(due_over(&world, &world.payer, &over).delivered, 1);
+    assert_eq!(due_over(&world, &world.payer, &over).delivered, 0);
+    world
+        .block_on(
+            world
+                .payer
+                .wallet
+                .contact_book()
+                .epic1_post_next(&over, paid.slate_id),
+        )
+        .unwrap();
     assert_eq!(world.taken(&world.issuer), 1);
     world.collect(&world.payer);
     assert_eq!(world.node.pushed_transactions().len(), 1);
@@ -1920,6 +1929,16 @@ fn a_payment_not_posted_at_finalize_is_told_posted_once_when_it_is_posted_later(
     world.collect(&world.payer);
     assert_eq!(world.payer_state(paid.tx_id), TxState::Finalized);
     assert_eq!(notice_rows(&world.payer, paid.slate_id), 0);
+    // The answer is not read again, so the payee's proof is kept although the post failed, and
+    // no collect posts the payment.
+    let record: serde_json::Value =
+        serde_json::from_str(&pay_record(&world, paid.slate_id).unwrap()).unwrap();
+    assert_eq!(record["finalized"], true);
+    let proof = world
+        .block_on(world.payer.wallet.contact_book().epic1_receipt(paid.tx_id))
+        .unwrap();
+    assert!(proof.is_some());
+    assert_eq!(world.node.pushed_transactions().len(), 0);
 
     world
         .block_on(world.payer.wallet.post(paid.tx_id, Propagation::Stem))
